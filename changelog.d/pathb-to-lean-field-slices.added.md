@@ -1,0 +1,1 @@
+- `scripts/pathb-to-lean.rb`: a slice of an array that is a field of a struct.

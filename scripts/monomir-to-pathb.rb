@@ -637,7 +637,7 @@ def place_type(expr, types, locals, params)
       return nil if inner.nil?
       # Through a slice pointer the place is the slice: an index or a field (a constant index) then gives an element.
       # (--borrow models a slice by its first element, scripts/monomir-std.rb: the place is that element there.)
-      cur = kind == :slice_elem && cur !~ /\A\[/ && !$borrow ?"[#{inner.strip}]" : inner.strip
+      cur = kind == :slice_elem && cur !~ /\A\[/ && (!$borrow || $values) ?"[#{inner.strip}]" : inner.strip
     else
       cur = apply_wrapper_ty(cur, w, types)
       return nil if cur.nil?
@@ -748,7 +748,7 @@ def place_addr(expr, types, locals, params, param_reg, stmts, regi, want_type = 
         addr = "%#{r}"
         addr_ty = et
         cur_ty = et
-        slice_elem = $borrow && kind == :slice_elem
+        slice_elem = $borrow && !$values && kind == :slice_elem
       else
         ipt = rust_type_to_pathb(inner, types)
         r = regi; regi += 1
@@ -2136,6 +2136,9 @@ def wide_reborrow(expr, place, p, types, locals, params, param_reg, stmts, regi)
   end
   stmts << "(let %#{regi} (ptr unsigned_long) (offset #{addr} 8))"
   stmts << "(let %#{regi + 1} unsigned_long (load unsigned_long %#{regi}))"
+  # The temporary lives for the one statement that copies it out: its loan must not outlive that.
+  stmts << "(decl $\"#{slot}\" val)"
+  ($stmt_temps ||= []) << slot
   stmts << "(store (ptr #{fe}) $\"#{slot}\" #{value})"
   stmts << "(let %#{regi + 2} (ptr unsigned_long) (offset $\"#{slot}\" 8))"
   stmts << "(store unsigned_long %#{regi + 2} %#{regi + 1})"
@@ -5393,6 +5396,8 @@ end
 # --abstracted FILE (with --borrow): write the functions the IR only approximates, a line each: name, tab, why.
 $abstracted = {}
 abstracted_path = nil
+# --values (with --borrow): the IR for a reader of the values, which keeps a slice's indexes. Not for the checker.
+$values = !argv.delete("--values").nil?
 if (i = argv.index("--abstracted"))
   abstracted_path = argv[i + 1]
   argv.slice!(i, 2)
@@ -5704,9 +5709,8 @@ lower_one = lambda do |fn|
   end
   $abstracted_why = nil
   if $borrow
-    written = body
-    body = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params)
-    abstracted("a Box or a container rewritten as the checker's model") if body != written
+    body, exact = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params)
+    abstracted("a Box or a container rewritten as the checker's model") unless exact
   end
   $lit_slots = []
   $cur_ret = ret
@@ -5718,7 +5722,10 @@ lower_one = lambda do |fn|
   $ret_reg = nil
   locals = []
   body.scan(/^\tlet (.+?): (.+);$/) { |n, t| locals << [n.strip, t.strip] }
-  if $borrow && [*params, ret, *locals.map { |l| l[1] }].any? { |t| MonomirStd.fat_elem(t, types) }
+  # (--values keeps a slice's indexes and both words of it; a returned one still loses its length, and a str is not
+  # followed at all.)
+  fat = $values ? [ret, *[*params, *locals.map { |l| l[1] }].select { |t| t.to_s.match?(/\bstr\z/) }] : [*params, ret, *locals.map { |l| l[1] }]
+  if $borrow && fat.any? { |t| MonomirStd.fat_elem(t, types) }
     abstracted("a slice or a str, whose indexes and length the checker does not keep")
   end
   blocks = {}
@@ -5761,11 +5768,18 @@ lower_one = lambda do |fn|
   # object of the call, without a field).
   zst_locals = {}
   zst_slots = {}
+  empty_arrays = {}   # a `[T; 0]` local that has that room => its bytes
   locals.each do |n, t|
     sz, al = type_size_align(t, types)
     if $borrow && (sz == 0 || rust_type_to_pathb(t, types) == "void")
       zst_locals[n] = true
       zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} 1 1)" if types[t.strip]
+      # A borrowed `[T; 0]` is lent as a slice, which the checker models by one element: room for that one.
+      if (elem = t.strip[/\A\[(.*); 0\]\z/, 1])
+        esz, eal = type_size_align(elem, types)
+        zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} #{[esz, 1].max} #{[eal, 1].max})"
+        empty_arrays[n] = [esz, 1].max
+      end
       # (A function item's value is lowered as the function's address.)
       zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} 8 8)" if fn_item?(t)
       next
@@ -6051,6 +6065,7 @@ lower_one = lambda do |fn|
           end
           regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
         end
+        stmts << "(zero-fill #{empty_arrays[place]} $\"#{place}\")" if empty_arrays[place]
         if $borrow
           mir_move_copies(stmts, from, mir_moved_operands(rhs), types, locals, params, drop_inside)
           # The value is complete: the obligations inside the place are owed from here.
@@ -6079,6 +6094,8 @@ lower_one = lambda do |fn|
             stmts.concat(drop_ids.call(bm[1]).select { |id| variant_unit[id] }.map { |id| "(drop-maybe #{id.inspect})" })
           end
         end
+        ($stmt_temps || []).each { |t| stmts << "(scope-end $\"#{t}\")" }
+        $stmt_temps = nil
       elsif ln.start_with?("APPROX")
         stmts << "(approximate #{ln[/\d/]})"
       elsif ln.start_with?("SETFLAG")
