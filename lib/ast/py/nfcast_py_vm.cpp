@@ -1965,6 +1965,49 @@ struct VM {
       default: return 1;
     }
   }
+  // Feedback for call sites, as fb_record is for arithmetic: profile the callee's kind (0 an eligible
+  // Func, 1 an eligible Bound) for feedback_warm agreeing observations before taking a call cache, and
+  // re-profile on a kind change at most reprofile_max times. kind < 0 (native, type, generator, ineligible
+  // Func...) gives up to Q_GENERIC. cache_form says Q is already a taken cache form, so a generic call
+  // reaching here is a guard failure: a deopt, not a first observation. Returns true when the caller
+  // should take the cache now (re-taking after a collect-clear is silent, not a deopt).
+  bool call_profile(Instr& q, int kind, bool cache_form) {
+    if (kind < 0) {
+      if (q.aux == Q_NONE || q.aux == Q_PROFILE) { q.aux = Q_GENERIC; I->S->stats.feedback_generic++; }
+      else if (cache_form && q.cache_ok) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
+      return false;
+    }
+    if (cache_form) {
+      if (!q.cache_ok) return true;  // collect cleared the cache: re-take it silently
+      I->S->stats.deopts++;
+      if (I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+        q.aux = Q_GENERIC;
+        I->S->stats.feedback_generic++;
+        return false;
+      }
+      q.ver[1]++;
+      q.aux = Q_PROFILE;
+      q.ver[0] = static_cast<std::uint64_t>(kind);
+      q.cache = 1;
+      I->S->stats.reprofiles++;
+      I->S->stats.feedback_records++;
+      return false;
+    }
+    I->S->stats.feedback_records++;
+    if (q.aux == Q_NONE) {
+      q.aux = Q_PROFILE;
+      q.ver[0] = static_cast<std::uint64_t>(kind);
+      q.ver[1] = 0;
+      q.cache = 1;
+    } else if (kind != static_cast<int>(q.ver[0])) {
+      q.aux = Q_GENERIC;
+      I->S->stats.feedback_generic++;
+      return false;
+    } else {
+      q.cache++;
+    }
+    return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
+  }
   // A CALL cache is sound for a Func whose binding shape is fixed at MAKE_FUNCTION: no *args/**kwargs, no
   // keyword-only or defaults, exact arity, not a generator.
   static bool call_eligible(Func* fu, int argc) {
@@ -2810,23 +2853,17 @@ St VM::run() {
             break;
           }
           St cs = call(fn, f->r.data() + base + 1, n, nullptr, nullptr, 0, R_NORMAL);
-          if (cs == ST_OK && is_kind(fn, K_FUNC)) {
-            Func* fu = static_cast<Func*>(fn.o);
-            if (call_eligible(fu, n)) {
-              if (q.aux == Q_CALL && q.cache_ok) I->S->stats.deopts++;
-              else if (q.aux == Q_NONE) I->S->stats.quickened++;
-              q.aux = Q_CALL;
+          if (cs == ST_OK) {
+            int kind = -1;
+            if (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) kind = 0;
+            else if (is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC) &&
+                     call_eligible(static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o), n + 1)) kind = 1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_CALL || q.aux == Q_CALL_BOUND)) {
+              if (was_profile) I->S->stats.quickened++;
+              if (kind == 0) { q.aux = Q_CALL; q.cached = fn; }
+              else { q.aux = Q_CALL_BOUND; q.cached = static_cast<Bound*>(fn.o)->fn; }
               q.cache_ok = true;
-              q.cached = fn;
-            }
-          } else if (cs == ST_OK && is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC)) {
-            Func* fu = static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o);
-            if (call_eligible(fu, n + 1)) {
-              if (q.aux == Q_CALL_BOUND && q.cache_ok) I->S->stats.deopts++;
-              else if (q.aux == Q_NONE) I->S->stats.quickened++;
-              q.aux = Q_CALL_BOUND;
-              q.cache_ok = true;
-              q.cached = static_cast<Bound*>(fn.o)->fn;
             }
           }
           CHECK(cs);
@@ -2877,13 +2914,16 @@ St VM::run() {
             }
           }
           St cs = call(fn, f->r.data() + base + 1, npos, nv.data(), f->r.data() + base + 1 + npos, nkw, R_NORMAL);
-          if (cs == ST_OK && is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) {
-            if (q.aux == Q_CALL_KW && q.cache_ok) I->S->stats.deopts++;
-            else if (q.aux == Q_NONE) I->S->stats.quickened++;
-            q.aux = Q_CALL_KW;
-            q.cache_ok = true;
-            q.cached = fn;
-            q.cache_key = names.o;
+          if (cs == ST_OK) {
+            int kind = (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) ? 0 : -1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_CALL_KW)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_CALL_KW;
+              q.cache_ok = true;
+              q.cached = fn;
+              q.cache_key = names.o;
+            }
           }
           CHECK(cs);
           break;
@@ -2946,12 +2986,16 @@ St VM::run() {
               }
           }
           St cs = call(fn, pos.data(), npos, kn.data(), kv.data(), static_cast<int>(kn.size()), R_NORMAL);
-          if (cs == ST_OK && is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), npos + static_cast<int>(kn.size()))) {
-            if (q.aux == Q_CALL_EX && q.cache_ok) I->S->stats.deopts++;
-            else if (q.aux == Q_NONE) I->S->stats.quickened++;
-            q.aux = Q_CALL_EX;
-            q.cache_ok = true;
-            q.cached = fn;
+          if (cs == ST_OK) {
+            int kind = (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), npos + static_cast<int>(kn.size())))
+                           ? 0 : -1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_CALL_EX)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_CALL_EX;
+              q.cache_ok = true;
+              q.cached = fn;
+            }
           }
           CHECK(cs);
           break;

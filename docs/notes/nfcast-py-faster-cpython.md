@@ -84,8 +84,10 @@ changes, dropped generators), `callkw.py`, `attrcache.py`.
 
 ### Not done in Stage 1
 
-- **Feedback for calls, methods and assignments.** Only arithmetic and comparison
-  profile; the caches above specialize on first sight. `ast.md` says the same of
+- **Feedback for methods and assignments.** Call sites profile now (`CALL`/`CALL_KW`/
+  `CALL_EX` record callee kind for `feedback_warm` agreeing observations, re-profile on a
+  kind change, give up on ineligible callees); attribute loads and stores still specialize
+  on first sight, as do the other quickened forms. `ast.md` says the same of
   its own engine ("no feedback for calls, methods or assignments to them").
 - **Feedback for the other quickened forms** (`BINARY_SUBSCR`, `FOR_ITER`, the
   attribute and call caches): they deopt on a guard failure and re-take the cache
@@ -195,7 +197,7 @@ eligible for anything longer than a single call.
 - [x] Small ints as tagged immediates; exception tables; heap frames
 - [ ] Generational/incremental GC; small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
-- [ ] Feedback for calls, methods, assignments and the other quickened forms
+- [x] Feedback for `CALL`/`CALL_KW`/`CALL_EX` call sites. Still first-sight: attribute loads/stores and the other quickened forms
 - [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
