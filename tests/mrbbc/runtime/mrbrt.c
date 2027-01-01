@@ -9113,32 +9113,66 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
 /* Hash#default=, for the CRuby layer (rb_hash_set_ifnone) */
 void mrbbc_hash_set_default(const MV *hash, const MV *value) { hash_init(hash, value, 1, 0); }
 
+/* The word of an object's inline slot that holds no instance variable (an immediate no value has, which the collector and
+ * the counts skip) */
+#if MRBBC_VALUE == 16
+#define IV_UNDEF_TAG 0xff
+static inline MV iv_undef(void) { return make_value(IV_UNDEF_TAG, 0); }
+static inline int iv_unset(const MV *v) { return v->tag == IV_UNDEF_TAG; }
+#else
+#define MRBBC_W_UNDEF 12u
+static inline MV iv_undef(void) { return word_value(MRBBC_W_UNDEF); }
+static inline int iv_unset(const MV *v) { return v->w == MRBBC_W_UNDEF; }
+#endif
+/* the val each holder starts with, where the lowering reads it (emit_getiv): a pointer to it is a pointer to the variable */
+typedef char ivar_val_first[offsetof(IvSlot, val) == 0 && offsetof(MIvar, val) == 0 && offsetof(IvEnt, val) == 0 ? 1 : -1];
+#if MRBBC_IVAR_FLT
+typedef char ivar_d_layout[offsetof(IvSlot, d) == 8 && offsetof(MIvar, d) == 8 && offsetof(IvEnt, d) == 8 ? 1 : -1];
+/* the double of the variable whose val is v */
+static inline double *ivar_d(MV *v) { return &((IvSlot *)(void *)v)->d; }
+#endif
+
+/* Fast path of obj_new for a known non-NULL, non-packed class c. */
+static inline __attribute__((always_inline)) MObj *obj_new_plain(MClass *c) {
+  unsigned n = (unsigned)c->ivl_n, j;
+  MObj *o = gc_alloc_dirty(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
+  memset(o, 0, sizeof *o);
+  o->cls = c;
+  o->nslot = (unsigned char)n;
+  for (j = 0; j < n; j++) o->slot[j].val = iv_undef();
+  return o;
+}
+
+/* A new object of class c (rooted by the caller) with no ivars, and an inline slot for each ivar of its class's layout (see
+ * MObj): an object whose ivars fit makes no allocation of its own for them. */
+RT_SHARED MObj *obj_new(MClass *c) {
+  if (__builtin_expect(c == NULL, 0)) {
+    MObj *o = gc_alloc_dirty(GC_OBJ, sizeof *o);
+    memset(o, 0, sizeof *o);
+    return o;
+  }
+  if (__builtin_expect(c->is_packed, 0)) {
+    /* PACKED_STRUCT: no inline slot, and the members' bytes (zeroed: every member starts at 0) after the header */
+    MObj *o = gc_alloc(GC_OBJ, sizeof *o + cls_xr(c)->pk->size);
+    o->cls = c;
+    return o;
+  }
+  return obj_new_plain(c);
+}
+
+static inline int is_cls_val(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_CLS;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_CLS;
+#endif
+}
+
 static int new_kind_slow(const MV *recv, long argc);
-void mrbbc_alloc(MV *dst, const MV *cls) {
+static void __attribute__((noinline)) alloc_slow(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
-#if UINTPTR_MAX > 0xffffffffu
-  {
-    MClass *c = cls_of(cls);
-    /* Fast path for ordinary user classes directly inheriting from Object (avoids 11 builtin_cls checks, 4 superclass
-     * chain walks, and 3 strcmp calls on every Foo.new). */
-    if (c->super == object_cls() && !c->is_module && !c->is_struct && !c->is_data &&
-        c != bcls[BC_SET] && c->ivl_fam != 0 &&
-        (c->name[0] != 'I' || strcmp(c->name, "IO") != 0) &&
-        (c->name[0] != 'F' || strcmp(c->name, "File") != 0) &&
-        (c->name[0] != 'D' || strcmp(c->name, "Dir") != 0)) {
-      o = obj_new(c);
-      set_obj(dst, MRBBC_OBJ, o);
-      return;
-    }
-  }
-#endif
-  /* a class this function found plain before (a program lowered without static layouts has no ivl_fam) */
-  if (cls_of(cls)->alloc_plain) {
-    o = obj_new(cls_of(cls));
-    set_obj(dst, MRBBC_OBJ, o);
-    return;
-  }
   /* an empty Array or Hash, which its initialize (mrbbc_find_init) fills or gives a default */
   if (cls_of(cls) == builtin_cls(BC_ARRAY)) {
     mrbbc_ary_new(dst, 0);
@@ -9215,42 +9249,12 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   if (is_set(dst)) set_new(dst, cls_of(cls)); /* (an allocated Set is an empty one, whose initialize may never run) */
 }
 
-/* The word of an object's inline slot that holds no instance variable (an immediate no value has, which the collector and
- * the counts skip) */
-#if MRBBC_VALUE == 16
-#define IV_UNDEF_TAG 0xff
-static inline MV iv_undef(void) { return make_value(IV_UNDEF_TAG, 0); }
-static inline int iv_unset(const MV *v) { return v->tag == IV_UNDEF_TAG; }
-#else
-#define MRBBC_W_UNDEF 12u
-static inline MV iv_undef(void) { return word_value(MRBBC_W_UNDEF); }
-static inline int iv_unset(const MV *v) { return v->w == MRBBC_W_UNDEF; }
-#endif
-/* the val each holder starts with, where the lowering reads it (emit_getiv): a pointer to it is a pointer to the variable */
-typedef char ivar_val_first[offsetof(IvSlot, val) == 0 && offsetof(MIvar, val) == 0 && offsetof(IvEnt, val) == 0 ? 1 : -1];
-#if MRBBC_IVAR_FLT
-typedef char ivar_d_layout[offsetof(IvSlot, d) == 8 && offsetof(MIvar, d) == 8 && offsetof(IvEnt, d) == 8 ? 1 : -1];
-/* the double of the variable whose val is v */
-static inline double *ivar_d(MV *v) { return &((IvSlot *)(void *)v)->d; }
-#endif
-
-/* A new object of class c (rooted by the caller) with no ivars, and an inline slot for each ivar of its class's layout (see
- * MObj): an object whose ivars fit makes no allocation of its own for them. */
-RT_SHARED MObj *obj_new(MClass *c) {
-  unsigned n = c != NULL ? (unsigned)c->ivl_n : 0, j;
-  MObj *o;
-  if (c != NULL && c->is_packed) {
-    /* PACKED_STRUCT: no inline slot, and the members' bytes (zeroed: every member starts at 0) after the header */
-    o = gc_alloc(GC_OBJ, sizeof *o + cls_xr(c)->pk->size);
-    o->cls = c;
-    return o;
+void mrbbc_alloc(MV *dst, const MV *cls) {
+  if (__builtin_expect(is_cls_val(cls) && cls_of(cls)->alloc_plain, 1)) {
+    set_obj(dst, MRBBC_OBJ, obj_new_plain(cls_of(cls)));
+    return;
   }
-  o = gc_alloc_dirty(GC_OBJ, sizeof *o + n * sizeof(IvSlot));
-  memset(o, 0, sizeof *o);
-  o->cls = c;
-  o->nslot = (unsigned char)n;
-  for (j = 0; j < n; j++) o->slot[j].val = iv_undef();
-  return o;
+  alloc_slow(dst, cls);
 }
 
 /* the ROM symbol table index of slot j of a layout of two-byte indexes (MClass's ivl_rom) */
