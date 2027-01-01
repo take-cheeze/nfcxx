@@ -1,5 +1,6 @@
 #!/bin/bash
-# scripts/pathb-cc.rb's -O levels (docs/notes/o3-gaps.md): -O0 takes the IR passes off, -Og keeps inline only
+# scripts/pathb-cc.rb's -O levels (docs/notes/o3-gaps.md): -O0 keeps inline only (no hoist-pure, no vectorizing:
+# dropping inlining breaks thread_local in a new thread, tests/cxx-driver), -Og keeps inline only
 # (tight caps), -O1/-O2/-O3/-O4 run inline,hoist-pure (the -O3/-O4 inliner caps are wider), -Os/-Oz set --optsize.
 # An explicit --ir-opt= wins over the level, in either order. -Ofast and unknown -O* are refused.
 # The unit is fed with --lto-ir (the IR passes run on it) and NFCXX_PATHB_IL=1 (the output is the QBE IL):
@@ -18,8 +19,8 @@ il() { # LEVEL-ARGS...: the number of calls in the IL of a -c of goto_inline.ir
   ruby "$repo/scripts/pathb-cc.rb" --lto-ir="$repo/tests/pathb-ir-opt/goto_inline.ir" "$@" -o "$work/out.il" 2>"$work/err" \
     && grep -c 'call' "$work/out.il"
 }
-# -O0: no passes, the calls stay
-[ "$(il -O0)" = 3 ]; check "-O0 takes the IR passes off" $?
+# -O0 keeps inline (the calls are inlined) but not hoist-pure or vectorizing
+[ "$(il -O0)" = 1 ]; check "-O0 keeps inline" $?
 # -O2 (the default) and -O3: the calls are inlined
 [ "$(il -O2)" = 1 ]; check "-O2 inlines" $?
 [ "$(il -O3)" = 1 ]; check "-O3 inlines" $?
