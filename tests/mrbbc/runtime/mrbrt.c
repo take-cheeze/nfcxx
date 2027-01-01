@@ -15310,6 +15310,7 @@ static int64_t floor_div(int64_t x, int64_t y) {
 
 /* Float arithmetic and comparisons on two doubles (an Integer operand is converted to one, as mruby's flo_* do). A comparison
  * with NaN is false, and a division by zero is not an error (1.0 / 0 is Infinity). */
+static void big_flt_op(int op, MV *dst, const MV *a, const MV *b);
 static void dbl_op(int op, MV *dst, double x, double y) {
   switch (op) {
     case MRBBC_OP_ADD: rc_fput(dst, flt_value(x + y)); return;
@@ -15335,6 +15336,10 @@ static void dbl_op(int op, MV *dst, double x, double y) {
 /* A Float on the left: the other operand is an Integer or a Float, else a TypeError (an ArgumentError for a comparison). */
 static void flt_op(int op, MV *dst, const MV *a, const MV *b) {
   double x = flt_of(a);
+  if (tag_of(b) == MRBBC_BIG) {
+    big_flt_op(op, dst, a, b);
+    return;
+  }
   if (is_num(b)) {
     double y = num_double(b);
     dbl_op(op, dst, x, y);
@@ -16198,6 +16203,52 @@ static void int_shift(MV *dst, const MV *a, const MV *b, int left) {
   bn_free(&r);
 }
 
+/* An operator of a Bignum and a Float, in either order. Comparisons are exact, as CRuby's (a Bignum rounded to a double
+ * would equal its neighbours); <=> with NaN is nil. The arithmetic is the doubles'. */
+static void big_flt_op(int op, MV *dst, const MV *a, const MV *b) {
+  const int left = tag_of(a) == MRBBC_BIG; /* the Bignum is the receiver */
+  const MV *big = left ? a : b;
+  const double d = flt_of(left ? b : a);
+  int c;
+  if (!(op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE))) {
+    const double n = big_double_mv(big);
+    dbl_op(op, dst, left ? n : d, left ? d : n);
+    return;
+  }
+  if (isnan(d)) {
+    if (op == MRBBC_OP_CMP) rc_fput(dst, nil_value());
+    else rc_fput(dst, bool_value(op == MRBBC_OP_NEQ));
+    return;
+  }
+  {
+    const int neg = ((const MBig *)ptr_of(big))->neg;
+    /* a Bignum is past int64: a double inside int64 (or of the other sign) is decided by the sign */
+    if (isinf(d)) c = d > 0 ? -1 : 1;
+    else if (fabs(d) < 9223372036854775808.0 || (d < 0) != (neg != 0)) c = neg ? -1 : 1;
+    else {
+      /* |d| >= 2^63 is an integer: its 53-bit mantissa shifted */
+      int e;
+      const MV m = int_value((int64_t)ldexp(frexp(fabs(d), &e), 53));
+      MBig x, y, z;
+      bn_of(&x, &m);
+      bn_shl(&y, &x, (size_t)(e - 53));
+      bn_of(&z, big);
+      c = mag_cmp(z.d, z.n, y.d, y.n) * (neg ? -1 : 1);
+      bn_free(&x);
+      bn_free(&y);
+      bn_free(&z);
+    }
+  }
+  if (!left) c = -c; /* c is the Bignum against the Float */
+  if (op == MRBBC_OP_CMP) rc_fput(dst, int_value(c < 0 ? -1 : c > 0));
+  else if (op == MRBBC_OP_EQ) rc_fput(dst, bool_value(c == 0));
+  else if (op == MRBBC_OP_NEQ) rc_fput(dst, bool_value(c != 0));
+  else if (op == MRBBC_OP_LT) rc_fput(dst, bool_value(c < 0));
+  else if (op == MRBBC_OP_LE) rc_fput(dst, bool_value(c <= 0));
+  else if (op == MRBBC_OP_GT) rc_fput(dst, bool_value(c > 0));
+  else rc_fput(dst, bool_value(c >= 0));
+}
+
 /* the operators with a BIG operand, or an int64 result that overflows (a is an INT or BIG; b an INT, BIG or Float) */
 static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
   MBig x, y, r, q;
@@ -16207,7 +16258,8 @@ static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (tag_of(b) == MRBBC_FLT) {
-    dbl_op(op, dst, big_double_mv(a), flt_of(b));
+    if (tag_of(a) == MRBBC_BIG) big_flt_op(op, dst, a, b);
+    else dbl_op(op, dst, (double)int_of(a), flt_of(b));
     return;
   }
   if (tag_of(b) != MRBBC_INT && tag_of(b) != MRBBC_BIG) {
@@ -17159,7 +17211,7 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     return;
   }
   if (tag_of(a) == MRBBC_FLT && tag_of(b) == MRBBC_BIG) {
-    dbl_op(op, dst, flt_of(a), big_double_mv(b));
+    big_flt_op(op, dst, a, b);
     return;
   }
   if (op == MRBBC_OP_CMP && tag_of(a) == MRBBC_SYM) {
@@ -19927,6 +19979,12 @@ static int sort_before(MV *two, const MV *b, const MV *a) {
   if (ta == MRBBC_INT && tb == MRBBC_INT) return int_of(a) > int_of(b);
   if ((ta == MRBBC_INT || ta == MRBBC_FLT) && (tb == MRBBC_INT || tb == MRBBC_FLT))
     return (ta == MRBBC_INT ? (double)int_of(a) : flt_of(a)) > (tb == MRBBC_INT ? (double)int_of(b) : flt_of(b));
+  if ((ta == MRBBC_BIG || tb == MRBBC_BIG) && (ta == MRBBC_BIG || ta == MRBBC_INT || ta == MRBBC_FLT) &&
+      (tb == MRBBC_BIG || tb == MRBBC_INT || tb == MRBBC_FLT)) {
+    c = ary_spaceship(a, b);
+    if (c == 2) cmp_fail(a, b);
+    return c == 1;
+  }
   if (ta == MRBBC_STR && tb == MRBBC_STR) {
     const MStr *sa = str_of(a), *sb = str_of(b);
     c = memcmp(sa->p, sb->p, (size_t)(sa->len < sb->len ? sa->len : sb->len));
@@ -35739,6 +35797,11 @@ static int ary_spaceship(const MV *a, const MV *b) {
     if ((ta == MRBBC_BIG || tb == MRBBC_BIG) && ta != MRBBC_FLT && tb != MRBBC_FLT) {
       int c = big_cmp_mv(a, b);
       return c < 0 ? -1 : c > 0;
+    }
+    if (ta == MRBBC_BIG || tb == MRBBC_BIG) { /* with a Float: exact */
+      MV r;
+      big_flt_op(MRBBC_OP_CMP, &r, a, b);
+      return tag_of(&r) == MRBBC_NIL ? 2 : (int)int_of(&r);
     }
     {
       double x = num_double(a), y = num_double(b);
