@@ -19,6 +19,9 @@ that assumption sound.
   `docs/notes/mrbbc-pathb.md`); `--allow-core-redef` (`BC2CPP_MRBBC_ALLOW_CORE_REDEF=1`) and module mode lower it. A rule
   that reads a core method therefore still needs its own-method test: it must hold with the switch, in a module, and for
   the forms the refusal does not see.
+- What the build refuses (core redefinition, `Ractor` and `ThreadRactor` blocks, calls and code shapes the lowering does
+  not take) is listed in "What the build refuses" in `docs/notes/mrbbc-pathb.md`. Keep that section true when a refusal is
+  added, removed or reworded.
 - A new static rule needs a test that checks both the static path and a program that breaks the assumption
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
 - The design notes are `docs/notes/mrbbc-pathb.md` and `docs/notes/mrbbc-unported-bc2cpp-rules.md`.

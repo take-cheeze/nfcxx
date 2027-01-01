@@ -7532,6 +7532,77 @@ warm-up round, no constant is touched and the pages are unchanged; frozen at the
 required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
 warm up every path before it freezes, and a path it missed raises.
 
+## What the build refuses
+
+A refusal stops the build before there is a program: nothing refused is ever miscompiled or silently dropped. There are two
+places that refuse.
+
+- **The lowerer** (`mrbbc_lower`, `tools/mrbbc`) writes `refused: ...` on stderr, writes no IR and exits 3; bc2cpp's build fails
+  with it. It stops at the first refusal. `mrbbc_lower --report-all program.rite` lists them instead, one per line as
+  `<function> (<method>): refused: ...`.
+- **The script builds' checks of `Ractor` and `ThreadRactor`** (`bc2cpp/tools/script_world/`, on the Ruby sources, not in
+  `mrbbc_lower`) print `refused: path:line: why` and exit 1.
+
+### Rules about the program as a whole
+
+| Refused | Why | Message (after `refused: `) | Switch |
+|---|---|---|---|
+| A method the core has, defined again in a reopened core class or module (`CORE_REDEF`, below) | the closed world takes core methods to be the core's | `the closed world refuses the redefinition of a core method: Array#[] (...)` | `--allow-core-redef`; `--module` |
+| A `to_proc` method of `Symbol` of the program's own | the block of `&:name` is lowered as the call of `name`, which would pass it over | `a program's Symbol#to_proc is not lowered yet (...)` | none |
+| A `Ractor` block that uses an outer local, a global other than the standard streams and the match's, an instance or class variable, or sets a constant; `Ractor.new` with no block written at the call; `Ractor` used other than as `Ractor.name`, `Ractor::Name` or `defined?(Ractor)` | a ractor sees its arguments only, as in CRuby | `path:line: a ractor ...` | none; checked only in a program that calls `Ractor.new` or `Ractor::Port.new` and has no `Ractor` of its own |
+| A `ThreadRactor.new` block that assigns an outer local or a global, or reads a variable that the `while`, `until` or `for` around it assigns | the variable would change under a thread that reads it | `path:line: the block of ThreadRactor.new ...` | none |
+| A global variable aliased to two others, or in a cycle | an alias is resolved at build time to one global | `$a is aliased to two global variables`, `global variables aliased in a cycle (...)` | none |
+
+### Calls
+
+- **A self call of a name the program defines nowhere** is a `NoMethodError` when it runs, not a refusal. It is refused
+  (`SSEND of method 'x' is not defined by the program (only the program's methods are lowered)`) when the name is one of
+  `Object`'s, `Kernel`'s or the runtime's builtins in a form the lowering does not have (`binding`, `gets`,
+  `local_variables`; `send` in the main program), when the program loads code the build
+  did not compile (`require`, `load`, `autoload` of it), in a `--module`, and for a bare name in a method with keyword
+  parameters.
+- **A builtin in a form the lowering does not take** (arity, block, keywords, splat): `SEND of method 'x' is not lowered yet`,
+  `... with a block is not lowered yet`, `... with keyword arguments is not lowered yet`, `... with a splat of arguments is
+  not lowered yet`. The same for a few calls with their own text: `raise` with more than three arguments, a block or
+  keywords; `proc` with a `break` in its block; `lambda` with a `break` or a block that is not a literal; `send` with no name;
+  `alias_method` with the wrong number of arguments; `private` without names outside a class body or the main program;
+  `define_method` in a block of a class body that runs a bare `private` on some paths only.
+- **`Struct.packed`** with anything but literal `member: :type` keywords on the constant `Struct`, or an unknown type.
+
+No switch turns these off. Two environment variables of `scripts/mrbbc-eval-units.rb discover --interp`, which runs a program
+that is not complete yet, move refusals to run time: `MRBBC_LOWER_UNKNOWN_SENDS=1` (a send of an unknown name is looked up
+when it runs) and `MRBBC_LOWER_LENIENT=1` (a refused instruction raises `NotImplementedError` when reached). A build that
+ships uses neither.
+
+### Code shapes not lowered yet
+
+These are limits of the lowering, not rules of the closed world. None has a switch.
+
+- Globals: a special global the runtime does not have (`global '$,' is not lowered yet`).
+- `class << obj` bodies: they take defs, `attr_*` of symbols, `alias`, `alias_method` of symbols, `private`, `public` and
+  `protected` with no arguments, constants of a `class << self`, and code that does not use `self`.
+- Definitions in odd places: `class` or `module` in a method or in a block of a `class << self` body; `alias` and `undef`
+  outside a class body or the main program; a constant set in a method or a block; an alias of a global outside the main
+  program.
+- Control flow through `ensure` and `rescue`: jumps into or out of protected regions, regions that are neither nested nor
+  disjoint, `return` or `break` forms in them, and `$!` in some `ensure` and `rescue` clauses.
+- Blocks and frames: `yield`, `super`, block pass-through and outer variables across frames beyond the shapes the lowering
+  has; a `&b` or `&nil` parameter in a form it does not take; a lambda with `return` or `break`.
+- Sizes: more methods than the first native method id (`mrbrt.h`), a `def` of too many registers, and the other limits the
+  messages name.
+- `--entry-point` and `--export-i64`: a method that is missing, ambiguous, duplicated or whose signature they cannot take.
+
+### What is not refused
+
+No rule refuses a dynamic feature by itself. `method_missing`, `send` with a computed name in a method or on a receiver,
+`const_get`, `const_set`, `remove_const`, `autoload`, `eval`, `define_method`, `alias`, the ivar reflection methods and
+`rescue` modifiers are left to a run-time path or turn off, for the program, the static path that assumed otherwise (some
+print a line such as `closed_consts: off (the program calls const_get)`). A form of one that the lowering does not take is
+refused as any other call or shape above is (`send` and `public_send` in the main program are). A redefinition of a
+constant, or of a method of the program's own, is not refused at build time: final constants have `--no-const-final`, and
+`Object.__end_boot` and `Object.__freeze_constants` (above) are run-time calls. The forms of a core redefinition that
+`CORE_REDEF` does not see are listed below.
+
 ## Refusing a redefined core method (`CORE_REDEF`; `--allow-core-redef` turns it off)
 
 The closed world's rule that a program does not define a core method again, as a refusal at build time. The lowering exits 3
