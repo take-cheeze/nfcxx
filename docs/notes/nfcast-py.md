@@ -220,7 +220,8 @@ add/sub/mul, `COMPARE_OP` an integer comparison. The next steps from `markshanno
 specializing interpreter are inline caches in the same `Instr` (not written to bytecode images): `LOAD_GLOBAL`
 cached against the globals and builtins dict versions (every `dict_set`/`dict_del`/`dict_clear` bumps a dict's
 `version`), `LOAD_ATTR` on instances cached against the instance's own type dict and instance-dict versions
-(properties, exception specials and `__getattr__` fall through), `CALL` of a Python function (plain or bound
+(properties, exception specials and `__getattr__` fall through), and on kinds with no special case in `getattr`
+(str, list, dict, scalars...) against the immediate type dict's version, `CALL` of a Python function (plain or bound
 method) with exact arity and no defaults/`*args`/`**kwargs`/keyword-only skipping generic argument binding,
 `CALL_KW` keyed on the `LOAD_CONST` names tuple (interned names resolve to slots by pointer; duplicates,
 unknown or positional collisions fall through to the generic binder), `FOR_ITER` inlined over a range, list or

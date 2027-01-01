@@ -2674,6 +2674,38 @@ St VM::run() {
             push(out);
             break;
           }
+          // Generic inline cache: kinds with no special case in getattr (str, list, dict, range, scalars,
+          // ...) resolve through the final lookup_type + bind only, so a raw value from the immediate type
+          // dict, guarded by that dict's version, reproduces it. __doc__ is answered without a lookup, so
+          // it is never cached. Instances, types, functions, natives, bound methods, generators, host
+          // objects, super and wraps keep the full getattr path.
+          if (o.t != T_OBJ || (o.o->kind != K_INST && o.o->kind != K_TYPE && o.o->kind != K_FUNC && o.o->kind != K_NATIVE &&
+                               o.o->kind != K_BOUND && o.o->kind != K_GEN && o.o->kind != K_HOST && o.o->kind != K_SUPER &&
+                               o.o->kind != K_WRAP)) {
+            Type* ty = I->type_of(o);
+            if (q.aux == Q_ATTR_GENERIC && q.cache_ok && static_cast<Type*>(q.cache_key) == ty &&
+                q.ver[0] == ty->dict->version) {
+              push(I->bind(q.cached, o, ty));
+              break;
+            }
+            Value out;
+            if (!I->getattr(o, nm, out)) ERR;
+            if (nm != I->s_doc) {
+              Value own = I->dict_get_str(ty->dict, nm);
+              if (!own.is_null()) {
+                if (q.aux == Q_ATTR_GENERIC && q.cache_ok) I->S->stats.deopts++;
+                else if (q.aux == Q_NONE) I->S->stats.quickened++;
+                q.aux = Q_ATTR_GENERIC;
+                q.cache_ok = true;
+                q.cached = own;
+                q.cache_key = ty;
+                q.ver[0] = ty->dict->version;
+                q.ver[1] = ~std::uint64_t{0};
+              }
+            }
+            push(out);
+            break;
+          }
           Value out;
           if (!I->getattr(o, nm, out)) ERR;
           push(out);
