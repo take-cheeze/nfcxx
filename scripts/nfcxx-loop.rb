@@ -313,14 +313,14 @@ def run_loop(args, state, ld_available)
       state.pic = 1
     elsif a == "-fPIC" || a == "-fpic" then state.pic = 1
     elsif a == "-rdynamic" then state.rdynamic = 1
-    elsif a == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og].include?(a)
-      # the gcc backend's C compile level (nfcxx-eccp-plan.rb, body's c_inputs). It stays in files too, as the bash loop left
-      # it; the body drops the -O forms from files and passes optlvl, so the explicit --c_to_obj_option is the only one.
-      # Path B does not read it (docs/notes/o3-gaps.md). -Ofast changes floating-point semantics, so it is refused.
+    elsif a == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og -Oz].include?(a)
+      # the C compile level of the gcc backend (nfcxx-eccp-plan.rb, body's c_inputs) and of Path B (pathb-cc.rb, via pb_flags).
+      # It stays in files too, as the bash loop left it, beside the optlvl scalar. -Ofast changes floating-point semantics,
+      # so it is refused.
       state.optlvl = a == "-O" ? "-O1" : a
-      state.files << a # as the bash loop left it; the body drops the -O forms from files and passes optlvl
+      state.files << a # as the bash loop left it
     elsif starts_with?(a, "-O")
-      raise NfcxxExit.new("nfcxx: #{a} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og)", 2)
+      raise NfcxxExit.new("nfcxx: #{a} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og, -Oz)", 2)
     elsif a == "-c"
       state.compile_only = 1
       state.files << "-c"

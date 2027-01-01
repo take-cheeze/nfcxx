@@ -353,9 +353,8 @@ module NfcxxBody
     @a = {}
     SCALARS.each { |n| @v[n] = ls.public_send(n).to_s }
     ARRAYS.each { |n| @a[n] = ls.public_send(n).map(&:to_s) }
-    # the -O forms stay in the loop's files (as the bash left them), but optlvl carries the level: drop them here, so the
-    # eccp call's explicit --c_to_obj_option (nfcxx-eccp-plan.rb) is the only -O the C compiler sees
-    @a["files"] = @a["files"].reject { |x| x == "-O" || x.match?(/\A-O[0-4sG]\z/) }
+    # the -O forms stay in the loop's files (as the bash left them), beside the optlvl scalar: the eccp call sees the
+    # level as its --c_to_obj_option (nfcxx-eccp-plan.rb) and again as a trailing word, as the bash oracle's call did
     # the macros of the -m options (scripts/nfcxx-isa-macros.rb: those gcc predefines with them, __AVX2__, __LZCNT__, ...) are
     # -D options of the front end, ahead of the user's own -D and -U, as gcc's predefined macros are
     # (both of the loop's lists of a -D: files for the eccp route, cflags for Path B's)

@@ -650,8 +650,8 @@ class Plan
       elsif a == "-shared" then @shared = true; @pic = true
       elsif a == "-fPIC" || a == "-fpic" then @pic = true
       elsif a == "-rdynamic" then @rdynamic = true
-      elsif a == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og].include?(a) then @optlvl = a == "-O" ? "-O1" : a
-      elsif a.start_with?("-O") then raise NfcxxExit.new("nfcxx: #{a} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og)", 2)
+      elsif a == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og -Oz].include?(a) then @optlvl = a == "-O" ? "-O1" : a
+      elsif a.start_with?("-O") then raise NfcxxExit.new("nfcxx: #{a} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og, -Oz)", 2)
       elsif a == "-c" then @compile_only = true; @files << "-c"
       elsif a == "-o" then @out = nxt; @outset = true; i += 1
       elsif a.start_with?("-std=c++") then @std = "--c++#{a[8..]}"
