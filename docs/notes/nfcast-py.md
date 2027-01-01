@@ -237,6 +237,53 @@ to the generic form (`stats.feedback_records`, `speculations_installed`, `feedba
 Then nfcast's tier: a hot code object whose instructions are all quickened is lowered to C++ like
 nfcast's numeric kernels, with the frame as the entry and exit state, so a suspension point simply ends the compiled region.
 
+## faster-cpython: done and left
+
+Against `markshannon/faster-cpython`'s plan (four stages, ~1.5x each) and `tiers.md`. nfcast-py is not CPython:
+it is a closed, suspendable subset for wasm/PSP/32-bit targets with no runtime code generation, no `ucontext`
+and no C++ exceptions, so the JIT stages cannot be taken as written; the entries below say what that means here.
+
+**Done (Stage 1, the adaptive, specializing interpreter)**
+
+- Quickening with feedback for `BINARY_OP`/`COMPARE_OP` (above).
+- Inline caches: `LOAD_GLOBAL`, `LOAD_ATTR`, `CALL`, `CALL_KW`, `FOR_ITER`, `BINARY_SUBSCR`, `UNPACK_*`.
+- Small ints: a `Value` is a tagged immediate (64-bit int, double, object pointer), no int heap objects.
+- Zero-overhead-style exceptions: a per-code-object exception table, searched at the faulting instruction.
+- Calls and returns never recurse on the C stack: heap frames, a depth count (`max_depth`) instead of stack depth.
+
+**Left, in plan order**
+
+Stage 2 (runtime tweaks):
+
+- [ ] Object layout and memory management: dicts keep a separate entries vector and probe-index vector, strings
+      are `std::string`, there are no small-dict/small-list inline forms, and the collector is mark-and-sweep
+      only (no generational or incremental collection), run at safe points.
+- [ ] Faster calls and returns beyond the fast paths above: `CALL_EX`, native/host calls, generator resume and
+      `__init__` still go through the generic binder; no call inlining.
+- [ ] Binary operators beyond int/float (string concatenation/repetition, mixed types) and `STORE_GLOBAL` /
+      `STORE_ATTR` / `BINARY_SUBSCR` on dicts and strings: still generic.
+- [ ] Feedback for calls, methods and assignments (only arithmetic/comparison profile; the caches above
+      specialize on first sight), and feedback for the other quickened forms.
+- [ ] Bigints (see Next, item 2): overflow still raises `OverflowError` instead of widening.
+
+Stage 3/4 (JIT, tiers 2/3):
+
+- [ ] Runtime code generation is out for the targets (no executable memory on wasm/PSP, no threads). The
+      nfcast-py route is a precompiled tier instead: a hot code object whose instructions are all quickened,
+      lowered to C++ at build time with the frame as the entry/exit state, so a suspension point ends the
+      compiled region (see Next, item 4, building with nfcxx). Not started.
+- [ ] Tier 0/1 split: there is one tier today; module/class bodies run in the same loop as functions.
+
+Guidelines from the plan:
+
+- [ ] Tier -1: no `sys.settrace`-style profiling/debugging API (deliberately, as in the plan); only the
+      `stats` counters. A low-overhead profiling hook, if one is wanted, belongs in quickening.
+- [ ] Predictable performance: no benchmark suite for nfcast-py (only the correctness cases and `stats`).
+      Add one before optimizing further, so a change to a cache or handler is measured, not asserted.
+- [ ] Maintainability: the quickening state and caches live in `Instr`, with the guards in the VM loop; keep
+      new specializations in that shape, and give each a case that breaks its assumption (as `quickening.py`
+      and `feedback.py` do).
+
 ## Tests
 
 `tests/nfcast-py/run.sh` builds the engine with the host C++ compiler and runs:
