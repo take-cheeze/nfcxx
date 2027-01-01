@@ -1,5 +1,5 @@
 // Ordinary constructs, each function's results compared with what mrustc's binary prints. The arguments go through
-// `black_box`: mrustc's optimiser folds some calls with constant arguments wrongly.
+// `black_box`, so that the binary computes them when it runs.
 use std::hint::black_box;
 
 const K: i32 = 7;

@@ -94,8 +94,6 @@ approximations is kept by hand, so a lowering rule added for the checker has to 
 back end makes of the IR, not the Lean definition. `tests/pathb-lean` compares the two on C++ calls and on what the
 Rust cases print, and holds proofs to Lean's own three axioms.
 
-mrustc folds some constant expressions wrongly (`7 % -2` of two constants, a match on `i32::MIN..=-1` of a constant),
-in its binary and so in the IR. There the definition agrees with the binary and not with rustc.
 
 The checker refuses some programs with arrays before the translator sees them: C++ indexing of an array inside a
 struct, and a call that passes an array to a function that indexes it with an unknown index.
