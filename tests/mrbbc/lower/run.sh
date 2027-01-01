@@ -2307,6 +2307,8 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_unpack == $MRBBC_LOWER_ONLY ]]
       got=$("$work/lower" --value="$VALUE" $flags --report-facts "$work/type_flow_unpack.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
       expect=$want
       [ -n "$flags" ] && expect=none
+      # a constant's Array is typed only with closed constants, which the 16-byte layout has none of
+      [ "$label" = constant ] && [ "$VALUE" = 16 ] && expect=none
       if [ "$got" != "$expect" ]; then
         echo "FAIL type_flow_unpack $label $flags: the receiver is '$got' ('$expect' expected)"
         fail=1
