@@ -232,6 +232,11 @@ struct State {
   std::function<void(std::string_view)> out;   // print(); default stdout
   std::function<void(std::string_view)> err;   // warnings ("Exception ignored in ..."); default stderr
   int max_depth = 1000;                        // Python frames per task (RecursionError)
+  // Feedback before speculation (docs/notes/ast.md, "Feedback"): a BINARY_OP/COMPARE_OP records operand classes
+  // until feedback_warm agreeing observations, then specializes; a numeric deopt re-profiles at most
+  // reprofile_max times. feedback_warm <= 1 specializes on the first operands and never re-profiles.
+  int feedback_warm = 2;
+  int reprofile_max = 2;
   bool gc_stress = false;                      // collect at every safe point
   // Heap limit in bytes (0: none). The heap is estimated (objects and their payloads); past the limit after a collection,
   // the running Python gets a MemoryError, and so does an operation asking for more than is left (a repetition, a join...).
@@ -239,6 +244,7 @@ struct State {
 
   struct Stats {
     std::uint64_t collections = 0, frees = 0, finalized_gens = 0, quickened = 0, deopts = 0;
+    std::uint64_t feedback_records = 0, speculations_installed = 0, feedback_generic = 0, reprofiles = 0;
     std::uint64_t heap_bytes = 0, memory_errors = 0;  // heap_bytes: the estimate as of the last safe point
   } stats;
 

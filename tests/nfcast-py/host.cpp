@@ -339,6 +339,14 @@ static void test_roots() {
   std::uint64_t q0 = S.stats.quickened;
   r = S.exec("s = 0\nfor i in range(1000):\n    s = s + i\nwhile s > 0:\n    s = s - 1000\n", "<quick>");
   CHECK(r.ok() && S.stats.quickened > q0, "quickened instructions: %llu", static_cast<unsigned long long>(S.stats.quickened - q0));
+  // feedback before speculation: one call site profiles ints, specializes, then re-profiles on floats
+  {
+    State F;
+    r = F.exec("def add(x, y):\n    return x + y\ns = 0\nfor i in range(10):\n    s = add(i, 1)\ns = 0.0\nfor i in range(10):\n    s = add(i * 0.5, 1.0)\n", "<feedback>");
+    CHECK(r.ok() && F.stats.feedback_records >= 3 && F.stats.speculations_installed >= 2 && F.stats.reprofiles >= 1,
+          "feedback: records=%llu installed=%llu reprofiles=%llu", static_cast<unsigned long long>(F.stats.feedback_records),
+          static_cast<unsigned long long>(F.stats.speculations_installed), static_cast<unsigned long long>(F.stats.reprofiles));
+  }
 }
 
 static void test_sinks_and_limits() {

@@ -1863,6 +1863,125 @@ struct VM {
     return name_error(name);
   }
 
+  // ---- feedback before speculation (docs/notes/ast.md, "Feedback") ----
+  // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them), -1 other.
+  static int fb_class(Value a, Value b) {
+    if (both_int(a, b)) return 0;
+    if (is_num(a) && is_num(b) && (a.t == T_FLOAT || b.t == T_FLOAT)) return 1;
+    return -1;
+  }
+  void fb_install(Instr& q) {
+    q.aux = q.ver[0] == 0 ? Q_INT : Q_FLOAT;
+    I->S->stats.quickened++;
+    I->S->stats.speculations_installed++;
+  }
+  // One observation at an unquickened or profiling instruction. Installs the specialized form once
+  // feedback_warm observations agree; a non-numeric or disagreeing observation gives up (not a deopt).
+  void fb_record(Instr& q, Value a, Value b) {
+    int cls = fb_class(a, b);
+    I->S->stats.feedback_records++;
+    if (cls < 0) {
+      q.aux = Q_GENERIC;
+      I->S->stats.feedback_generic++;
+      return;
+    }
+    if (q.aux == Q_NONE) {
+      q.aux = Q_PROFILE;
+      q.ver[0] = static_cast<std::uint64_t>(cls);
+      q.ver[1] = 0;
+      q.cache = 1;
+    } else if (cls != static_cast<int>(q.ver[0])) {
+      q.aux = Q_GENERIC;
+      I->S->stats.feedback_generic++;
+      return;
+    } else {
+      q.cache++;
+    }
+    if (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm)) fb_install(q);
+  }
+  // A guard failure at a specialized instruction: a deopt. Numeric operands of the other class send it back to
+  // profiling (at most reprofile_max times); anything else, or the bound, leaves it generic for good.
+  void fb_deopt(Instr& q, Value a, Value b) {
+    I->S->stats.deopts++;
+    int cls = fb_class(a, b);
+    if (cls < 0 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+      q.aux = Q_GENERIC;
+      if (cls >= 0) I->S->stats.feedback_generic++;
+      return;
+    }
+    q.ver[1]++;
+    q.aux = Q_PROFILE;
+    q.ver[0] = static_cast<std::uint64_t>(cls);
+    q.cache = 1;
+    I->S->stats.reprofiles++;
+    I->S->stats.feedback_records++;
+  }
+  // Specialized integer binary op; 0 handled (pushed), 1 not this form (overflow, unsupported op: generic),
+  // -1 handled with an error already raised (POW). bool operands count as ints, as both_int does.
+  int int_binop(int op, Value a, Value b) {
+    std::int64_t x = a.i, y = b.i, r;
+    switch (op) {
+      case B_ADD: if (__builtin_add_overflow(x, y, &r)) return 1; push(Value::integer(r)); return 0;
+      case B_SUB: if (__builtin_sub_overflow(x, y, &r)) return 1; push(Value::integer(r)); return 0;
+      case B_MUL: if (__builtin_mul_overflow(x, y, &r)) return 1; push(Value::integer(r)); return 0;
+      case B_FLOORDIV:
+      case B_MOD: {
+        if (y == 0 || (x == INT64_MIN && y == -1 && op == B_FLOORDIV)) return 1;
+        std::int64_t q = x / y, m = x % y;
+        if (m != 0 && ((m < 0) != (y < 0))) { q -= 1; m += y; }
+        push(Value::integer(op == B_FLOORDIV ? q : m));
+        return 0;
+      }
+      case B_POW: {
+        Value out;
+        return int_pow(I, x, y, out) == 0 ? (push(out), 0) : -1;
+      }
+      case B_LSHIFT:
+        if (y < 0) return 1;  // generic raises ValueError
+        if (x == 0) { push(Value::integer(0)); return 0; }
+        if (y >= 63 || (x > 0 ? x > (INT64_MAX >> y) : x < (INT64_MIN >> y))) return 1;  // generic raises OverflowError
+        push(Value::integer(static_cast<std::int64_t>(static_cast<std::uint64_t>(x) << y)));
+        return 0;
+      case B_RSHIFT:
+        push(Value::integer(y >= 64 ? (x < 0 ? -1 : 0) : (y < 0 ? x : x >> y)));
+        return 0;
+      case B_AND: push(a.t == T_BOOL && b.t == T_BOOL ? Value::boolean(x & y) : Value::integer(x & y)); return 0;
+      case B_OR: push(a.t == T_BOOL && b.t == T_BOOL ? Value::boolean(x | y) : Value::integer(x | y)); return 0;
+      case B_XOR: push(a.t == T_BOOL && b.t == T_BOOL ? Value::boolean(x ^ y) : Value::integer(x ^ y)); return 0;
+      default: return 1;
+    }
+  }
+  // Specialized numeric binary op for ADD/SUB/MUL/TRUEDIV; 0 handled, 1 generic (other ops, division by zero).
+  int float_binop(int op, Value a, Value b) {
+    double x = as_dbl(a), y = as_dbl(b);
+    switch (op) {
+      case B_ADD: push(Value::number(x + y)); return 0;
+      case B_SUB: push(Value::number(x - y)); return 0;
+      case B_MUL: push(Value::number(x * y)); return 0;
+      case B_TRUEDIV: if (y == 0) return 1; push(Value::number(x / y)); return 0;
+      default: return 1;
+    }
+  }
+  // A CALL cache is sound for a Func whose binding shape is fixed at MAKE_FUNCTION: no *args/**kwargs, no
+  // keyword-only or defaults, exact arity, not a generator.
+  static bool call_eligible(Func* fu, int argc) {
+    return !(fu->code->flags & (CO_VARARGS | CO_VARKW | CO_GENERATOR)) && fu->code->kwonlycount == 0 &&
+           fu->defaults.empty() && !fu->kwdefaults && fu->code->argcount == argc;
+  }
+  // Inline a[i] for a list/tuple at an int index: 0 handled (pushed), 1 not applicable (kind/index type),
+  // -1 out of bounds (generic raises IndexError).
+  int seq_subscr(Value o, Value k, Value& out) {
+    if (k.t != T_INT) return 1;  // bool keys are T_BOOL, not T_INT: generic handles them
+    const std::vector<Value>* xs = nullptr;
+    if (is_kind(o, K_LIST)) xs = &static_cast<List*>(o.o)->v;
+    else if (is_kind(o, K_TUPLE)) xs = &static_cast<Tuple*>(o.o)->v;
+    else return 1;
+    std::int64_t i = k.i < 0 ? k.i + static_cast<std::int64_t>(xs->size()) : k.i;
+    if (i < 0 || i >= static_cast<std::int64_t>(xs->size())) return -1;
+    out = (*xs)[static_cast<std::size_t>(i)];
+    return 0;
+  }
+
   // ---- the loop ----
   St run();
 };
@@ -1989,8 +2108,23 @@ St VM::run() {
           break;
         }
         case LOAD_GLOBAL: {
+          Instr& q = code->code[f->pc - 1];
+          // Inline cache guarded by the globals and builtins dict versions: any store, delete or clear through the
+          // dict API bumps them, so a hit cannot be a stale shadow. The Ren'Py store is read most, so this is the
+          // first cache; it is the same guard CPython 3.11's LOAD_GLOBAL uses.
+          if (q.aux == Q_GLOBAL && q.cache_ok && q.ver[0] == f->globals->version && q.ver[1] == I->builtins->version) {
+            push(q.cached);
+            break;
+          }
           Value v;
           if (!load_global(code->names[in.arg], v)) ERR;
+          if (q.aux == Q_GLOBAL && q.cache_ok) I->S->stats.deopts++;  // a cache taken and invalidated (not a collect-clear)
+          else if (q.aux == Q_NONE) I->S->stats.quickened++;
+          q.aux = Q_GLOBAL;
+          q.cache_ok = true;
+          q.cached = v;
+          q.ver[0] = f->globals->version;
+          q.ver[1] = I->builtins->version;
           push(v);
           break;
         }
@@ -2044,41 +2178,21 @@ St VM::run() {
           Value b = pop(), a = pop();
           Instr& q = code->code[f->pc - 1];
           if (q.aux == Q_INT) {
-            if (a.t == T_INT && b.t == T_INT) {
-              std::int64_t r;
-              bool done = true;
-              switch (in.arg) {
-                case B_ADD: done = !__builtin_add_overflow(a.i, b.i, &r); break;
-                case B_SUB: done = !__builtin_sub_overflow(a.i, b.i, &r); break;
-                case B_MUL: done = !__builtin_mul_overflow(a.i, b.i, &r); break;
-                default: done = false;
-              }
-              if (done) {
-                push(Value::integer(r));
-                break;
-              }
+            if (fb_class(a, b) == 0) {
+              int r = int_binop(in.arg, a, b);
+              if (r == 0) break;
+              if (r < 0) ERR;  // POW already raised
             } else {
-              q.aux = Q_GENERIC;
-              I->S->stats.deopts++;
+              fb_deopt(q, a, b);
             }
           } else if (q.aux == Q_FLOAT) {
-            if (a.t == T_FLOAT && b.t == T_FLOAT && in.arg <= B_MUL) {
-              double x = a.d, y = b.d;
-              push(Value::number(in.arg == B_ADD ? x + y : in.arg == B_SUB ? x - y : x * y));
-              break;
-            }
-            q.aux = Q_GENERIC;
-            I->S->stats.deopts++;
-          } else if (q.aux == Q_NONE && in.arg <= B_MUL) {
-            if (a.t == T_INT && b.t == T_INT) {
-              q.aux = Q_INT;
-              I->S->stats.quickened++;
-            } else if (a.t == T_FLOAT && b.t == T_FLOAT) {
-              q.aux = Q_FLOAT;
-              I->S->stats.quickened++;
+            if (fb_class(a, b) == 1) {
+              if (float_binop(in.arg, a, b) == 0) break;
             } else {
-              q.aux = Q_GENERIC;
+              fb_deopt(q, a, b);
             }
+          } else if (q.aux == Q_NONE || q.aux == Q_PROFILE) {
+            fb_record(q, a, b);  // computed by the generic form this once, as the profile node would
           }
           CHECK(binary(in.arg, a, b, in.op == INPLACE_OP));
           break;
@@ -2142,8 +2256,10 @@ St VM::run() {
         case COMPARE_OP: {
           Value b = pop(), a = pop();
           Instr& q = code->code[f->pc - 1];
-          if (q.aux == Q_INT && in.arg <= C_GE) {
-            if (a.t == T_INT && b.t == T_INT) {
+          if (in.arg > C_GE) {
+            if (q.aux == Q_NONE) q.aux = Q_GENERIC;  // in/is/...: no numeric form to specialize to
+          } else if (q.aux == Q_INT) {
+            if (fb_class(a, b) == 0) {
               bool r;
               switch (in.arg) {
                 case C_LT: r = a.i < b.i; break;
@@ -2156,15 +2272,25 @@ St VM::run() {
               push(Value::boolean(r));
               break;
             }
-            q.aux = Q_GENERIC;
-            I->S->stats.deopts++;
-          } else if (q.aux == Q_NONE && in.arg <= C_GE) {
-            if (a.t == T_INT && b.t == T_INT) {
-              q.aux = Q_INT;
-              I->S->stats.quickened++;
-            } else {
-              q.aux = Q_GENERIC;
+            fb_deopt(q, a, b);
+          } else if (q.aux == Q_FLOAT) {
+            if (fb_class(a, b) == 1) {
+              double x = as_dbl(a), y = as_dbl(b);
+              bool r;
+              switch (in.arg) {
+                case C_LT: r = x < y; break;
+                case C_LE: r = x <= y; break;
+                case C_EQ: r = x == y; break;
+                case C_NE: r = x != y; break;
+                case C_GT: r = x > y; break;
+                default: r = x >= y; break;
+              }
+              push(Value::boolean(r));
+              break;
             }
+            fb_deopt(q, a, b);
+          } else if (q.aux == Q_NONE || q.aux == Q_PROFILE) {
+            fb_record(q, a, b);
           }
           CHECK(compare(in.arg, a, b));
           break;
@@ -2203,9 +2329,44 @@ St VM::run() {
         case FOR_ITER: {
           Value it = top();
           if (is_kind(it, K_ITER)) {
+            Iter* itr = static_cast<Iter*>(it.o);
+            Instr& q = code->code[f->pc - 1];
+            // Inlined over a range (immutable) or a list (read live, as iter_native does): the guard is the
+            // iterator's kind and source kind, which never change on an Iter. Other iterators go through
+            // iter_native and may quicken to one of these forms.
+            if (q.aux == Q_ITER_RANGE && itr->ik == I_RANGE && is_kind(itr->src, K_RANGE)) {
+              if (itr->aux <= 0) {
+                pop();
+                f->pc = in.arg;
+              } else {
+                push(Value::integer(itr->i));
+                itr->i += static_cast<Range*>(itr->src.o)->step;
+                itr->aux--;
+              }
+              break;
+            }
+            if (q.aux == Q_ITER_LIST && itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE))) {
+              auto& xs = is_kind(itr->src, K_LIST) ? static_cast<List*>(itr->src.o)->v : static_cast<Tuple*>(itr->src.o)->v;
+              if (itr->i >= static_cast<std::int64_t>(xs.size())) {
+                pop();
+                f->pc = in.arg;
+              } else {
+                push(xs[static_cast<std::size_t>(itr->i++)]);
+              }
+              break;
+            }
             Value out;
             bool done;
             if (!I->iter_native(it, out, done)) ERR;
+            if (!done && q.aux == Q_NONE) {
+              if (itr->ik == I_RANGE && is_kind(itr->src, K_RANGE)) {
+                q.aux = Q_ITER_RANGE;
+                I->S->stats.quickened++;
+              } else if (itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE))) {
+                q.aux = Q_ITER_LIST;
+                I->S->stats.quickened++;
+              }
+            }
             if (done) {
               pop();
               f->pc = in.arg;
@@ -2382,15 +2543,51 @@ St VM::run() {
           push(vobj(I->new_str(s)));
           break;
         }
-        case UNPACK_SEQUENCE:
-          CHECK(unpack(pop(), in.arg, 0, 0, false));
+        case UNPACK_SEQUENCE: {
+          Value v = pop();
+          // A list/tuple of exactly the wanted length pushes straight out of its vector; unpack() copies
+          // the whole sequence first, which is what the generic form does for every other iterable.
+          if (is_kind(v, K_LIST) || is_kind(v, K_TUPLE)) {
+            auto& xs = is_kind(v, K_LIST) ? static_cast<List*>(v.o)->v : static_cast<Tuple*>(v.o)->v;
+            if (static_cast<int>(xs.size()) == in.arg) {
+              for (int k = in.arg - 1; k >= 0; k--) push(xs[static_cast<std::size_t>(k)]);
+              break;
+            }
+          }
+          CHECK(unpack(v, in.arg, 0, 0, false));
           break;
-        case UNPACK_EX:
-          CHECK(unpack(pop(), 0, in.arg & 0xff, in.arg >> 8, true));
+        }
+        case UNPACK_EX: {
+          Value v = pop();
+          int before = in.arg & 0xff, after = in.arg >> 8;
+          if (is_kind(v, K_LIST) || is_kind(v, K_TUPLE)) {
+            auto& xs = is_kind(v, K_LIST) ? static_cast<List*>(v.o)->v : static_cast<Tuple*>(v.o)->v;
+            if (static_cast<int>(xs.size()) >= before + after) {
+              for (int k = static_cast<int>(xs.size()) - 1; k >= static_cast<int>(xs.size()) - after; k--) push(xs[static_cast<std::size_t>(k)]);
+              List* mid = I->new_list();
+              mid->v.assign(xs.begin() + before, xs.end() - after);
+              push(vobj(mid));
+              for (int k = before - 1; k >= 0; k--) push(xs[static_cast<std::size_t>(k)]);
+              break;
+            }
+          }
+          CHECK(unpack(v, 0, before, after, true));
           break;
+        }
         case BINARY_SUBSCR: {
           Value k = pop(), o = pop();
+          Instr& q = code->code[f->pc - 1];
           Value out;
+          if (q.aux == Q_SUBSCR_SEQ || q.aux == Q_NONE) {
+            int r = seq_subscr(o, k, out);
+            if (r == 0) {
+              if (q.aux == Q_NONE) { q.aux = Q_SUBSCR_SEQ; I->S->stats.quickened++; }
+              push(out);
+              break;
+            }
+            if (q.aux == Q_SUBSCR_SEQ && r == 1) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
+            // r == -1 (out of bounds) and first-sight misses fall through to the generic form
+          }
           int r = getitem_builtin(I, o, k, out);
           if (r == 1) ERR;
           if (r == 0) {
@@ -2440,14 +2637,74 @@ St VM::run() {
         case LOAD_ATTR: {
           Value o = pop();
           Str* nm = code->names[in.arg];
+          Instr& q = code->code[f->pc - 1];
           if (is_kind(o, K_INST)) {
-            // a property getter runs as a frame (it may suspend)
             Inst* x = static_cast<Inst*>(o.o);
+            // Inline cache: the raw attribute as found in the instance's own type dict (not a base class, so one
+            // version guards it), bound per use. Guarded by the type and by both dict versions, and by the
+            // instance dict not having gained the name; properties, exception specials and __getattr__ fall
+            // through to getattr, as before.
+            if (q.aux == Q_ATTR && q.cache_ok && static_cast<Type*>(q.cache_key) == x->type && !x->type->is_exc &&
+                q.ver[0] == x->type->dict->version &&
+                (x->dict ? (q.ver[1] == x->dict->version && I->dict_get_str(x->dict, nm).is_null())
+                         : q.ver[1] == ~std::uint64_t{0})) {
+              push(I->bind(q.cached, o, x->type));
+              break;
+            }
+            // a property getter runs as a frame (it may suspend)
             Value tv = I->lookup_type(x->type, nm);
             if (is_kind(tv, K_WRAP) && static_cast<Wrap*>(tv.o)->wk == W_PROPERTY) {
               CHECK(call(static_cast<Wrap*>(tv.o)->fn, &o, 1, nullptr, nullptr, 0, R_NORMAL));
               break;
             }
+            Value out;
+            if (!I->getattr(o, nm, out)) ERR;
+            Value own = I->dict_get_str(x->type->dict, nm);
+            if (!own.is_null() && !x->type->is_exc && !(is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) &&
+                (x->dict ? I->dict_get_str(x->dict, nm).is_null() : true)) {
+              if (q.aux == Q_ATTR && q.cache_ok) I->S->stats.deopts++;
+              else if (q.aux == Q_NONE) I->S->stats.quickened++;
+              q.aux = Q_ATTR;
+              q.cache_ok = true;
+              q.cached = own;
+              q.cache_key = x->type;
+              q.ver[0] = x->type->dict->version;
+              q.ver[1] = x->dict ? x->dict->version : ~std::uint64_t{0};
+            }
+            push(out);
+            break;
+          }
+          // Generic inline cache: kinds with no special case in getattr (str, list, dict, range, scalars,
+          // ...) resolve through the final lookup_type + bind only, so a raw value from the immediate type
+          // dict, guarded by that dict's version, reproduces it. __doc__ is answered without a lookup, so
+          // it is never cached. Instances, types, functions, natives, bound methods, generators, host
+          // objects, super and wraps keep the full getattr path.
+          if (o.t != T_OBJ || (o.o->kind != K_INST && o.o->kind != K_TYPE && o.o->kind != K_FUNC && o.o->kind != K_NATIVE &&
+                               o.o->kind != K_BOUND && o.o->kind != K_GEN && o.o->kind != K_HOST && o.o->kind != K_SUPER &&
+                               o.o->kind != K_WRAP)) {
+            Type* ty = I->type_of(o);
+            if (q.aux == Q_ATTR_GENERIC && q.cache_ok && static_cast<Type*>(q.cache_key) == ty &&
+                q.ver[0] == ty->dict->version) {
+              push(I->bind(q.cached, o, ty));
+              break;
+            }
+            Value out;
+            if (!I->getattr(o, nm, out)) ERR;
+            if (nm != I->s_doc) {
+              Value own = I->dict_get_str(ty->dict, nm);
+              if (!own.is_null()) {
+                if (q.aux == Q_ATTR_GENERIC && q.cache_ok) I->S->stats.deopts++;
+                else if (q.aux == Q_NONE) I->S->stats.quickened++;
+                q.aux = Q_ATTR_GENERIC;
+                q.cache_ok = true;
+                q.cached = own;
+                q.cache_key = ty;
+                q.ver[0] = ty->dict->version;
+                q.ver[1] = ~std::uint64_t{0};
+              }
+            }
+            push(out);
+            break;
           }
           Value out;
           if (!I->getattr(o, nm, out)) ERR;
@@ -2473,7 +2730,61 @@ St VM::run() {
           f->sp = base;
           if (!I->fin_gens.empty())
             for (int k = 1; k <= n; k++) drop(f->r[base + k]);
-          CHECK(call(fn, f->r.data() + base + 1, n, nullptr, nullptr, 0, R_NORMAL));
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: the same Func, exact arity, no defaults or *args/**kwargs/keyword-only. A Func's binding
+          // shape is fixed at MAKE_FUNCTION, so a cache taken once stays sound; the generic call below re-checks
+          // everything the first time.
+          // Bound-method fast path: the same unbound Func behind a K_BOUND, with the receiver prepended.
+          if (q.aux == Q_CALL_BOUND && q.cache_ok && is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC) &&
+              static_cast<Bound*>(fn.o)->fn.o == q.cached.o) {
+            Func* fu = static_cast<Func*>(q.cached.o);
+            if (call_eligible(fu, n + 1)) {
+              Bound* bd = static_cast<Bound*>(fn.o);
+              Frame* nf = new_frame(fu->code, fu, fu->globals);
+              nf->r[0] = bd->self;
+              for (int k = 0; k < n; k++) nf->r[static_cast<std::size_t>(1 + k)] = f->r[static_cast<std::size_t>(base + 1 + k)];
+              for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+                if (fu->code->cell2arg[k] >= 0) {
+                  nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+                  nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+                }
+              CHECK(enter(nf, R_NORMAL, Value()));
+              break;
+            }
+          }
+          if (q.aux == Q_CALL && q.cache_ok && q.cached.t == T_OBJ && q.cached.o->kind == K_FUNC && q.cached.o == fn.o) {
+            Func* fu = static_cast<Func*>(fn.o);
+            Frame* nf = new_frame(fu->code, fu, fu->globals);
+            for (int k = 0; k < n; k++) nf->r[static_cast<std::size_t>(k)] = f->r[static_cast<std::size_t>(base + 1 + k)];
+            for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+              if (fu->code->cell2arg[k] >= 0) {
+                nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+                nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+              }
+            CHECK(enter(nf, R_NORMAL, Value()));
+            break;
+          }
+          St cs = call(fn, f->r.data() + base + 1, n, nullptr, nullptr, 0, R_NORMAL);
+          if (cs == ST_OK && is_kind(fn, K_FUNC)) {
+            Func* fu = static_cast<Func*>(fn.o);
+            if (call_eligible(fu, n)) {
+              if (q.aux == Q_CALL && q.cache_ok) I->S->stats.deopts++;
+              else if (q.aux == Q_NONE) I->S->stats.quickened++;
+              q.aux = Q_CALL;
+              q.cache_ok = true;
+              q.cached = fn;
+            }
+          } else if (cs == ST_OK && is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC)) {
+            Func* fu = static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o);
+            if (call_eligible(fu, n + 1)) {
+              if (q.aux == Q_CALL_BOUND && q.cache_ok) I->S->stats.deopts++;
+              else if (q.aux == Q_NONE) I->S->stats.quickened++;
+              q.aux = Q_CALL_BOUND;
+              q.cache_ok = true;
+              q.cached = static_cast<Bound*>(fn.o)->fn;
+            }
+          }
+          CHECK(cs);
           break;
         }
         case CALL_KW: {
@@ -2481,10 +2792,55 @@ St VM::run() {
           auto& nv = static_cast<Tuple*>(names.o)->v;
           int nkw = static_cast<int>(nv.size());
           int n = in.arg;
+          int npos = n - nkw;
           int base = f->sp - n - 1;
           Value fn = f->r[base];
           f->sp = base;
-          CHECK(call(fn, f->r.data() + base + 1, n - nkw, nv.data(), f->r.data() + base + 1 + (n - nkw), nkw, R_NORMAL));
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: the same Func and the same (LOAD_CONST, interned) names tuple. The keyword names are
+          // resolved to slots by Str* pointer; any mismatch, duplicate or positional collision falls through
+          // to the generic call, which raises the proper error.
+          if (q.aux == Q_CALL_KW && q.cache_ok && is_kind(fn, K_FUNC) && fn.o == q.cached.o && names.o == q.cache_key) {
+            Func* fu = static_cast<Func*>(fn.o);
+            if (call_eligible(fu, n)) {
+              std::vector<int> slots;
+              slots.reserve(static_cast<std::size_t>(nkw));
+              bool ok = true;
+              for (int k = 0; k < nkw; k++) {
+                Str* nm = as_str(nv[static_cast<std::size_t>(k)]);
+                int slot = -1;
+                for (int j = npos; j < fu->code->argcount; j++)
+                  if (fu->code->varnames[static_cast<std::size_t>(j)] == nm) { slot = j; break; }
+                if (slot < 0) { ok = false; break; }
+                for (int s : slots) if (s == slot) { ok = false; break; }
+                if (!ok) break;
+                slots.push_back(slot);
+              }
+              if (ok) {
+                Frame* nf = new_frame(fu->code, fu, fu->globals);
+                for (int k = 0; k < npos; k++) nf->r[static_cast<std::size_t>(k)] = f->r[static_cast<std::size_t>(base + 1 + k)];
+                for (int k = 0; k < nkw; k++)
+                  nf->r[static_cast<std::size_t>(slots[static_cast<std::size_t>(k)])] = f->r[static_cast<std::size_t>(base + 1 + npos + k)];
+                for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+                  if (fu->code->cell2arg[k] >= 0) {
+                    nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+                    nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+                  }
+                CHECK(enter(nf, R_NORMAL, Value()));
+                break;
+              }
+            }
+          }
+          St cs = call(fn, f->r.data() + base + 1, npos, nv.data(), f->r.data() + base + 1 + npos, nkw, R_NORMAL);
+          if (cs == ST_OK && is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) {
+            if (q.aux == Q_CALL_KW && q.cache_ok) I->S->stats.deopts++;
+            else if (q.aux == Q_NONE) I->S->stats.quickened++;
+            q.aux = Q_CALL_KW;
+            q.cache_ok = true;
+            q.cached = fn;
+            q.cache_key = names.o;
+          }
+          CHECK(cs);
           break;
         }
         case CALL_EX: {

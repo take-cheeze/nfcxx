@@ -1,0 +1,1 @@
+nfcast-py: generic LOAD_ATTR inline cache for kinds with no special case in getattr (str, list, dict, scalars...), guarded by the immediate type dict's version. New `tests/nfcast-py/cases/attrcache.py`.

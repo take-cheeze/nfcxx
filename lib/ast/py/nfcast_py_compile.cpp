@@ -1919,6 +1919,10 @@ struct Compiler {
     in.op = static_cast<std::uint8_t>(op);
     in.aux = 0;
     in.cache = 0;
+    in.cached = Value();
+    in.cache_key = nullptr;
+    in.ver[0] = in.ver[1] = 0;
+    in.cache_ok = false;
     in.arg = arg;
     u->code->code.push_back(in);
     u->code->lines.push_back(u->line);

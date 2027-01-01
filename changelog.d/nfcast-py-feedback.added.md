@@ -1,0 +1,1 @@
+nfcast-py: feedback before speculation for BINARY_OP/COMPARE_OP (profile operand classes for `State::feedback_warm` agreeing observations, re-profile on numeric deopts up to `State::reprofile_max`), extended integer/numeric forms, bound-method CALL fast path, and BINARY_SUBSCR/FOR_ITER over tuples. New `tests/nfcast-py/cases/feedback.py` and host stats checks.

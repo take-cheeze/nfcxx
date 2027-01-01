@@ -216,11 +216,75 @@ three wrappers, or `async`; `type()` takes one argument; relative imports and an
 Slice 1 does the first step of nfcast's plan in bytecode form, **quickening**: an instruction rewrites itself in place after
 looking at its operands (the `aux` byte of `Instr`), guards what it assumed and gives way to the generic form when the guard
 fails (`stats.quickened`, `stats.deopts`, as nfcast's `rewrites` and `deopts`). `BINARY_OP` becomes an integer or a float
-add/sub/mul, `COMPARE_OP` an integer comparison. Next, in this order: `LOAD_GLOBAL` with a cache keyed by a dict version (the
-store is read most), `LOAD_ATTR` on instances with a per-class cache, `CALL` of a Python function without the generic argument
-binding when the arity matches, `FOR_ITER` over a range and a list; then feedback before speculation as nfcast does
-(`ast.md`, "Feedback"); then nfcast's tier: a hot code object whose instructions are all quickened is lowered to C++ like
+add/sub/mul, `COMPARE_OP` an integer comparison. The next steps from `markshannon/faster-cpython`'s adaptive,
+specializing interpreter are inline caches in the same `Instr` (not written to bytecode images): `LOAD_GLOBAL`
+cached against the globals and builtins dict versions (every `dict_set`/`dict_del`/`dict_clear` bumps a dict's
+`version`), `LOAD_ATTR` on instances cached against the instance's own type dict and instance-dict versions
+(properties, exception specials and `__getattr__` fall through), and on kinds with no special case in `getattr`
+(str, list, dict, scalars...) against the immediate type dict's version, `CALL` of a Python function (plain or bound
+method) with exact arity and no defaults/`*args`/`**kwargs`/keyword-only skipping generic argument binding,
+`CALL_KW` keyed on the `LOAD_CONST` names tuple (interned names resolve to slots by pointer; duplicates,
+unknown or positional collisions fall through to the generic binder), `FOR_ITER` inlined over a range, list or
+tuple, `BINARY_SUBSCR` inlined over a list/tuple at an int index, and `UNPACK_SEQUENCE`/`UNPACK_EX` pushing
+straight out of a list/tuple vector instead of copying it first.
+Caches are not GC roots (a cached global must not keep a dropped generator alive), so a collection
+clears them before marking. Feedback before speculation, as nfcast does (`ast.md`, "Feedback"),
+is in for `BINARY_OP`/`COMPARE_OP`: an instruction records operand classes (int/float/other) until
+`State::feedback_warm` (2) agreeing observations, then installs the integer or numeric form (int: add/sub/mul,
+floordiv/mod, pow, shifts, bitwise; float: add/sub/mul/truediv and comparisons); a numeric guard failure
+re-profiles at most `State::reprofile_max` (2) times, and a non-numeric or disagreeing observation gives up
+to the generic form (`stats.feedback_records`, `speculations_installed`, `feedback_generic`, `reprofiles`).
+Then nfcast's tier: a hot code object whose instructions are all quickened is lowered to C++ like
 nfcast's numeric kernels, with the frame as the entry and exit state, so a suspension point simply ends the compiled region.
+
+## faster-cpython: done and left
+
+Against `markshannon/faster-cpython`'s plan (four stages, ~1.5x each) and `tiers.md`.
+The full write-out, with evidence per item, is `nfcast-py-faster-cpython.md`.
+nfcast-py is not CPython:
+it is a closed, suspendable subset for wasm/PSP/32-bit targets with no runtime code generation, no `ucontext`
+and no C++ exceptions, so the JIT stages cannot be taken as written; the entries below say what that means here.
+
+**Done (Stage 1, the adaptive, specializing interpreter)**
+
+- Quickening with feedback for `BINARY_OP`/`COMPARE_OP` (above).
+- Inline caches: `LOAD_GLOBAL`, `LOAD_ATTR`, `CALL`, `CALL_KW`, `FOR_ITER`, `BINARY_SUBSCR`, `UNPACK_*`.
+- Small ints: a `Value` is a tagged immediate (64-bit int, double, object pointer), no int heap objects.
+- Zero-overhead-style exceptions: a per-code-object exception table, searched at the faulting instruction.
+- Calls and returns never recurse on the C stack: heap frames, a depth count (`max_depth`) instead of stack depth.
+
+**Left, in plan order**
+
+Stage 2 (runtime tweaks):
+
+- [ ] Object layout and memory management: dicts keep a separate entries vector and probe-index vector, strings
+      are `std::string`, there are no small-dict/small-list inline forms, and the collector is mark-and-sweep
+      only (no generational or incremental collection), run at safe points.
+- [ ] Faster calls and returns beyond the fast paths above: `CALL_EX`, native/host calls, generator resume and
+      `__init__` still go through the generic binder; no call inlining.
+- [ ] Binary operators beyond int/float (string concatenation/repetition, mixed types) and `STORE_GLOBAL` /
+      `STORE_ATTR` / `BINARY_SUBSCR` on dicts and strings: still generic.
+- [ ] Feedback for calls, methods and assignments (only arithmetic/comparison profile; the caches above
+      specialize on first sight), and feedback for the other quickened forms.
+- [ ] Bigints (see Next, item 2): overflow still raises `OverflowError` instead of widening.
+
+Stage 3/4 (JIT, tiers 2/3):
+
+- [ ] Runtime code generation is out for the targets (no executable memory on wasm/PSP, no threads). The
+      nfcast-py route is a precompiled tier instead: a hot code object whose instructions are all quickened,
+      lowered to C++ at build time with the frame as the entry/exit state, so a suspension point ends the
+      compiled region (see Next, item 4, building with nfcxx). Not started.
+- [ ] Tier 0/1 split: there is one tier today; module/class bodies run in the same loop as functions.
+
+Guidelines from the plan:
+
+- [ ] Tier -1: no `sys.settrace`-style profiling/debugging API (deliberately, as in the plan); only the
+      `stats` counters. A low-overhead profiling hook, if one is wanted, belongs in quickening.
+- [ ] Predictable performance: no benchmark suite for nfcast-py (only the correctness cases and `stats`).
+      Add one before optimizing further, so a change to a cache or handler is measured, not asserted.
+- [ ] Maintainability: the quickening state and caches live in `Instr`, with the guards in the VM loop; keep
+      new specializations in that shape, and give each a case that breaks its assumption (as `quickening.py`
+      and `feedback.py` do).
 
 ## Tests
 

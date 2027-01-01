@@ -1,0 +1,10 @@
+HELLO WORLD ['hello', 'world'] True 11
+HELLO WORLD ['hello', 'world'] True 11
+HELLO WORLD ['hello', 'world'] True 11
+[3, 1, 2, 0] 1 2
+[3, 1, 2, 0, 1] 2 2
+1 dict_keys(['a', 'b']) 2
+1 dict_keys(['a', 'b']) 2
+len print
+missing AttributeError
+immutable TypeError
