@@ -1,0 +1,1 @@
+- mrbbc: the escape epoch is read and bumped in place in the lowered code instead of through a call (ESC_INLINE; off with `--no-rt-direct`).
