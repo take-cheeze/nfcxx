@@ -25,12 +25,14 @@ Node 22 is required for the comparison: the tests print what Node prints.
   `crypto` (digests and HMAC through OpenSSL, `getrandom` for random bytes), `assert`, `constants`.
 - `zlib`: deflate, gzip, raw, and their inflaters, through the system's `libz.so.1`, opened with `dlopen` as
   `scripts/nfld-codec.c` does. Without the library the calls throw; nothing is linked against zlib.
+- `child_process`: `spawn`, `exec`, `execFile` with pipes, stdin, signals and `cwd`/`env`, and the synchronous
+  `spawnSync`, `execSync`, `execFileSync`. Children are `uv_spawn` processes; `spawnSync` runs its own loop.
 - `_http_common.parseRequest`: the request line and headers read by http_parser, linked as `tools/phpfe` does.
   It is the parsing step only; there is no `http` server.
 
 ## Not yet
 
-`http` and `net` (sockets and a server), `child_process`, `vm`, `readline`, `dns`. Those are the modules
+`http` and `net` (sockets and a server), `vm`, `readline`, `dns`, and `fork` (no IPC channel). Those are the modules
 the sweep still reports as missing, and are listed in `sweep/results.txt`.
 
 Buffer and util.inspect are subsets: write range checks and Node's column layout are missing.

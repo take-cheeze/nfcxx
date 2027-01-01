@@ -2,20 +2,20 @@
 @isaacs/fs-minipass | OK 
 @isaacs/string-locale-compare | OK 
 @npmcli/agent | FAIL Cannot find module 'dns' 
-@npmcli/arborist | FAIL Cannot find module 'child_process' 
+@npmcli/arborist | FAIL Cannot find module 'http' 
 @npmcli/config | OK 
 @npmcli/fs | OK 
-@npmcli/git | FAIL Cannot find module 'child_process' 
+@npmcli/git | OK 
 @npmcli/installed-package-contents | OK 
 @npmcli/map-workspaces | OK 
-@npmcli/metavuln-calculator | FAIL Cannot find module 'child_process' 
+@npmcli/metavuln-calculator | FAIL Cannot find module 'http' 
 @npmcli/name-from-folder | OK 
 @npmcli/node-gyp | OK 
 @npmcli/package-json | OK 
-@npmcli/promise-spawn | FAIL Cannot find module 'child_process' 
+@npmcli/promise-spawn | OK 
 @npmcli/query | OK 
 @npmcli/redact | OK 
-@npmcli/run-script | FAIL Cannot find module 'child_process' 
+@npmcli/run-script | OK 
 @pkgjs/parseargs | OK 
 @sigstore/bundle | OK 
 @sigstore/core | OK 
@@ -44,7 +44,7 @@ cmd-shim | OK
 color-convert | OK 
 color-name | OK 
 common-ancestor-path | OK 
-cross-spawn | FAIL Cannot find module 'child_process' 
+cross-spawn | OK 
 cssesc | OK 
 debug | OK 
 diff | OK 
@@ -56,7 +56,7 @@ err-code | OK
 exponential-backoff | OK 
 fastest-levenshtein | OK 
 fdir | OK 
-foreground-child | FAIL Cannot find module 'child_process' 
+foreground-child | OK 
 fs-minipass | OK 
 glob | OK 
 graceful-fs | OK 
@@ -81,16 +81,16 @@ jsonparse | OK
 just-diff-apply | OK 
 just-diff | OK 
 libnpmaccess | FAIL Cannot find module 'http' 
-libnpmdiff | FAIL Cannot find module 'child_process' 
-libnpmexec | FAIL Cannot find module 'child_process' 
-libnpmfund | FAIL Cannot find module 'child_process' 
+libnpmdiff | FAIL Cannot find module 'http' 
+libnpmexec | FAIL Cannot find module 'http' 
+libnpmfund | FAIL Cannot find module 'http' 
 libnpmhook | FAIL Cannot find module 'http' 
 libnpmorg | FAIL Cannot find module 'http' 
-libnpmpack | FAIL Cannot find module 'child_process' 
+libnpmpack | FAIL Cannot find module 'http' 
 libnpmpublish | FAIL Cannot find module 'http' 
 libnpmsearch | FAIL Cannot find module 'http' 
 libnpmteam | FAIL Cannot find module 'http' 
-libnpmversion | FAIL Cannot find module 'child_process' 
+libnpmversion | OK 
 lru-cache | OK 
 make-fetch-happen | FAIL Cannot find module 'http' 
 minimatch | OK 
@@ -104,7 +104,7 @@ minizlib | OK
 ms | OK 
 mute-stream | OK 
 negotiator | OK 
-node-gyp | FAIL Cannot find module 'child_process' 
+node-gyp | OK 
 nopt | OK 
 normalize-package-data | OK 
 npm-audit-report | OK 
@@ -119,7 +119,7 @@ npm-registry-fetch | FAIL Cannot find module 'http'
 npm-user-validate | OK 
 p-map | OK 
 package-json-from-dist | OK 
-pacote | FAIL Cannot find module 'child_process' 
+pacote | FAIL Cannot find module 'http' 
 parse-conflict-json | OK 
 path-key | OK 
 path-scurry | OK 

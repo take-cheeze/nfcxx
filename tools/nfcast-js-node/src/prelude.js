@@ -1669,3 +1669,197 @@
     O_NOFOLLOW: 131072, O_DIRECTORY: 65536, O_SYNC: 1052672, O_NONBLOCK: 2048
   });
 })();
+
+// ---- child_process over the libuv natives (__spawn, __spawnSync, __childEvent) ----
+(function () {
+  var EE = __builtinModules.events;
+  var stream = __builtinModules.stream;
+  var SIGNALS = { 1: 'SIGHUP', 2: 'SIGINT', 3: 'SIGQUIT', 6: 'SIGABRT', 9: 'SIGKILL', 10: 'SIGUSR1', 11: 'SIGSEGV',
+    12: 'SIGUSR2', 13: 'SIGPIPE', 14: 'SIGALRM', 15: 'SIGTERM' };
+  var SIGNUM = {};
+  Object.keys(SIGNALS).forEach(function (k) { SIGNUM[SIGNALS[k]] = +k; });
+
+  function toBuf(u8) { return Buffer.from(new Uint8Array(u8)); }
+  function stdioSpec(stdio) {
+    if (stdio === undefined || stdio === 'pipe') return 'ppp';
+    if (stdio === 'inherit') return 'iii';
+    if (stdio === 'ignore') return 'nnn';
+    var out = '';
+    for (var i = 0; i < 3; i++) {
+      var s = Array.isArray(stdio) ? stdio[i] : stdio;
+      out += s === 'inherit' || s === i ? 'i' : s === 'ignore' || s === undefined && i > 2 ? 'n' : 'p';
+    }
+    return out;
+  }
+  // cmd/args/opts as Node reads them; shell: true runs the command line through /bin/sh -c
+  function plan(cmd, args, opts) {
+    if (!Array.isArray(args)) { opts = args; args = []; }
+    opts = opts || {};
+    var file = String(cmd), argv = args.map(String);
+    if (opts.shell) {
+      file = typeof opts.shell === 'string' ? opts.shell : '/bin/sh';
+      argv = ['-c', [String(cmd)].concat(argv).join(' ')];
+    }
+    var env = opts.env || process.env;
+    return { file: file, args: argv, cwd: opts.cwd || '',
+      envNul: Object.keys(env).map(function (k) { return k + '=' + env[k]; }).join('\0'),
+      spec: stdioSpec(opts.stdio), encoding: opts.encoding, input: opts.input };
+  }
+  function argNul(p) { return [p.file].concat(p.args).join('\0'); }
+  function cmdLine(file, args) { return [file].concat(args).join(' '); }
+
+  var live = Object.create(null);
+  function signalOf(n) { return n ? (SIGNALS[n] || 'SIG' + n) : null; }
+  function maybeClose(id) {
+    var rec = live[id];
+    if (!rec || !rec.exited || rec.pending > 0) return;
+    delete live[id];
+    rec.child.emit('close', rec.code, rec.signal);
+  }
+
+  function ChildProcess() { EE.call(this); this.pid = undefined; this.exitCode = null; this.signalCode = null; this.killed = false; }
+  ChildProcess.prototype = Object.create(EE.prototype);
+  ChildProcess.prototype.constructor = ChildProcess;
+  ChildProcess.prototype.kill = function (sig) {
+    if (this._id === undefined || this.exitCode !== null || this.signalCode !== null) return false;
+    var n = typeof sig === 'number' ? sig : (SIGNUM[sig || 'SIGTERM'] || 15);
+    var ok = __childKill(this._id, n);
+    if (ok) this.killed = true;
+    return ok;
+  };
+
+  function spawn(cmd, args, opts) {
+    var p = plan(cmd, args, opts);
+    var child = new ChildProcess();
+    var id = __spawn(p.file, argNul(p), p.cwd, p.envNul, p.spec);
+    if (typeof id === 'string') {
+      var err = new Error('spawn ' + p.file + ' ' + id);
+      err.errno = id; err.code = id; err.syscall = 'spawn ' + p.file; err.path = p.file; err.spawnargs = p.args;
+      process.nextTick(function () { child.emit('error', err); child.emit('close', -2, null); });
+      return child;
+    }
+    child._id = id;
+    child.pid = __childPid(id);
+    var piped = 0;
+    var rec = live[id] = { child: child, pending: 0, exited: false, code: null, signal: null };
+    if (p.spec[0] === 'p') {
+      child.stdin = new stream.Writable({
+        write: function (chunk, enc, cb) { __childWrite(id, typeof chunk === 'string' ? Buffer.from(chunk, enc) : chunk); cb(); },
+        final: function (cb) { __childEnd(id); cb(); }
+      });
+    } else child.stdin = null;
+    [1, 2].forEach(function (fd) {
+      var name = fd === 1 ? 'stdout' : 'stderr';
+      if (p.spec[fd] === 'p') {
+        piped++; rec.pending++;
+        child[name] = new stream.Readable({ read: function () {} });
+      } else child[name] = null;
+    });
+    rec.streams = child;
+    child._ended = 0;
+    child._expectEnds = piped;
+    if (p.input !== undefined && child.stdin) { child.stdin.end(p.input); }
+    return child;
+  }
+  globalThis.__childEvent = function (id, type, a, b) {
+    var rec = live[id];
+    if (!rec) return;
+    var child = rec.child;
+    if (type === 'data') {
+      var s = a === 1 ? child.stdout : child.stderr;
+      if (s) s.push(toBuf(b));
+    } else if (type === 'end') {
+      var st = a === 1 ? child.stdout : child.stderr;
+      if (st) st.push(null);
+      rec.pending--;
+      maybeClose(id);
+    } else if (type === 'exit') {
+      rec.exited = true;
+      rec.code = a === 0 && b ? null : a;
+      rec.signal = signalOf(b);
+      child.exitCode = rec.code;
+      child.signalCode = rec.signal;
+      child.emit('exit', rec.code, rec.signal);
+      maybeClose(id);
+    }
+  };
+
+  function finish(child, encoding, cb, cmdText, cmdFile, cmdArgs) {
+    var out = [], err = [];
+    var enc = encoding && encoding !== 'buffer' ? encoding : null;
+    child.stdout && child.stdout.on('data', function (c) { out.push(c); });
+    child.stderr && child.stderr.on('data', function (c) { err.push(c); });
+    child.on('close', function (code, signal) {
+      var so = Buffer.concat(out), se = Buffer.concat(err);
+      var stdout = enc ? so.toString(enc) : so, stderr = enc ? se.toString(enc) : se;
+      var e = null;
+      if (code !== 0) {
+        e = new Error('Command failed: ' + cmdText + '\n' + se.toString());
+        e.code = code; e.killed = child.killed; e.signal = signal; e.cmd = cmdText;
+      }
+      cb && cb(e, stdout, stderr);
+    });
+    child.on('error', function (er) { cb && cb(er, enc ? '' : Buffer.alloc(0), enc ? '' : Buffer.alloc(0)); cb = null; });
+  }
+  function exec(command, opts, cb) {
+    if (typeof opts === 'function') { cb = opts; opts = {}; }
+    opts = Object.assign({}, opts || {}, { shell: opts && opts.shell || true });
+    var child = spawn(command, [], opts);
+    finish(child, opts.encoding || 'utf8', cb, command, '/bin/sh', []);
+    return child;
+  }
+  function execFile(file, args, opts, cb) {
+    if (typeof args === 'function') { cb = args; args = []; opts = {}; }
+    else if (typeof opts === 'function') { cb = opts; opts = Array.isArray(args) ? {} : args; if (!Array.isArray(args)) args = []; }
+    if (!Array.isArray(args)) { opts = args; args = []; }
+    opts = opts || {};
+    var child = spawn(file, args, opts);
+    finish(child, opts.encoding || 'utf8', cb, cmdLine(file, args), file, args);
+    return child;
+  }
+
+  function spawnSync(cmd, args, opts) {
+    var p = plan(cmd, args, opts);
+    var input = p.input === undefined ? new Uint8Array(0) : (typeof p.input === 'string' ? Buffer.from(p.input) : p.input);
+    var r = __spawnSync(p.file, argNul(p), p.cwd, p.envNul, p.spec, input);
+    var enc = p.encoding && p.encoding !== 'buffer' ? p.encoding : null;
+    var so = toBuf(r.stdout), se = toBuf(r.stderr);
+    var stdout = p.spec[1] === 'p' ? (enc ? so.toString(enc) : so) : null;
+    var stderr = p.spec[2] === 'p' ? (enc ? se.toString(enc) : se) : null;
+    var res = { pid: 0, output: [null, stdout, stderr], stdout: stdout, stderr: stderr,
+      status: r.exited ? r.status : null, signal: r.exited && r.signal ? signalOf(r.signal) : null };
+    if (r.error) {
+      var err = new Error('spawnSync ' + p.file + ' ' + r.error);
+      err.errno = r.error; err.code = r.error; err.syscall = 'spawnSync ' + p.file; err.path = p.file; err.spawnargs = p.args;
+      res.error = err; res.status = null;
+    }
+    return res;
+  }
+  function execSync(command, opts) {
+    opts = Object.assign({}, opts || {});
+    var r = spawnSync(command, [], Object.assign({ shell: true }, opts, { stdio: opts.stdio || ['pipe', 'pipe', 'inherit'] }));
+    if (r.error) throw r.error;
+    if (r.stderr && r.stderr.length && (!opts.stdio || opts.stdio === 'pipe')) process.stderr.write(r.stderr.toString());
+    if (r.status !== 0) {
+      var e = new Error('Command failed: ' + command + '\n' + (r.stderr ? r.stderr.toString() : ''));
+      e.status = r.status; e.signal = r.signal; e.output = r.output; e.stdout = r.stdout; e.stderr = r.stderr; e.pid = r.pid;
+      throw e;
+    }
+    return r.stdout;
+  }
+  function execFileSync(file, args, opts) {
+    if (!Array.isArray(args)) { opts = args; args = []; }
+    var r = spawnSync(file, args, Object.assign({}, opts || {}));
+    if (r.error) throw r.error;
+    if (r.status !== 0) {
+      var e = new Error('Command failed: ' + cmdLine(file, args) + '\n' + (r.stderr ? r.stderr.toString() : ''));
+      e.status = r.status; e.signal = r.signal; e.output = r.output; e.stdout = r.stdout; e.stderr = r.stderr;
+      throw e;
+    }
+    return r.stdout;
+  }
+  __builtinModules.child_process = {
+    spawn: spawn, exec: exec, execFile: execFile,
+    spawnSync: spawnSync, execSync: execSync, execFileSync: execFileSync, ChildProcess: ChildProcess
+  };
+})();

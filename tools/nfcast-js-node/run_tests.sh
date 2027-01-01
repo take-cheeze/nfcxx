@@ -25,6 +25,7 @@ check bt t_buf.js
 check cr t_cr.js
 check as t_as.js
 check zl t_zl.js
+check cp t_cp.js
 # http_parser: the reader's output against a hand-written parse of the same request
 (cd "$here/tests/zl" && "$node_bin" expect_http.js > /tmp/nfcast-n.$$ && "$host" "$prelude" t_http.js > /tmp/nfcast-f.$$ 2>&1)
 if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    zl/t_http.js"

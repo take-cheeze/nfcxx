@@ -1,0 +1,20 @@
+execSync sync-hello
+
+execSyncEnc abc
+spawnSync [3,null,"out\n","err\n"]
+spawnSyncEnc x
+spawnSyncMissing ["ENOENT",null]
+execSyncFail [4,"Command failed: exit 4"]
+execFileSync bar
+
+cwd /
+
+stdinSync piped in
+exec [null,"async-hello\n",""]
+execFail [2,false,null,"","oops\n"]
+execFile [null,"file-arg\n"]
+spawnCat [0,null,"line one\nline two\n"]
+spawnExit [5,null]
+spawnClose 5
+spawnErr ["ENOENT","spawn no-such-command-xyz",[]]
+killed [null,"SIGTERM"]

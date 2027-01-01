@@ -109,6 +109,76 @@ static std::string json_str(const std::string& s) {
   }
   return o + "\"";
 }
+// ---- child processes over libuv (uv_spawn). Asynchronous children report through globalThis.__childEvent(id, type, a, b):
+// "data" (fd, bytes), "end" (fd), "exit" (status, signal). spawnSync runs its own loop so that the main loop is not re-entered.
+static std::vector<std::string> split_nul(const std::string& s) {
+  std::vector<std::string> v;
+  if (s.empty()) return v;
+  size_t i = 0;
+  for (;;) {
+    size_t j = s.find('\0', i);
+    if (j == std::string::npos) { v.push_back(s.substr(i)); break; }
+    v.push_back(s.substr(i, j - i));
+    i = j + 1;
+  }
+  return v;
+}
+struct Proc;
+struct ChildPipe { uv_pipe_t h; Proc* p; int fd; bool open; };
+struct Proc { int id = 0; uv_process_t proc; ChildPipe pipes[3]; int handles = 0; };
+static std::map<int, Proc*> g_procs;
+static int g_nextProc = 1;
+static void child_release(Proc* p) { if (--p->handles == 0) { g_procs.erase(p->id); delete p; } }
+static void child_pipe_closed(uv_handle_t* h) { child_release(((ChildPipe*)h->data)->p); }
+static void child_proc_closed(uv_handle_t* h) { child_release((Proc*)h->data); }
+static void child_emit(int id, const char* type, Value a, Value b) {
+  State& S = *G;
+  Ref ra(S, a), rb(S, b);
+  Value fn = S.get_global("__childEvent");
+  std::vector<Value> args = {Value::number(id), S.str(type), ra.get(), rb.get()};
+  Result res = S.call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
+static void child_alloc(uv_handle_t*, size_t n, uv_buf_t* b) { b->base = (char*)std::malloc(n); b->len = n; }
+static void child_read(uv_stream_t* s, ssize_t n, const uv_buf_t* b) {
+  ChildPipe* cp = (ChildPipe*)s->data;
+  Proc* p = cp->p;
+  if (n > 0) {
+    child_emit(p->id, "data", Value::number(cp->fd), G->array_buffer(b->base, (size_t)n));
+  } else if (n < 0) {
+    uv_read_stop(s);
+    cp->open = false;
+    child_emit(p->id, "end", Value::number(cp->fd), Value());
+    uv_close((uv_handle_t*)s, child_pipe_closed);
+  }
+  std::free(b->base);
+}
+static void child_exit(uv_process_t* h, int64_t status, int sig) {
+  Proc* p = (Proc*)h->data;
+  child_emit(p->id, "exit", Value::number((double)status), Value::number(sig));
+  uv_close((uv_handle_t*)h, child_proc_closed);
+}
+struct WReq { uv_write_t w; uv_buf_t buf; std::string data; };
+static void child_write_done(uv_write_t* w, int) { delete (WReq*)w; }
+struct SReq { uv_shutdown_t s; };
+static void child_shutdown_done(uv_shutdown_t* s, int) { uv_close((uv_handle_t*)s->handle, child_pipe_closed); delete (SReq*)s; }
+// spawnSync: a loop of its own, so that a synchronous child inside a callback does not re-enter the main loop.
+struct SyncCtx { uv_loop_t loop; uv_pipe_t pipes[3]; bool open[3] = {false, false, false}; std::string out[3];
+  uv_process_t proc; bool exited = false; int64_t status = 0; int sig = 0; int handles = 0; };
+static void sync_closed(uv_handle_t* h) { ((SyncCtx*)h->data)->handles--; }
+static void sync_read(uv_stream_t* s, ssize_t n, const uv_buf_t* b) {
+  SyncCtx* c = (SyncCtx*)s->data;
+  int fd = (int)((uv_pipe_t*)s - c->pipes);
+  if (n > 0) c->out[fd].append(b->base, (size_t)n);
+  else if (n < 0) { uv_read_stop(s); c->open[fd] = false; uv_close((uv_handle_t*)s, sync_closed); }
+  std::free(b->base);
+}
+static void sync_exit(uv_process_t* h, int64_t status, int sig) {
+  SyncCtx* c = (SyncCtx*)h->data;
+  c->exited = true; c->status = status; c->sig = sig;
+  uv_close((uv_handle_t*)h, sync_closed);
+}
+static void sync_shutdown_done(uv_shutdown_t* s, int) { uv_close((uv_handle_t*)s->handle, sync_closed); delete (SReq*)s; }
 static Value err_obj(State& S, int code, const std::string& syscall, const std::string& path) {
   std::string name = uv_err_name(code), text = name + ": " + uv_strerror(code) + ", " + syscall;
   if (!path.empty()) text += " '" + path + "'";
@@ -554,6 +624,159 @@ int main(int argc, char** argv) {
     unsigned char out[EVP_MAX_MD_SIZE]; unsigned int len = 0;
     if (!HMAC(md, k ? k : empty, (int)kn, p ? p : empty, n, out, &len)) return NRes::ret(Value());
     return NRes::ret(S.array_buffer(out, len));
+  }));
+  // ---- child processes (see the helpers above) ----
+  // __spawn(file, argsNul, cwd, envNul, stdio) -> id, or the libuv error name. stdio: one letter per fd, p pipe, i inherit, n ignore
+  S.set_global("__spawn", S.native("__spawn", [](State& S, const CallArgs& a, void*) {
+    std::string file = S.str_utf8(a[0]), cwd = S.str_utf8(a[2]), spec = S.str_utf8(a[4]);
+    std::vector<std::string> argv = split_nul(S.str_utf8(a[1])), envv = split_nul(S.str_utf8(a[3]));
+    std::vector<char*> cargs, cenv;
+    for (auto& s : argv) cargs.push_back(&s[0]);
+    cargs.push_back(nullptr);
+    for (auto& s : envv) cenv.push_back(&s[0]);
+    cenv.push_back(nullptr);
+    uv_stdio_container_t stdio[3];
+    Proc* p = new Proc();
+    p->id = g_nextProc++;
+    for (int i = 0; i < 3; i++) {
+      char c = i < (int)spec.size() ? spec[i] : 'n';
+      if (c == 'p') {
+        ChildPipe* cp = &p->pipes[i];
+        cp->p = p; cp->fd = i; cp->open = true;
+        uv_pipe_init(L, &cp->h, 0);
+        cp->h.data = cp;
+        stdio[i].flags = (uv_stdio_flags)(UV_CREATE_PIPE | (i == 0 ? UV_READABLE_PIPE : UV_WRITABLE_PIPE));
+        stdio[i].data.stream = (uv_stream_t*)&cp->h;
+        p->handles++;
+      } else if (c == 'i') {
+        stdio[i].flags = UV_INHERIT_FD; stdio[i].data.fd = i;
+      } else {
+        stdio[i].flags = UV_IGNORE;
+      }
+    }
+    uv_process_options_t opts;
+    std::memset(&opts, 0, sizeof opts);
+    opts.exit_cb = child_exit;
+    opts.file = file.c_str();
+    opts.args = cargs.data();
+    opts.env = cenv.data();
+    opts.cwd = cwd.empty() ? nullptr : cwd.c_str();
+    opts.stdio_count = 3;
+    opts.stdio = stdio;
+    int rc = uv_spawn(L, &p->proc, &opts);
+    if (rc < 0) {
+      p->proc.data = p;
+      p->handles++;
+      uv_close((uv_handle_t*)&p->proc, child_proc_closed);
+      for (int i = 0; i < 3; i++) if (spec.size() > (size_t)i && spec[i] == 'p') uv_close((uv_handle_t*)&p->pipes[i].h, child_pipe_closed);
+      return NRes::ret(S.str(uv_err_name(rc)));
+    }
+    p->proc.data = p;
+    p->handles++;
+    g_procs[p->id] = p;
+    for (int i = 1; i < 3; i++) if (spec.size() > (size_t)i && spec[i] == 'p') uv_read_start((uv_stream_t*)&p->pipes[i].h, child_alloc, child_read);
+    return NRes::ret(Value::number(p->id));
+  }));
+  S.set_global("__childPid", S.native("__childPid", [](State& S, const CallArgs& a, void*) {
+    auto it = g_procs.find((int)num(S, a[0]));
+    return NRes::ret(Value::number(it == g_procs.end() ? 0 : it->second->proc.pid));
+  }));
+  S.set_global("__childWrite", S.native("__childWrite", [](State& S, const CallArgs& a, void*) {
+    auto it = g_procs.find((int)num(S, a[0]));
+    std::string data;
+    if (it == g_procs.end() || !it->second->pipes[0].open || !bytes_of(S, a[1], data)) return NRes::ret(Value::boolean(false));
+    WReq* r = new WReq();
+    r->data = data;
+    r->buf = uv_buf_init(&r->data[0], r->data.size());
+    uv_write(&r->w, (uv_stream_t*)&it->second->pipes[0].h, &r->buf, 1, child_write_done);
+    return NRes::ret(Value::boolean(true));
+  }));
+  S.set_global("__childEnd", S.native("__childEnd", [](State& S, const CallArgs& a, void*) {
+    auto it = g_procs.find((int)num(S, a[0]));
+    if (it == g_procs.end() || !it->second->pipes[0].open) return NRes::ret(Value::boolean(false));
+    ChildPipe* cp = &it->second->pipes[0];
+    cp->open = false;
+    SReq* r = new SReq();
+    uv_shutdown(&r->s, (uv_stream_t*)&cp->h, child_shutdown_done);
+    return NRes::ret(Value::boolean(true));
+  }));
+  S.set_global("__childKill", S.native("__childKill", [](State& S, const CallArgs& a, void*) {
+    auto it = g_procs.find((int)num(S, a[0]));
+    if (it == g_procs.end()) return NRes::ret(Value::boolean(false));
+    return NRes::ret(Value::boolean(uv_process_kill(&it->second->proc, (int)num(S, a[1])) == 0));
+  }));
+  // __spawnSync(file, argsNul, cwd, envNul, stdio, input) -> {error, exited, status, signal, stdout, stderr}
+  S.set_global("__spawnSync", S.native("__spawnSync", [](State& S, const CallArgs& a, void*) {
+    std::string file = S.str_utf8(a[0]), cwd = S.str_utf8(a[2]), spec = S.str_utf8(a[4]), input;
+    if (!bytes_of(S, a[5], input)) input.clear();
+    std::vector<std::string> argv = split_nul(S.str_utf8(a[1])), envv = split_nul(S.str_utf8(a[3]));
+    std::vector<char*> cargs, cenv;
+    for (auto& s : argv) cargs.push_back(&s[0]);
+    cargs.push_back(nullptr);
+    for (auto& s : envv) cenv.push_back(&s[0]);
+    cenv.push_back(nullptr);
+    SyncCtx* c = new SyncCtx();
+    uv_loop_init(&c->loop);
+    uv_stdio_container_t stdio[3];
+    for (int i = 0; i < 3; i++) {
+      char k = i < (int)spec.size() ? spec[i] : 'n';
+      if (k == 'p') {
+        uv_pipe_init(&c->loop, &c->pipes[i], 0);
+        c->pipes[i].data = c; c->open[i] = true; c->handles++;
+        stdio[i].flags = (uv_stdio_flags)(UV_CREATE_PIPE | (i == 0 ? UV_READABLE_PIPE : UV_WRITABLE_PIPE));
+        stdio[i].data.stream = (uv_stream_t*)&c->pipes[i];
+      } else if (k == 'i') {
+        stdio[i].flags = UV_INHERIT_FD; stdio[i].data.fd = i;
+      } else {
+        stdio[i].flags = UV_IGNORE;
+      }
+    }
+    uv_process_options_t opts;
+    std::memset(&opts, 0, sizeof opts);
+    opts.exit_cb = sync_exit;
+    opts.file = file.c_str();
+    opts.args = cargs.data();
+    opts.env = cenv.data();
+    opts.cwd = cwd.empty() ? nullptr : cwd.c_str();
+    opts.stdio_count = 3;
+    opts.stdio = stdio;
+    std::string err;
+    int rc = uv_spawn(&c->loop, &c->proc, &opts);
+    if (rc < 0) {
+      err = uv_err_name(rc);
+      c->proc.data = c; c->handles++;
+      uv_close((uv_handle_t*)&c->proc, sync_closed);
+      for (int i = 0; i < 3; i++) if (c->open[i]) uv_close((uv_handle_t*)&c->pipes[i], sync_closed);
+    } else {
+      c->proc.data = c; c->handles++;
+      if (c->open[0]) {
+        if (!input.empty()) {
+          WReq* w = new WReq();
+          w->data = input;
+          w->buf = uv_buf_init(&w->data[0], w->data.size());
+          uv_write(&w->w, (uv_stream_t*)&c->pipes[0], &w->buf, 1, child_write_done);
+        }
+        SReq* sh = new SReq();
+        uv_shutdown(&sh->s, (uv_stream_t*)&c->pipes[0], sync_shutdown_done);
+        c->open[0] = false;
+      }
+      for (int i = 1; i < 3; i++) if (c->open[i]) uv_read_start((uv_stream_t*)&c->pipes[i], child_alloc, sync_read);
+      uv_run(&c->loop, UV_RUN_DEFAULT);
+    }
+    uv_run(&c->loop, UV_RUN_DEFAULT);
+    uv_loop_close(&c->loop);
+    Value o = S.object();
+    S.define(o, "error", err.empty() ? Value() : S.str(err));
+    S.define(o, "exited", Value::boolean(c->exited));
+    S.define(o, "status", Value::number((double)c->status));
+    S.define(o, "signal", Value::number(c->sig));
+    static const char none[1] = {0};
+    for (int i = 1; i < 3; i++) {
+      const std::string& b = c->out[i];
+      S.define(o, i == 1 ? "stdout" : "stderr", S.array_buffer(b.empty() ? none : b.data(), b.size()));
+    }
+    delete c;
+    return NRes::ret(o);
   }));
   // __env() -> JSON object of the process environment
   S.set_global("__env", S.native("__env", [](State& S, const CallArgs&, void*) {
