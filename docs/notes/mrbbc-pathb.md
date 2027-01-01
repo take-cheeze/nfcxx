@@ -1772,6 +1772,14 @@ false. A receiver that may have readers made at run time is not covered, nor is 
 `--no-flow-core-results` turns it off. Variables with a kind: optcarrot's PPU 23 of 70 before, 35 after; DOOM's Renderer
 10 of 47 before, 13 after.
 
+`UNPACK_KINDS`: what a multiple assignment reads from an Array (`AREF`) has the element's kind, and nil past the end, when
+the Array is (1) a literal made in the same straight line that nothing but these reads has used since, and that no block reads
+or writes, or (2) a constant that is one frozen literal: its name is assigned once in the program, by `ARRAY`, `freeze`,
+`SETCONST` with no jump between, `freeze` is the builtin's, and the program has closed constants and no `const_set`,
+`remove_const`, `autoload` or `const_missing`. A constant that is not frozen has no kinds, whether or not anything changes
+it; an element that is itself an Array or a Hash has none either. `--no-unpack-kinds` turns it off. It changes nothing in
+optcarrot (`DUMMY_FRAME` and `BOOT_FRAME` are not frozen, and its computed `const_get` can reach them) or in DOOM.
+
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 What a kind covers:

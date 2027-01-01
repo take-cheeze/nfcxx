@@ -237,6 +237,8 @@ struct LowerOptions {
   bool no_flt_round = false;
   // CORE_RESULTS off (--no-flow-core-results): a send only core answers, and a comparison, have no kind in type flow
   bool no_flow_core_results = false;
+  // UNPACK_KINDS off (--no-unpack-kinds): what a multiple assignment reads from an Array (AREF) has no kind in type flow
+  bool no_unpack_kinds = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while

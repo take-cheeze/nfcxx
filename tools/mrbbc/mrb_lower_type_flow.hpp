@@ -264,6 +264,107 @@ int flow_compare_result(const Shared &sh, const std::string &name, int a, int b)
                                                                                                   : static_cast<int>(kTyNone);
 }
 
+// UNPACK_KINDS (docs/notes/mrbbc-pathb.md, "Type flow"): the constants that are one frozen Array literal. A constant's name
+// has one assignment in the program, `ARRAY`, `freeze`, `SETCONST` in a straight line, and no const_set, remove_const or
+// autoload is anywhere (the closed constants; freeze is the builtin's). The elements' kinds are the flow's to find.
+void flow_unpack_prepare(const Shared &sh, const std::vector<const mrb::Irep *> &all) {
+  if (!g_unpack_kinds || !sh.closed_world_consts || sh.defined.count("freeze") != 0 || sh.native_names.count("freeze") != 0 ||
+      !core_freeze_ok(sh))
+    return;
+  std::map<std::string, int> sets;
+  std::map<std::string, std::pair<const mrb::Irep *, std::size_t>> at;
+  for (const mrb::Irep *irep : all) {
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (is_send(in.op) || in.op == mrb::OP_LOADSYM) {
+        const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "const_set" || name == "remove_const" || name == "autoload" || name == "const_missing") return;
+      }
+      if (in.op != mrb::OP_SETCONST && in.op != mrb::OP_SETMCNST) continue;
+      const std::string name = last_name_segment(sym_at(*irep, in.args.at(1), in.pc));
+      ++sets[name];
+      if (in.op == mrb::OP_SETCONST) at[name] = {irep, i};
+    }
+  }
+  for (const auto &c : at) {
+    if (sets[c.first] != 1) continue;
+    const mrb::Irep *irep = c.second.first;
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
+    const std::size_t set = c.second.second;
+    if (set < 2) continue;
+    const mrb::Insn &fr = insns[set - 1], &ar = insns[set - 2];
+    const std::uint32_t r = insns[set].args.at(0);
+    if ((ar.op != mrb::OP_ARRAY && ar.op != mrb::OP_ARRAY2) || ar.args.at(0) != r || (fr.op != mrb::OP_SEND0 && fr.op != mrb::OP_SEND) ||
+        fr.args.at(0) != r || (fr.op == mrb::OP_SEND && fr.args.at(2) != 0) || sym_at(*irep, fr.args.at(1), fr.pc) != "freeze")
+      continue;
+    const std::set<std::size_t> landing = landing_pcs(*irep, insns);
+    if (landing.count(fr.pc) != 0 || landing.count(insns[set].pc) != 0) continue;
+    const std::size_t count = ar.op == mrb::OP_ARRAY ? ar.args.at(1) : ar.args.at(2);
+    g_flow.unpack_consts[c.first] = {irep, set - 2, set, std::vector<int>(count, static_cast<int>(kTyBot))};
+  }
+}
+
+// UNPACK_KINDS: the kind of what the AREF at insns[at] gives, or kTyNone. Its Array is in a register that is written, with no
+// jump landing in between, by an Array literal no instruction since has used (but other reads of its elements), that no
+// block reads or writes; or by a read of a frozen constant Array (flow_unpack_prepare). An index past the end gives nil.
+// (An element that is a site's Array has no kind: ARRAY_ELEMS does not follow this path.)
+int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
+                     const std::set<std::size_t> &landing, const std::set<std::uint32_t> &captured, const std::vector<RegFacts> &facts) {
+  if (!g_unpack_kinds) return kTyNone;
+  const mrb::Insn &aref = insns[at];
+  const std::uint32_t src = aref.args.at(1), index = aref.args.at(2);
+  if (captured.count(src) != 0 || landing.count(aref.pc) != 0) return kTyNone;
+  std::size_t j = at;
+  bool literal = false;
+  while (true) {
+    if (j == 0) return kTyNone;
+    const mrb::Insn &w = insns[--j];
+    if (is_jump_op(w.op)) return kTyNone;
+    if (ext_prefix(w)) continue;
+    const RegUse u = reg_use(w);
+    if (std::count(u.def.begin(), u.def.end(), src) != 0) {
+      if (w.args.empty() || w.args[0] != src) return kTyNone;
+      literal = w.op == mrb::OP_ARRAY || w.op == mrb::OP_ARRAY2;
+      if (!literal && w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return kTyNone;
+      break;
+    }
+    // (a call's frame starts at its register, so one at or below src may write it)
+    if ((is_send(w.op) || w.op == mrb::OP_SUPER) && w.args.at(0) <= src) return kTyNone;
+    if (std::count(u.use.begin(), u.use.end(), src) != 0 && !(w.op == mrb::OP_AREF && w.args.at(1) == src)) return kTyNone;
+    if (landing.count(w.pc) != 0) return kTyNone;
+  }
+  const mrb::Insn &from = insns[j];
+  int k = kTyNil;
+  if (literal) {
+    std::function<bool(const mrb::Irep &)> shared = [&](const mrb::Irep &ir) {
+      for (const mrb::Irep &child : ir.reps) {
+        for (const mrb::Insn &in : decode_lowered(child)) {
+          if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == src) return true;
+        }
+        if (shared(child)) return true;
+      }
+      return false;
+    };
+    if (shared(irep)) return kTyNone;
+    const std::uint32_t count = from.op == mrb::OP_ARRAY ? from.args.at(1) : from.args.at(2);
+    const std::uint32_t first = from.op == mrb::OP_ARRAY ? from.args.at(0) : from.args.at(1);
+    if (index < count) {
+      const auto it = facts[j].find(first + index);
+      k = it == facts[j].end() ? static_cast<int>(kTyNone) : it->second;
+    }
+  } else {
+    const std::string name = sym_at(irep, from.args.at(1), from.pc);
+    const auto c = g_flow.unpack_consts.find(last_name_segment(name));
+    if (c == g_flow.unpack_consts.end()) return kTyNone;
+    const CRes r = const_resolve(sh, irep, name);
+    if (from.op != mrb::OP_GETCONST || (r.kind != CKind::Lexical && r.kind != CKind::Top) || sh.def_nonclass.count(r.def) == 0)
+      return kTyNone;
+    if (index < c->second.elems.size()) k = c->second.elems[index];
+  }
+  return k != kTyBot && arrs_class(ty_strip_nil(k)) >= 0 ? static_cast<int>(kTyNone) : k;
+}
+
 // BLOCK_UPVARS, the parameters of a block a builtin runs and INIT_HELPERS: the builtins of Array, Hash, String, Integer and
 // Range that call their block before they return and keep it nowhere
 const std::set<std::string> kFlowRunsNow = {
@@ -1388,6 +1489,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   for (const auto &w : open_writes) {
     if (fl.ivar_none.count(w.first) == 0) fl.writes[w.first][w.second] = kTyNone;
   }
+  flow_unpack_prepare(sh, all);
   fl.on = true;
   // ARRAY_ELEMS: not in a program that finds objects by their class (ObjectSpace.each_object)
   g_arrs.on = g_array_elems;
@@ -2121,6 +2223,17 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
           }
         }
+        if (in.op == mrb::OP_SETCONST) {  // (UNPACK_KINDS: the elements of a frozen constant Array's literal)
+          for (auto &c : fl.unpack_consts) {
+            if (c.second.irep != &irep || c.second.set != i) continue;
+            const mrb::Insn &ar = b.insns[c.second.array];
+            const std::uint32_t first = ar.op == mrb::OP_ARRAY ? ar.args.at(0) : ar.args.at(1);
+            for (std::size_t e = 0; e < c.second.elems.size(); ++e) {
+              const auto it = tf[c.second.array].find(first + static_cast<std::uint32_t>(e));
+              add(c.second.elems[e], it == tf[c.second.array].end() ? static_cast<int>(kTyNone) : it->second);
+            }
+          }
+        }
         if (in.op == mrb::OP_RETURN_BLK || (method_body && in.op == mrb::OP_RETURN)) give(kind(in.args.at(0)));
         else if (method_body && in.op == mrb::OP_RETSELF) give(kind(0));
         else if (method_body && (in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE)) give(kTyBool);
@@ -2405,6 +2518,12 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       if (g_arrs.on && own != fl.owner.end() && flow_dyn_reach(ty_inst(own->second))) arrs_lose(kinds[0]);
     }
     if (changed || g_arrs.changed != 0) continue;
+    // (UNPACK_KINDS: a constant the flow never saw assigned has no kinds)
+    for (auto &c : fl.unpack_consts) {
+      for (int &k : c.second.elems) {
+        if (k == kTyBot) add(k, kTyNone);
+      }
+    }
     // a parameter no call gives a value: a method nothing calls, or one the rules above missed; its body proves nothing
     for (auto &p : fl.params) {
       for (int &k : p.second) {

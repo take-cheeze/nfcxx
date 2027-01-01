@@ -2855,6 +2855,8 @@ int flow_ivar(int id, const std::string &iv);
 int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
 int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc);
 int flow_compare_result(const Shared &sh, const std::string &name, int a, int b);
+int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
+                     const std::set<std::size_t> &landing, const std::set<std::uint32_t> &captured, const std::vector<RegFacts> &facts);
 bool flow_mm_reach(const Shared &sh, int recv, const std::string &name);
 const Shared *g_flow_sh = nullptr;
 
@@ -3203,6 +3205,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_AREF ||
                in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       f.erase(a);  // runs no program code: only the written register changes
+      if (in.op == mrb::OP_AREF && g_flow.on && g_flow_sh != nullptr) {
+        if (const int k = flow_unpack_kind(*g_flow_sh, irep, insns, i, landing, captured, in_facts); k != kTyNone) f[a] = k;
+      }
       // BLOCK_UPVARS: a register of the body this block is in, as it is while the builtin the block was given to runs it
       if (in.op == mrb::OP_GETUPVAR && g_arrs.on && in.args.at(2) == 0) {
         const auto up = g_arrs.upval.find({&irep, in.args.at(1)});

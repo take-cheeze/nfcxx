@@ -2169,6 +2169,38 @@ reader|none|v.to_f|class B; attr_reader :to_f; end
 TABLE
 fi
 
+# UNPACK_KINDS: what a multiple assignment reads from an Array literal or a frozen constant Array has the element's kind;
+# not when the Array may be changed, is not one literal, or an index is past its end, and not with --no-unpack-kinds
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_unpack == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want defs body; do
+    printf '%s\nclass H\n  def initialize(f = true)\n%b\n  end\n  def go = @x.tag\nend\nH.new.go\n' "$defs" "$body" > "$work/type_flow_unpack.rb"
+    mrbc -o "$work/type_flow_unpack.rite" "$work/type_flow_unpack.rb" > /dev/null 2>&1
+    for flags in "" --no-unpack-kinds; do
+      got=$("$work/lower" --value="$VALUE" $flags --report-facts "$work/type_flow_unpack.rite" 2> /dev/null | sed -n 's/.*\/go pc .* tag recv //p')
+      expect=$want
+      [ -n "$flags" ] && expect=none
+      if [ "$got" != "$expect" ]; then
+        echo "FAIL type_flow_unpack $label $flags: the receiver is '$got' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+literal|small|_ = 1|    a, @x = [1, 2]
+constant|small|A = [1, 2].freeze|    a, @x = A
+literal_past|none|_ = 1|    a, @x = [1]
+constant_past|none|A = [1].freeze|    a, @x = A
+unfrozen|none|A = [1, 2]|    a, @x = A
+mutated|none|A = [1, 2]; A[1] = "s"|    a, @x = A
+assigned_twice|none|A = [1, 2].freeze; class B; A = [1, "s"].freeze; end|    a, @x = A
+const_set|none|A = [1, 2].freeze; Object.const_set(:A, ["a", "b"])|    a, @x = A
+own_freeze|none|class Array; def freeze = self; end; A = [1, 2].freeze; A[1] = "s"|    a, @x = A
+alias|none|_ = 1|    arr = [1, 2]\n    o = arr\n    o[1] = "s"\n    a, @x = arr
+pushed|none|_ = 1|    arr = [1]\n    arr << "s"\n    a, @x = arr
+block|none|_ = 1|    arr = [1, 2]\n    b = -> { arr[1] = "s" }\n    b.call\n    a, @x = arr
+branch|none|_ = 1|    a, @x = f ? [1, 2] : [3, "s"]
+TABLE
+fi
+
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_require == $MRBBC_LOWER_ONLY ]]; then
   while read -r want closed loader; do
     cat > "$work/type_flow_require.rb" <<RUBY

@@ -1427,6 +1427,7 @@ bool g_send_ic_inline = true;
 bool g_iter_range_temp = true;  // ITER_RANGE_TEMP (iter_range_temp)
 bool g_flt_round = true;  // FLT_ROUND (fround_kind)
 bool g_flow_core_results = true;  // CORE_RESULTS (flow_core_result)
+bool g_unpack_kinds = true;  // UNPACK_KINDS (flow_unpack_kind)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
@@ -1661,6 +1662,14 @@ struct TypeFlow {
   std::map<std::string, std::map<int, int>> writes;            // an ivar -> (class id -> what its methods store there)
   std::set<std::string> ivar_none;                             // the ivars that code without a known self stores
   std::set<std::pair<int, std::string>> assured;               // (class id, ivar): set before any other code sees the object
+  // UNPACK_KINDS: a constant that is one frozen Array literal -> the SETCONST that makes it, its ARRAY's index there, and the
+  // elements' kinds (flow_unpack_prepare)
+  struct ConstArray {
+    const mrb::Irep *irep;
+    std::size_t array, set;
+    std::vector<int> elems;
+  };
+  std::map<std::string, ConstArray> unpack_consts;
   std::vector<std::set<int>> related;                          // a class id -> the ids on its chain, its own and its subclasses'
   std::set<int> covered;                                       // the classes whose instances the program alone makes and handles
   std::map<int, int> owner;                                    // an instance method's or accessor's number -> its class id
@@ -7467,6 +7476,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
+  g_unpack_kinds = !options.no_unpack_kinds;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
@@ -7619,6 +7629,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_array_elems = options.array_elems;
   g_flow_core_results = !options.no_flow_core_results;
   g_struct_flow = options.struct_flow;
+  g_unpack_kinds = !options.no_unpack_kinds;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -8815,6 +8826,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
+  g_unpack_kinds = !options.no_unpack_kinds;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_cmp_direct = options.cmp_direct && !g_compact;
