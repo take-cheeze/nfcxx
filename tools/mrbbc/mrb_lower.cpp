@@ -1440,6 +1440,10 @@ bool g_iter_range_temp = true;  // ITER_RANGE_TEMP (iter_range_temp)
 bool g_flt_round = true;  // FLT_ROUND (fround_kind)
 bool g_flow_core_results = true;  // CORE_RESULTS (flow_core_result)
 bool g_unpack_kinds = true;  // UNPACK_KINDS (flow_unpack_kind)
+bool g_flow_map_sites = true;    // MAP_SITES (flow_map_site)
+bool g_flow_iter_params = true;  // ITER_PARAMS (flow_yielded_int)
+bool g_flow_int_ops = true;      // INT_OPS (flow_int_op)
+bool g_flow_nil_arith = true;    // NIL_ARITH (flow_nil_lacks)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_attr_clear = true;  // ATTR_CLEAR (LowerOptions::no_attr_clear)
@@ -7694,6 +7698,10 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
   g_unpack_kinds = !options.no_unpack_kinds;
+  g_flow_map_sites = !options.no_flow_map_sites;
+  g_flow_iter_params = !options.no_flow_iter_params;
+  g_flow_int_ops = !options.no_flow_int_ops;
+  g_flow_nil_arith = !options.no_flow_nil_arith;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_kw_rebuild_elide = options.kw_rebuild_elide;
@@ -7852,6 +7860,10 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_flow_core_results = !options.no_flow_core_results;
   g_struct_flow = options.struct_flow;
   g_unpack_kinds = !options.no_unpack_kinds;
+  g_flow_map_sites = !options.no_flow_map_sites;
+  g_flow_iter_params = !options.no_flow_iter_params;
+  g_flow_int_ops = !options.no_flow_int_ops;
+  g_flow_nil_arith = !options.no_flow_nil_arith;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -9067,6 +9079,10 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
   g_unpack_kinds = !options.no_unpack_kinds;
+  g_flow_map_sites = !options.no_flow_map_sites;
+  g_flow_iter_params = !options.no_flow_iter_params;
+  g_flow_int_ops = !options.no_flow_int_ops;
+  g_flow_nil_arith = !options.no_flow_nil_arith;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_kw_rebuild_elide = options.kw_rebuild_elide;

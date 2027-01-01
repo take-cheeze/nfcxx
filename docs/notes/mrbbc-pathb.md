@@ -1796,6 +1796,35 @@ or writes, or (2) a constant that is one frozen literal: its name is assigned on
 it; an element that is itself an Array or a Hash has none either. `--no-unpack-kinds` turns it off. It changes nothing in
 optcarrot (`DUMMY_FRAME` and `BOOT_FRAME` are not frozen, and its computed `const_get` can reach them) or in DOOM.
 
+`INT_OPS` (`--no-flow-int-ops`): `&`, `|`, `^`, `<<`, `>>` and `%` of an Integer and an Integer give an Integer, where
+nothing of the program's or a native's answers the name for an Integer. Two small integers give a small one by `&`, `|`, `^`
+and `%`, and a small left operand by `>>` of a literal count of 0 or more. A maybe:Integer receiver counts for `<<`, `>>`
+and `%` (nil has none of them), not for `&`, `|`, `^` (`nil & 1` is false).
+
+`NIL_ARITH` (`--no-flow-nil-arith`): `+`, `-`, `*` and `/` with an operand that may be nil, the other kinds numbers, give
+what the numbers give: a nil right operand raises, and a nil left one does when NilClass has no method of the name and there
+is no `method_missing`. An element read is always maybe:, so an emulator's sums of elements had no kind.
+
+`ITER_PARAMS` (`--no-flow-iter-params`): the parameter of a block given to `Integer#times`, `upto`, `downto` or `step` is an
+Integer (small when the receiver, and for `step` the limit and step, are; `step` needs all three Integers), and of `each`,
+`map` and the like on a Range literal made just before with two Integer ends. The call must run the builtin (the test
+`BLOCK_UPVARS` uses), and a Range's `each` must be the builtin's too.
+
+`MAP_SITES` (`--no-flow-map-sites`): `map` or `collect`, with a block written at the call, of an Array or Range literal made
+just before, makes an Array of a site of its own (`ARRAY_ELEMS`) whose elements are the block's values. Not with a `break`
+in the block, and only where `map` and `each` of the receiver's class are the builtin's. It is decided from the instructions
+alone. A `map` of any other receiver gives an Array with no element kinds, as before.
+
+Measured on optcarrot (2027-01-01, callgrind, 180 less 60 frames): sends with no receiver kind 1230 of 2003 before, 1192
+after; variables with a kind PPU 40 of 70 before, 44 after, APU 10 of 21 before, 12 after, CPU 6 of 31 both. Instructions a
+frame 31.45M before, 31.39M after, all of the gain from `MAP_SITES` (PPU's `@name_lut`, `@attr_lut`, `@nmt_ref`,
+`@sp_map_buffer`). `run.sh`'s `type_flow_counts` table has the rows of the four rules; `flow_map_sites.rb`,
+`flow_int_ops.rb` and `flow_own_ops.rb` run them.
+
+What keeps optcarrot's hot variables without a kind: CPU's `send(*DISPATCH[@opcode])` may run any method of CPU, so no
+parameter of CPU's has one; what CPU reads from memory goes through `Method#[]`; and the PPU's and APU's registers are set
+from what CPU writes. None of the four rules reaches those.
+
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
 What a kind covers:

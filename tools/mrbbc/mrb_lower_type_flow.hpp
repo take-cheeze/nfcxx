@@ -980,6 +980,48 @@ bool flow_guarded_name(const std::string &name) {
   return false;
 }
 
+// ITER_PARAMS (docs/notes/mrbbc-pathb.md, "Type flow"): the kind of what the builtin of the call at `at` gives its block,
+// when it is an Integer: Integer#times, upto, downto and step of a receiver (and for step a limit and a step) proved
+// Integers, and an element of a Range literal made just before with two Integer ends. Small when every one of them is. The
+// caller has found that the call runs the builtin and nothing of the program's; tf has the facts before each instruction.
+template <class Facts>
+int flow_yielded_int(const Shared &sh, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing, std::size_t at,
+                     const std::string &name, int recv, const Facts &tf) {
+  const mrb::Insn &call = insns[at];
+  const std::uint32_t a = call.args.at(0);
+  const unsigned n = call.args.at(2) & 0x0f;
+  bool small = true, waiting = false;  // (waiting: an operand is not known yet, so neither is what is yielded)
+  auto integer = [&](std::size_t i, std::uint32_t r) {
+    const auto it = tf[i].find(r);
+    const int k = it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
+    waiting = waiting || k == kTyBot;
+    small = small && (k == kTySmall || k == kTyBot);
+    return k == kTyInt || k == kTySmall || k == kTyBot;
+  };
+  auto yields = [&] { return waiting ? static_cast<int>(kTyBot) : small ? static_cast<int>(kTySmall) : static_cast<int>(kTyInt); };
+  const int plain = ty_strip_nil(recv);
+  if (plain == kTyRng) {
+    if (!flow_class_core(sh, "each", "Range")) return kTyNone;  // (Enumerable's methods yield what each does)
+    const std::size_t made = flow_made_at(insns, landing, at, a);
+    if (made == static_cast<std::size_t>(-1) || (insns[made].op != mrb::OP_RANGE_INC && insns[made].op != mrb::OP_RANGE_EXC))
+      return kTyNone;
+    const std::uint32_t r = insns[made].args.at(0);
+    return integer(made, r) && integer(made, r + 1) ? yields() : static_cast<int>(kTyNone);
+  }
+  if (plain != kTyInt && plain != kTySmall) return kTyNone;
+  small = plain == kTySmall;
+  if (name == "times" && n == 0) return small ? kTySmall : kTyInt;
+  // (a limit of another kind: upto and downto still count from the receiver in steps of one, past the small range too)
+  if ((name == "upto" || name == "downto") && n == 1) return integer(at, a + 1) ? yields() : static_cast<int>(kTyInt);
+  if (name == "step" && (n == 1 || n == 2)) {
+    for (unsigned q = 1; q <= n; ++q) {
+      if (!integer(at, a + q)) return kTyNone;  // (a Float step or limit makes Floats)
+    }
+    return yields();
+  }
+  return kTyNone;
+}
+
 // COMPUTED_SEND_GUARD: the methods a computed send to a receiver of kind recv may select with argc arguments (-1: any
 // number, a splat or keywords): those the receiver may have (flow_targets) of every name, or of the names the send's name
 // is one of (names; "" alone: any), that take the count. A strict guarded name selects none: the runtime refuses it.
@@ -1620,6 +1662,22 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   // ARRAY_ELEMS: the blocks whose value the builtin they are given to does not keep (it tests it, or drops it), as the last
   // round found them, and as this one does
   std::set<const mrb::Irep *> value_dropped, value_dropped_now;
+  // MAP_SITES: the blocks of a literal's map, whose values are the elements of the new Array: block -> (the body, its pc)
+  std::map<const mrb::Irep *, std::pair<const mrb::Irep *, std::size_t>> map_blocks;
+  if (g_arrs.on) {
+    for (const mrb::Irep *irep : all) {
+      const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
+      std::set<std::size_t> landing;
+      bool have = false;
+      for (std::size_t i = 0; i < insns.size(); ++i) {
+        if (insns[i].op != mrb::OP_SENDB) continue;
+        if (!have) landing = landing_pcs(*irep, insns), have = true;
+        if (!flow_map_site(sh, *irep, insns, landing, i)) continue;
+        const std::size_t made = flow_made_at(insns, landing, i, insns[i].args[0] + 1);
+        map_blocks[&irep->reps[insns[made].args.at(1)]] = {irep, insns[i].pc};
+      }
+    }
+  }
   static const std::set<std::string> drops_value = {
       "each", "each_with_index", "each_index", "reverse_each", "each_with_object", "times", "upto", "downto", "step", "each_char",
       "each_byte", "each_key", "each_value", "each_pair", "any?", "all?", "none?", "one?", "select", "filter", "reject", "find",
@@ -2119,6 +2177,15 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                   if (bp.req == 2 && yields_pair.count(name) != 0) kinds[1] = arrs_read(recv);
                   if (bp.req == 1 && (name == "each_value" || name == "transform_values")) kinds[0] = arrs_read(recv);
                 }
+                // ITER_PARAMS: what a count or a Range literal yields is an Integer
+                if (verdict == 1 && g_flow_iter_params) {
+                  const int yielded = flow_yielded_int(sh, b.insns, landing_pcs(irep, b.insns), at, name, recv, tf);
+                  if (yielded != kTyNone) {
+                    const bool range = ty_strip_nil(recv) == kTyRng;
+                    if (bp.req == 1 && (!range || yields_elem.count(name) != 0 || name == "each_with_index")) kinds[0] = yielded;
+                    if (bp.req == 2 && range && name == "each_with_index") kinds = {yielded, kTySmall};
+                  }
+                }
                 bool any = iter_params.count(&block) != 0;
                 for (const int kd : kinds) any = any || kd != kTyNone;
                 // (STRUCT_FLOW: a call not known yet leaves the parameters not known yet, not unknown: a method given one of
@@ -2201,9 +2268,19 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               }
               break;
           }
+          // MAP_SITES: a value of a literal's map's block is an element of the map's Array
+          const auto mapped = method_body ? map_blocks.end() : map_blocks.find(&irep);
+          if (mapped != map_blocks.end() && (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+                                             in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE)) {
+            const int v = in.op == mrb::OP_RETURN    ? kind(a)
+                          : in.op == mrb::OP_RETSELF ? b.self
+                          : in.op == mrb::OP_RETNIL  ? static_cast<int>(kTyNil)
+                                                     : static_cast<int>(kTyBool);
+            arrs_store(arrs_site(*mapped->second.first, mapped->second.second), v);
+          }
           // (a block's value goes to whoever called it: lost, unless that is a builtin that keeps none. Checked as arrives is.)
-          if (in.op == mrb::OP_RETURN && !method_body && value_dropped.count(&irep) == 0 && value_dropped_now.count(&irep) == 0 &&
-              epoch() == facts_epoch)
+          if (in.op == mrb::OP_RETURN && !method_body && mapped == map_blocks.end() && value_dropped.count(&irep) == 0 &&
+              value_dropped_now.count(&irep) == 0 && epoch() == facts_epoch)
             arrs_lose(kind(a));
           // (RUNTIME_READERS: a reader made at run time hands the variable's Array out)
           if (in.op == mrb::OP_SETIV && (b.self == kTyNone || fl.ivar_none.count(sym_at(irep, in.args.at(1), in.pc)) != 0 ||
