@@ -5349,6 +5349,15 @@ lowered; `==` and Hash keys compare the receiver (identity) and the body, so opt
 Method of an earlier `method(:peek)`. A Proc is `==` only to itself. Tests:
 `method_objects.rb`, `method_objects_eq.rb`, `rterr/method_*.rb` (CRuby's output, `.want`).
 
+Static resolution of Method objects (bind the body at build time, call it directly, type the parameters over the Methods a
+call may see) is not done: measured on optcarrot (Lan_Master, frames 300-600, 33.8M instructions a frame) it does not pay.
+93 Method calls a frame run; `mrbbc_method_new` runs only at start-up; DOOM Ruby makes no Method object. A call costs
+about 220 instructions more than a direct one (`m.call(x)`), and `t[i][i]` with a Method in the table about 330 more again
+(`mrbbc_getidx` reaches `mrbbc_yield` last, in `getidx_full`), so under 0.2% of a frame. Giving the parameters of the
+`peek_*`/`poke_*` methods, or the results of `fetch`/`peek16`, the kind Integer by hand in the fixpoint (the most a sound
+rule could give) moved the instruction count by under 0.1% and left the hot blocks as they were: other unknowns
+dominate, among them the computed `send` of the CPU's dispatch.
+
 `Proc#arity`, `Proc#parameters`, `Proc#lambda?`, `Method#arity` and `Method#parameters` (`mrbbc_proc_query`) read the
 parameter lists of the program's blocks and methods, which the lowering writes as two data items when the program makes
 one of these calls (`param_shapes_data`: `mrbbc_blk_shapes`, a line per block number, `mrbbc_meth_shapes`, a line per
