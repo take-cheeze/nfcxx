@@ -1618,6 +1618,33 @@ printf 'void f(int n) { for (int i = 0; i < n; i++) {} }\n' > "$TMP/w8n.cpp"
 out_w8n=$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/w8n.cpp" 2>&1 || true)
 assert_not_contains "a for initializer is no default argument" "$out_w8n" "[fuchsia-default-arguments-declarations]"
 
+echo ""
+echo "=== 23. Wave 9 checks (positions from the token stream) ==="
+cat > "$TMP/w9a.cpp" <<'W9'
+void ok() noexcept { try { throw 42; } catch (...) {} }
+void bad() noexcept { throw 42; }
+void plain() { throw 42; }
+struct S { ~S() noexcept { throw 42; } };
+void nested() noexcept { if (true) { throw 1; } }
+void bp(bool *p, const bool *q, bool const *r) { bool v; bool &ref = v; (void)p; (void)q; (void)r; (void)ref; }
+bool flag; bool *arr[2];
+W9
+out_w9=$("$BIN" --fast "--checks=-*,bugprone-exception-escape,cppcoreguidelines-avoid-const-bool-pointers" "$TMP/w9a.cpp" 2>&1 || true)
+assert_eq "exception-escape at 2:23" "$(grep -F "w9a.cpp:2:23: " <<<"$out_w9" | grep -F "[bugprone-exception-escape]" | head -1 | wc -l)" 1
+assert_eq "exception-escape in destructor at 4:28" "$(grep -F "w9a.cpp:4:28: " <<<"$out_w9" | grep -F "[bugprone-exception-escape]" | head -1 | wc -l)" 1
+assert_eq "exception-escape nested at 5:38" "$(grep -F "w9a.cpp:5:38: " <<<"$out_w9" | grep -F "[bugprone-exception-escape]" | head -1 | wc -l)" 1
+assert_not_contains "throw in try is fine" "$out_w9" "w9a.cpp:1:"
+assert_not_contains "throw outside noexcept is fine" "$out_w9" "w9a.cpp:3:"
+assert_eq "pointer to bool at 6:9" "$(grep -F "w9a.cpp:6:9: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_eq "pointer to const bool at 6:24" "$(grep -F "w9a.cpp:6:24: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_eq "bool const pointer at 6:33" "$(grep -F "w9a.cpp:6:33: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_eq "array of bool pointers at 7:12" "$(grep -F "w9a.cpp:7:12: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_not_contains "plain bool and bool reference are fine" "$out_w9" "w9a.cpp:6:50:"
+assert_not_contains "plain bool global is fine" "$out_w9" "w9a.cpp:7:1:"
+for chk in bugprone-exception-escape cppcoreguidelines-avoid-const-bool-pointers; do
+  assert_contains "wave9 list-checks $chk" "$("$BIN" --list-checks --checks="-*,${chk}")" "$chk"
+done
+
 for ext in "$(dirname "${BASH_SOURCE[0]}")"/ext/*.sh; do
   . "$ext"
 done
