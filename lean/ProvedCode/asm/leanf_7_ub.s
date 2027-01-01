@@ -1,34 +1,33 @@
 .text
-.globl leanf_3_ub
-leanf_3_ub:
+.globl leanf_7_ub
+leanf_7_ub:
 	pushq %rbp
 	movq %rsp, %rbp
 	movq (%rsi), %rax
-	movq 8(%rsi), %rcx
-	addq %rcx, %rax
+	addq 8(%rsi), %rax
 	testq %rax, %rax
-	jl leanf_3_ub__b0
+	jl leanf_7_ub__b0
 	cmpq $1000, %rax
-	jge leanf_3_ub__b1
+	jge leanf_7_ub__b1
 	cmpq $1000, %rax
-	jge leanf_3_ub__b2
+	jge leanf_7_ub__b2
 	movq %rax, (%rdi)
 	movl $1, %eax
 	movq %rbp, %rsp
 	popq %rbp
 	retq
-leanf_3_ub__b1:
+leanf_7_ub__b1:
 	movq $1000, (%rdi)
 	movl $1, %eax
 	movq %rbp, %rsp
 	popq %rbp
 	retq
-leanf_3_ub__b0:
+leanf_7_ub__b0:
 	xorl %eax, %eax
 	movq %rbp, %rsp
 	popq %rbp
 	retq
-leanf_3_ub__b2:
+leanf_7_ub__b2:
 	callq abort
-.type leanf_3_ub, @function
-.size leanf_3_ub, .-leanf_3_ub
+.type leanf_7_ub, @function
+.size leanf_7_ub, .-leanf_7_ub

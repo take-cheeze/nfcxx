@@ -220,6 +220,16 @@
 (system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmIEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
 (system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EC1" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
 (system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EC2" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+; std::move_iterator<T *> (what a vector's reallocation and std::make_move_iterator walk) holds the one pointer _M_current at
+; offset 0, as __normal_iterator does: ++, --, += and -= move it within its object (advance). std::advance<T *, N> and the
+; std::__advance<T *, long> it calls (std::next and std::prev too) are `__i += __n` through the reference to a raw pointer: the
+; same move of the pointer at offset 0 of the first argument. (docs/notes/pathb-borrowck.md, "Raw pointers that the library moves")
+(system-effects "_ZNSt13move_iteratorIP" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt13move_iteratorIP" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt13move_iteratorIP" "EpLEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt13move_iteratorIP" "EmIEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZSt9__advanceIP" "lEvRT_T0_St26random_access_iterator_tag" (returns) (nothrow) (args advance value (byval "_ZSt26random_access_iterator_tag")))
+(system-effects "_ZSt7advanceIP" "EvRT_T0_" (returns) (nothrow) (args advance value))
 (system-effects "_ZN9__gnu_cxxeqI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
   (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
 (system-effects "_ZN9__gnu_cxxneI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)

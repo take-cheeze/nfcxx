@@ -211,7 +211,7 @@ theorem carriedAt_linear {cs : List (Val × Val)} {j : Nat} {s t : Int} {b : Val
     simp only [carriedAt, hj]
     rw [stepOf_eval hb _ _ _ _ ih]
     congr 1
-    rw [Int.ofNat_succ, Int.add_mul, Int.one_mul, Int.add_assoc]
+    rw [Int.natCast_succ, Int.add_mul, Int.one_mul, Int.add_assoc]
 
 /-- A value found linear is `s + p * t` on pass `p`, wrapped around. -/
 theorem linear_eval {cs : List (Val × Val)} (c u : Nat → Int) (p : Nat)
@@ -273,8 +273,8 @@ theorem linear_exact {cs : List (Val × Val)} {v : Val} {s t : Int} (h : linear 
   unfold maxCoefficient at hb
   unfold maxCounted at hp
   rcases hp with hp | hp
-  · have h1 := Int.mul_le_mul_of_nonneg_left hb.2.2.2 (Int.ofNat_nonneg p)
-    have h2 := Int.mul_le_mul_of_nonneg_left hb.2.2.1 (Int.ofNat_nonneg p)
+  · have h1 := Int.mul_le_mul_of_nonneg_left hb.2.2.2 (Int.natCast_nonneg p)
+    have h2 := Int.mul_le_mul_of_nonneg_left hb.2.2.1 (Int.natCast_nonneg p)
     apply wrap64_small <;> omega
   · subst hp; rw [Int.mul_zero]; apply wrap64_small <;> omega
 
@@ -345,7 +345,7 @@ theorem runs_whileNegative {L : Loop} {u : Nat → Nat → Int} {s t : Int} {sti
               · cases hf
             · exact Or.inr hf
           rw [hc p hb, decide_eq_true_eq]
-          have := Int.mul_le_mul_of_nonneg_left ht (Int.ofNat_nonneg p)
+          have := Int.mul_le_mul_of_nonneg_left ht (Int.natCast_nonneg p)
           simp only [Int.mul_zero] at this; omega
       · cases h
     · next ht =>
@@ -354,7 +354,7 @@ theorem runs_whileNegative {L : Loop} {u : Nat → Nat → Int} {s t : Int} {sti
       · next hsmall =>
         cases h
         have ht' : 0 < t := by omega
-        have hd := Int.ediv_add_emod (-s + t - 1) t
+        have hd := Int.mul_ediv_add_emod (-s + t - 1) t
         have hm1 := Int.emod_nonneg (-s + t - 1) (show t ≠ 0 by omega)
         have hm2 := Int.emod_lt_of_pos (-s + t - 1) ht'
         have hk0 : 0 ≤ (-s + t - 1) / t := Int.ediv_nonneg (by omega) (by omega)

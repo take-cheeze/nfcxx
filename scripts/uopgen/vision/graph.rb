@@ -38,7 +38,7 @@ module UopGen
       TWO = %w[xfade blend lut2 overlay maskedthreshold].freeze
       INPUTS = { "maskedmin" => 3, "maskedmax" => 3, "maskedmerge" => 3, "threshold" => 4, "maskedclamp" => 3, "framepack" => 2,
                  "freezeframes" => 2, "alphamerge" => 2, "premultiply" => 2, "unpremultiply" => 2, "displace" => 3, "remap" => 3,
-                 "haldclut" => 2, "morpho" => 2, "varblur" => 2, "midequalizer" => 2, "multiply" => 2, "psnr" => 2,
+                 "haldclut" => 2, "hysteresis" => 2, "morpho" => 2, "varblur" => 2, "midequalizer" => 2, "multiply" => 2, "psnr" => 2,
                  "identity" => 2, "msad" => 2, "ssim" => 2, "corr" => 2, "vif" => 2, "convolve" => 2, "xcorrelate" => 2 }
                .merge(TWO.to_h { |n| [n, 2] }).freeze
 
@@ -47,6 +47,7 @@ module UopGen
       # How many inputs and outputs a filter has.
       def pads(name, args)
         return [0, 1] if source?(name)
+        return [1, 0] if name == "nullsink"
 
         order = ->(fallback) { FILTERS[name]&.fetch(1) || fallback }
         case name
@@ -91,14 +92,14 @@ module UopGen
 
       def known
         [*BASIC.keys, *FILTERS.keys, *FLOAT_FILTERS.keys, *Sources::SOURCES.keys, *Moving::MOVING.keys, "format", "noformat",
-         "scale", "scale2ref"]
+         "scale", "scale2ref", "nullsink"]
       end
 
       # The names of the planes of the second, third and fourth input
       PREFIX = "uvw"
       # Filters of several videos, and which frames go together (framesync.c)
       SYNC = %w[overlay blend hstack vstack xstack xmedian mix lut2 maskedmin maskedmax maskedmerge maskedclamp maskedthreshold limitdiff
-                alphamerge midequalizer haldclut morpho varblur multiply psnr identity msad ssim corr]
+                alphamerge midequalizer haldclut hysteresis morpho varblur multiply psnr identity msad ssim corr]
              .to_h { |n| [n, "longest"] }
              .merge("mergeplanes" => "shortest", "vif" => "shortest", "threshold" => "shortest", "displace" => "first",
                     "premultiply" => "main", "unpremultiply" => "main", "remap" => "first", "streamselect" => "shortest").freeze
@@ -175,6 +176,7 @@ module UopGen
           end
 
           got = ins.map { |k| second.(k) ? Results[*frames.fetch(k).map(&:fork)] : frames.delete(k) }
+          next if name == "nullsink" # what goes in is dropped
           rule = nil
           sources = got.flat_map { |g| g.map(&:sources) }.inject(Set.new, :|)
           kinds = got.flat_map { |g| g.map(&:sources) }.uniq
@@ -200,6 +202,7 @@ module UopGen
           end
         end
         got = steps.empty? ? Results[frame(fmt, w, h, full, matrix, like, field, edge, timing: timing)] : frames.fetch(last)
+        raise Error, "nullsrc: nothing writes its frames (put geq behind it)" if got.any?(&:junk)
         f = got[0]
         if f.sources.empty? && (got.size > 1 || f.window != Window.new || !f.view.empty? || !f.states.empty? || f.numbered?)
           raise Error, "a filter over time, or one that counts the frames, of a source alone"
@@ -267,6 +270,7 @@ module UopGen
         f = Frame.new(fmt, w, h, full, matrix, base.like)
         %i[nodes count states edges syncs inputs timing drawn].each { |a| f.public_send("#{a}=", base.public_send(a)) }
         f.sources = Set[]
+        f.junk = name == "nullsrc"
         if moving
           v = "d#{f.drawn.size}_"
           f.names = FFmpeg.names(v, f.sub.size)
@@ -274,8 +278,9 @@ module UopGen
           return f
         end
         f.names = planes.map { f.name! }
+        dtype = FLOAT_FORMATS.include?(fmt) ? :float32 : :uint8
         f.names.zip(planes) do |out, plane|
-          f.nodes << Onnx.node("Constant", [], [out], value: Onnx.tensor(out, plane.data, :uint8, [1, 1, plane.h, plane.w]))
+          f.nodes << Onnx.node("Constant", [], [out], value: Onnx.tensor(out, plane.data, dtype, [1, 1, plane.h, plane.w]))
         end
         f
       end
@@ -318,6 +323,12 @@ module UopGen
       # What a filter makes of the frames of its inputs: a list with a frame for each output, or Results.
       def run(name, args, mine, steps, outs, like, flags)
         f = mine[0]
+        if mine.any?(&:junk)
+          reads = /\b(?:p|lum|cb|cr|alpha|r|g|b|(?:p|lum|cb|cr|alpha|r|g|b)sum)\s*\(/
+          unless name == "format" && format(name, args, f.fmt) == f.fmt || name == "geq" && !args.match?(reads)
+            raise Error, "#{name}: of a nullsrc, whose frames hold memory that was not written (only geq that reads no pixel writes them)"
+          end
+        end
         raise Error, "#{name} of gray16le frames: they are only the maps of remap" if name != "remap" && mine.any? { |g| g.fmt == "gray16le" }
 
         begin
@@ -354,7 +365,9 @@ module UopGen
         rescue Error, RangeLeft, ZeroDivisionError => e
           raise Error, e.message.include?(name) ? e.message : "#{name}=#{args}: #{e.message}"
         end
-        f.is_a?(Array) ? f : [f]
+        made = f.is_a?(Array) ? f : [f]
+        made.each { |m| m.junk = false } if name == "geq"
+        made
       end
 
       def frame(fmt, w, h, *marks, timing: nil)

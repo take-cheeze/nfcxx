@@ -13,7 +13,7 @@ open X86WP (XHost XInfixAt)
 namespace ProvedCode
 
 /-!
-`leanf_3_ub`, the unboxed entry the nfcxx Lean route emits for `ProvedCode.clampAdd` (`Fixture.lean`). It is handed
+`leanf_7_ub`, the unboxed entry the nfcxx Lean route emits for `ProvedCode.clampAdd` (`Fixture.lean`). It is handed
 `%rdi`, the address of the result word, and `%rsi`, the address of the two argument words. `clampAdd_meets`: called
 under the System V convention with argument words that are `Nat`s below `2^63`, it returns; if the sum is below
 `2^63`, `%rax` is 1 and the result word holds `clampAdd a b`; if not, `%rax` is 0 and the result word is untouched
@@ -22,21 +22,20 @@ under the System V convention with argument words that are `Nat`s below `2^63`, 
 -/
 
 /-! The function, cut at its labels (the stepping tactic walks a `++` of blocks). `clampCode_eq_text` below says
-that this is, directive for directive, what `asm_text` read from `asm/leanf_3_ub.s`. -/
+that this is, directive for directive, what `asm_text` read from `asm/leanf_7_ub.s`. -/
 
 def clampEntry : Program := ⸨prog|
-leanf_3_ub:
+leanf_7_ub:
   pushq %rbp
   movq %rsp, %rbp
   movq (%rsi), %rax
-  movq 8(%rsi), %rcx
-  addq %rcx, %rax
+  addq 8(%rsi), %rax
   testq %rax, %rax
-  jl leanf_3_ub__b0
+  jl leanf_7_ub__b0
   cmpq $1000, %rax
-  jge leanf_3_ub__b1
+  jge leanf_7_ub__b1
   cmpq $1000, %rax
-  jge leanf_3_ub__b2
+  jge leanf_7_ub__b2
   movq %rax, (%rdi)
   movl $1, %eax
   movq %rbp, %rsp
@@ -44,7 +43,7 @@ leanf_3_ub:
   retq⸩
 
 def clampBig : Program := ⸨prog|
-leanf_3_ub__b1:
+leanf_7_ub__b1:
   movq $1000, (%rdi)
   movl $1, %eax
   movq %rbp, %rsp
@@ -52,19 +51,19 @@ leanf_3_ub__b1:
   retq⸩
 
 def clampBail : Program := ⸨prog|
-leanf_3_ub__b0:
+leanf_7_ub__b0:
   xorl %eax, %eax
   movq %rbp, %rsp
   popq %rbp
   retq⸩
 
 def clampDead : Program := ⸨prog|
-leanf_3_ub__b2:
+leanf_7_ub__b2:
   callq abort⸩
 
 def clampCode : Program := clampEntry ++ clampBig ++ clampBail ++ clampDead
 
-theorem clampCode_eq_text : clampCode = ProvedCode.Text.Small.fn.leanf_3_ub := by rfl
+theorem clampCode_eq_text : clampCode = ProvedCode.Text.Small.fn.leanf_7_ub := by rfl
 
 /-! Words against numbers: a `Nat` below `2^63` is the 64-bit word the unboxed entry is handed. -/
 
@@ -96,7 +95,7 @@ def clampAddC : Contract ClampArgs where
   acc _ t := RdOK t.regs.rsi.toBitVec 16 ∧ WrOK t.regs.rdi.toBitVec 8
 
 def clampCuts (x : ClampArgs) (R : SepProp) (ra : Int64) (t : MachineData) : Cuts Unit where
-  lab _ := "leanf_3_ub"
+  lab _ := "leanf_7_ub"
   pre _ s := s.regs = t.regs ∧ s.df = false ∧ Kept t s ∧ clampAddC.args x t ∧ clampAddC.acc x t ∧
     StackAt 8 t.regs.rsp.toBitVec
   mem _ _ := Satisfies ((t.regs.rsp.toBitVec ↦₆₄ ra.toBitVec) ∗ memRegion (t.regs.rsp.toBitVec - BitVec.ofNat 64 8) 8 ∗
@@ -164,18 +163,18 @@ theorem r_clamp {k : Nat} (hk : XInfixAt clampCode k) (x : ClampArgs) (R : SepPr
     rename_i h1 h2
     rw [h1] at h2; exact absurd h2 (by decide)
 
-/-- **`leanf_3_ub` meets its contract**, with a stack reservation of 8 bytes (the one `pushq`). -/
+/-- **`leanf_7_ub` meets its contract**, with a stack reservation of 8 bytes (the one `pushq`). -/
 theorem clampAdd_meets_code {k : Nat} (hk : XInfixAt clampCode k) :
-    clampAddC.Meets 8 (Kraken.Labels.label! "leanf_3_ub") := by
+    clampAddC.Meets 8 (Kraken.Labels.label! "leanf_7_ub") := by
   intro x R ra t hcall hargs hacc hstk
   have hmem := sysv_call_heap (by decide) hcall
   obtain ⟨-, hdf, -⟩ := hcall
   exact (clampCuts x R ra t).runs_label (post := clampAddC.Outcome 8 x R ra t) (fun _ => r_clamp hk x R ra t) () rfl
     ⟨rfl, hdf, ⟨rfl, rfl, rfl, rfl⟩, hargs, hacc, hstk⟩ hmem
 
-/-- The same, about the directives `asm_text` read from `asm/leanf_3_ub.s`. -/
-theorem clampAdd_meets {k : Nat} (hk : XInfixAt ProvedCode.Text.Small.fn.leanf_3_ub k) :
-    clampAddC.Meets 8 (Kraken.Labels.label! "leanf_3_ub") :=
+/-- The same, about the directives `asm_text` read from `asm/leanf_7_ub.s`. -/
+theorem clampAdd_meets {k : Nat} (hk : XInfixAt ProvedCode.Text.Small.fn.leanf_7_ub k) :
+    clampAddC.Meets 8 (Kraken.Labels.label! "leanf_7_ub") :=
   clampAdd_meets_code (clampCode_eq_text ▸ hk)
 
 end ProvedCode

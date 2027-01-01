@@ -36,7 +36,7 @@ def InBox (lo hi : Int) (ws ds : List Int) : Prop := ds.length = ws.length ∧ �
 
 theorem inBox_cons {lo hi w d : Int} {ws ds : List Int} (h : InBox lo hi (w :: ws) (d :: ds)) :
     (lo ≤ d ∧ d ≤ hi) ∧ InBox lo hi ws ds :=
-  ⟨h.2 d (List.mem_cons_self _ _), by simpa using h.1, fun x hx => h.2 x (List.mem_cons_of_mem _ hx)⟩
+  ⟨h.2 d (List.mem_cons_self), by simpa using h.1, fun x hx => h.2 x (List.mem_cons_of_mem _ hx)⟩
 
 /-! ### The machine word -/
 
@@ -293,9 +293,9 @@ theorem dot_bound {W D : Int} : ∀ ws ds, ds.length = ws.length → Bounded W w
   | w :: ws, d :: ds, h, hw, hd => by
     have ih := dot_bound ws ds (by simpa using h) (fun x hx => hw x (List.mem_cons_of_mem _ hx))
       (fun x hx => hd x (List.mem_cons_of_mem _ hx))
-    have h1 := mul_abs_bound (hw w (List.mem_cons_self _ _)) (hd d (List.mem_cons_self _ _))
+    have h1 := mul_abs_bound (hw w (List.mem_cons_self)) (hd d (List.mem_cons_self))
     have h2 : ((w :: ws).length : Int) * (W * D) = ws.length * (W * D) + W * D := by
-      simp only [List.length_cons, Int.ofNat_add, Int.add_mul]
+      simp only [List.length_cons, Int.natCast_add, Int.add_mul]
       simp
     simp only [dot]
     omega
@@ -313,7 +313,7 @@ theorem maxDepth_safe {W D : Int} (hW : 0 < W) (hD : 0 < D) (ws ds : List Int) (
 theorem dot_replicate (W D : Int) : ∀ k, dot (List.replicate k W) (List.replicate k D) = k * (W * D)
   | 0 => by simp [dot]
   | k + 1 => by
-    simp only [List.replicate_succ, dot, dot_replicate W D k, Int.ofNat_add, Int.add_mul]
+    simp only [List.replicate_succ, dot, dot_replicate W D k, Int.natCast_add, Int.add_mul]
     simp only [Int.ofNat_one, Int.one_mul]; omega
 
 theorem maxDepth_tight {W D : Int} (hW : 0 < W) (hD : 0 < D) (k : Nat) (hk : maxDepth W D < k) :

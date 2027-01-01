@@ -881,7 +881,7 @@ class BorrowCallEffects
       # matches OFF against the member marks of its layouts; here the form and its argument are validated.
       raise refused, 'variadic calls cannot reach reference members' if variadic && !held_forms.empty?
       held_forms.each do |form|
-        raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
+        raise bad, 'held contract form' unless form.length == 4 && %w[read write span].include?(form[3]) # (span: the pointer is also moved, checker only)
         layouts.number(form[2])
         arg = args[layouts.number(form[1])]
         raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])

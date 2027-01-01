@@ -72,12 +72,12 @@ def textHash (s : String) : Int :=
 /-- The integer a constant's description stands for, in both runs. -/
 def constZ (desc : String) : Int :=
   if desc.startsWith "recip:" then
-    match (desc.drop 6).toNat? with
+    match (desc.drop 6).copy.toNat? with
     | some n => recipZ n
     | none => textHash desc
   else if desc == "float:3.4028234663852886e+38" then 1000000000000000
   else if desc.startsWith "float:" then
-    match (desc.drop 6).toInt? with
+    match (desc.drop 6).copy.toInt? with
     | some n => n
     | none => textHash desc
   else if desc.startsWith "cast:" then 1
@@ -199,7 +199,7 @@ def unary (f : Int → Int) (a : Ten) : Ten := { shape := a.shape, data := a.dat
 
 def attr (attrs : String) (key : String) : Option String :=
   (attrs.splitOn ";").findSome? fun kv =>
-    if kv.startsWith (key ++ "=") then some (kv.drop (key.length + 1)) else none
+    if kv.startsWith (key ++ "=") then some (kv.drop (key.length + 1)).copy else none
 
 def attrInts (attrs key : String) : Except String (List Int) :=
   match attr attrs key with
@@ -213,7 +213,7 @@ def attrInts (attrs key : String) : Except String (List Int) :=
 def axisOf (rank : Nat) (a : Int) : Nat := if a < 0 then (a + Int.ofNat rank).toNat else a.toNat
 
 def dropAxes (s : Shape) (axes : List Nat) : Shape :=
-  (s.enum.filter fun (i, _) => !axes.contains i).map (·.2)
+  (s.zipIdx.filter fun (_, i) => !axes.contains i).map (·.1)
 
 def insertZeros : Nat → List Nat → Idx → Nat → Idx
   | 0, _, _, _ => []
@@ -222,7 +222,7 @@ def insertZeros : Nat → List Nat → Idx → Nat → Idx
     else ix.headD 0 :: insertZeros rank axes ix.tail (i + 1)
 
 def reduce (f : List Int → Int) (a : Ten) (axes : List Nat) (keep : Bool) : Ten :=
-  let kept := (a.shape.enum.map fun (i, d) => if axes.contains i then 1 else d)
+  let kept := (a.shape.zipIdx.map fun (d, i) => if axes.contains i then 1 else d)
   let value := fun (ix : Idx) => f ((fibre a.shape axes ix).map a.at)
   if keep then tab kept value
   else tab (dropAxes a.shape axes) fun ix => value (insertZeros a.shape.length axes ix 0)
@@ -247,10 +247,10 @@ def matmul (a b : Ten) : Except String Ten :=
 
 def transpose (a : Ten) (perm : List Nat) : Ten :=
   tab (perm.map fun q => a.shape.getD q 1) fun ix =>
-    a.at ((List.range a.shape.length).map fun q => ix.getD (perm.indexOf q) 0)
+    a.at ((List.range a.shape.length).map fun q => ix.getD (perm.idxOf q) 0)
 
 def reshape (a : Ten) (want : List Int) : Except String Ten :=
-  let fixed := want.enum.map fun (i, w) => if w = 0 then Int.ofNat (a.shape.getD i 1) else w
+  let fixed := want.zipIdx.map fun (w, i) => if w = 0 then Int.ofNat (a.shape.getD i 1) else w
   let known := (fixed.filter (· ≥ 0)).foldl (fun acc w => acc * w.toNat) 1
   let shape := fixed.map fun w => if w < 0 then (if known = 0 then 0 else count a.shape / known) else w.toNat
   if count shape != count a.shape then .error "Reshape: the sizes do not multiply to the same count"
@@ -363,11 +363,11 @@ def line (st : Env × List (String × String)) (l : String) : Except String (Env
   let tail := "|".intercalate bar.tail
   match head with
   | "node" :: op :: out :: ins =>
-    let t ← (node env op ins tail).mapError (· ++ " (" ++ l.take 80 ++ ")")
+    let t ← (node env op ins tail).mapError (· ++ " (" ++ (l.take 80).copy ++ ")")
     pure (env.insert out t, grads)
   | ["init", name, "ones", dims] =>
     let s ← dimsOf dims
-    pure (env.insert name { shape := s, data := mkArray (count s) 1 }, grads)
+    pure (env.insert name { shape := s, data := Array.replicate (count s) 1 }, grads)
   | ["init", name, "i64", dims] =>
     let s ← dimsOf dims
     let vals ← (words tail).mapM fun w => match w.toInt? with
@@ -383,7 +383,7 @@ def line (st : Env × List (String × String)) (l : String) : Except String (Env
   | ["grad", input, name] => pure (env, (input, name) :: grads)
   | "assume" :: _ => pure st
   | [] => pure st
-  | _ => throw ("a line this check does not know: " ++ l.take 80)
+  | _ => throw ("a line this check does not know: " ++ (l.take 80).copy)
 
 /-! ### The comparison -/
 
@@ -430,13 +430,13 @@ structure ONode where
 def noRule (what : String) : String := "norule: " ++ what
 
 def aFind (n : ONode) (key : String) : Option String :=
-  n.attrs.findSome? fun w => if w.startsWith (key ++ "=") then some (w.drop (key.length + 1)) else none
+  n.attrs.findSome? fun w => if w.startsWith (key ++ "=") then some (w.drop (key.length + 1)).copy else none
 
 def aInts (n : ONode) (key : String) : Except String (Option (List Int)) :=
   match aFind n key with
   | none => pure none
   | some v =>
-    let body := if v.startsWith "is:" then some (v.drop 3) else if v.startsWith "i:" then some (v.drop 2) else none
+    let body := if v.startsWith "is:" then some (v.drop 3).copy else if v.startsWith "i:" then some (v.drop 2).copy else none
     match body with
     | none => throw (noRule ("attribute " ++ key ++ "=" ++ v))
     | some t =>
@@ -452,7 +452,7 @@ def aInt (n : ONode) (key : String) (dflt : Int) : Except String Int := do
 
 def aText (n : ONode) (key dflt : String) : String :=
   match aFind n key with
-  | some v => if v.startsWith "f:" || v.startsWith "s:" then v.drop 2 else v
+  | some v => if v.startsWith "f:" || v.startsWith "s:" then (v.drop 2).copy else v
   | none => dflt
 
 /-- Only these attributes are understood here. -/
@@ -710,7 +710,7 @@ def onnxNode (get : String → Except String Ten) (n : ONode) : Except String (L
     let a ← arg 0
     let axes := match ← axesOf n (← opt 1) a.shape.length with
       | some l => l
-      | none => (a.shape.enum.filter (·.2 == 1)).map (·.1)
+      | none => (a.shape.zipIdx.filter (·.1 == 1)).map (·.2)
     pure [{ shape := squeezeShape a.shape axes, data := a.data }]
   | "Unsqueeze" => do
     only n ["axes"]
@@ -733,7 +733,7 @@ def onnxNode (get : String → Except String Ten) (n : ONode) : Except String (L
   | "Expand" => do
     only n []
     let shape := (intsOf (← arg 1)).map Int.toNat
-    pure [binary (· * ·) (← arg 0) { shape := shape, data := mkArray (count shape) 1 }]
+    pure [binary (· * ·) (← arg 0) { shape := shape, data := Array.replicate (count shape) 1 }]
   | "Split" => do
     only n ["axis", "num_outputs", "split"]
     let a ← arg 0
@@ -846,8 +846,8 @@ def run1 (d : Diff) : Except String Run := do
   let shp := fun j => (shpOf d.all j).map f
   let konst := fun kid =>
     let desc := p.consts.getD kid "?"
-    if desc.startsWith "recip:" && !isDigits (desc.drop 6) then
-      recipZ (Int.ofNat ((monoOfText p ((desc.drop 6).splitOn "*") (1, [])).eval ρ))
+    if desc.startsWith "recip:" && !isDigits (desc.drop 6).copy then
+      recipZ (Int.ofNat ((monoOfText p ((desc.drop 6).copy.splitOn "*") (1, [])).eval ρ))
     else constZ desc
   let F := fnsZ konst
   let ints : Env := p.ox.ints.foldl (fun env (name, dims, vals) =>
@@ -922,7 +922,7 @@ def compareForward (d : Diff) (r : Run) : Except String Forward := do
         | none => throw (noRule ("the tensor " ++ name ++ ", which the program does not have"))
     match onnxNode get n with
     | .error e =>
-      if e.startsWith "norule: " then pure (own, { fw with unruled := (e.drop 8) :: fw.unruled })
+      if e.startsWith "norule: " then pure (own, { fw with unruled := (e.drop 8).copy :: fw.unruled })
       else throw (n.op ++ " " ++ " ".intercalate n.outs ++ ": " ++ e)
     | .ok outs =>
       let pairs := List.zip n.outs outs

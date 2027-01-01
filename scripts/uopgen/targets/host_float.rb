@@ -48,16 +48,27 @@ module UopGen
 
       h, w = sizes[0]
       values = g.initializers.transform_values { |t| constant(t) }
+      pictures = [] # constants of the images' size: [name, its numbers]
       g.inputs.each_with_index { |v, i| values[v.name] = ["x#{i}[i]", "float"] }
       body = []
-      g.nodes.each { |n| node(n, values, body) }
+      g.nodes.each do |n|
+        t = n.op_type == "Constant" && n["value"]
+        if t && t.size > 1
+          raise Error, "a constant picture that is no float32 image of the size of the frames" unless TYPES[t.dtype] == "float" && t.dims == [1, 1, h, w]
+
+          values[n.outputs[0]] = ["k#{pictures.size}[i]", "float"]
+          pictures << ["k#{pictures.size}", t.data.unpack("e*")]
+        else
+          node(n, values, body)
+        end
+      end
       g.outputs.each_with_index do |v, i|
         e, type = values.fetch(v.name)
         raise Error, "the output #{v.name} is not float" unless type == "float"
 
         body << "y#{i}[i] = #{e};"
       end
-      emit(g.inputs.size, g.outputs.size, h, w, body)
+      emit(g.inputs.size, g.outputs.size, h, w, body, pictures)
     end
 
     def node(n, values, body)
@@ -93,10 +104,13 @@ module UopGen
       end
     end
 
-    def emit(inputs, outputs, h, w, body)
-      from = (0...inputs).map { |i| "const float *restrict x#{i}" }
+    def emit(inputs, outputs, h, w, body, pictures = [])
+      from = (0...inputs).map { |i| "const float *restrict x#{i}" } + pictures.map { |k, _| "const float *restrict #{k}" }
       to = (0...outputs).map { |i| "float *restrict y#{i}" }
-      call = (0...inputs).map { |i| "(const float *)in[#{i}] + y * #{w}L" } + (0...outputs).map { |i| "(float *)out[#{i}] + y * #{w}L" }
+      tables = pictures.map do |k, v|
+        "static const float t#{k}[] = {#{v.map { |x| literal(x, "float") }.each_slice(8).map { |r| r.join(", ") }.join(",\n")}};\n"
+      end
+      call = (0...inputs).map { |i| "(const float *)in[#{i}] + y * #{w}L" } + pictures.map { |k, _| "t#{k} + y * #{w}L" } + (0...outputs).map { |i| "(float *)out[#{i}] + y * #{w}L" }
       <<~C
         // float image
         #include <stdint.h>
@@ -106,7 +120,7 @@ module UopGen
         #endif
 
         typedef struct { int threads; } image_plan;
-
+        #{tables.join}
         static void image_row(#{(from + to).join(", ")}) {
           #ifdef _OPENMP
           #pragma omp simd

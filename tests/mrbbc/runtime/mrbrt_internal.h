@@ -640,6 +640,9 @@ typedef struct MClass {
   uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
   uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
   uint8_t is_packed : 1;        /* a class made by Struct.packed, or a subclass: its instances keep the members as bytes (MClassX's pk) */
+  /* mrbbc_alloc found that an instance is a plain object (obj_new): no core class or subclass of one, no module, Set or
+   * host handle, and `new` of it is no builtin's (mrbbc_new_kind). All of that is the class's ancestry, which never changes. */
+  uint8_t alloc_plain : 1;
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the
@@ -690,6 +693,10 @@ typedef struct MObj {
   unsigned char kept : 1;   /* a call site's cell may hold this very object (SendIC, OpIC): its first extend ends them (extend_native) */
   IvSlot slot[];
 } MObj;
+/* A call site keeps o. kept shares its byte with pk_ref, so a store to it is a store to that byte: an object that several
+ * threads send to (a ThreadRactor block's self, a shareable object) has the bit set before the threads run (ractor_new,
+ * ractor_share), and a site that keeps it again only reads it. ThreadSanitizer saw eight Ractors store it for the main object. */
+#define OBJ_KEEP(o) do { if (!(o)->kept) (o)->kept = 1; } while (0)
 /* PACKED_STRUCT: what a view (an instance of a packed class whose members' bytes are in another object) and a packed array
  * (Klass.array) have in place of inline slots. The object's nslot is 1 and its pk_ref set: slot[0] is the owner of the bytes,
  * a String no one writes through its own methods (a frozen one, or an array's own buffer, which the program never sees), whose

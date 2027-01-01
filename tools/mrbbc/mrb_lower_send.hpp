@@ -7,6 +7,40 @@
 // against self) or 2 (any, and no method raises); miss is what no method does (0: id is -1, for the site's builtins; 1:
 // method_missing's call; 2: no_method; 3: send_fail, pub for public_send); mm is 1 for mrbbc_mm_wanted first, 2 for
 // mrbbc_mm_wanted_self. blk is empty for a call without a block.
+// KW_REC: whether the compact send being emitted may take its k literal keywords as the pairs in the caller's registers
+// (mrbbc_send_ic_kw), and if so the Hash's code is taken out of the body (made blank: the places after it stay where they
+// are). The Hash was built by this instruction's emit_kwargs for the vector the send passes, its code is still where it was
+// written, and nothing between it and the send calls, branches, lands or names the vector: the send is the first reader
+// of the keywords, and it runs whenever that code did. The pairs are in consecutive registers of the frame (an inlined
+// body's map may scatter them), above the locals: nothing writes them while the callee runs. The runtime writes argv[n + 1] itself: the record for a method of mrbbc_kw_direct, the
+// Hash for anything else, before any other code of the site reads the vector.
+bool kw_rec_send(Ctx &c, const CallArgs &ca, unsigned k) {
+  if (!kw_rec_on() || g_report != nullptr || k == 0 || k > 7 || c.kw_pc != c.pc || c.kw_k != k) return false;
+  if (ca.argv != "$\"" + c.kw_argv + "\"") return false;
+  if (c.kw_idx < c.irep.nlocals) return false;  // (the pairs are the call's own registers, which no block writes)
+  if (c.regmap != nullptr) {
+    for (unsigned j = 0; j < 2 * k; ++j) {
+      if (c.kw_idx + j >= c.regmap->size() || (*c.regmap)[c.kw_idx + j] != (*c.regmap)[c.kw_idx] + j) return false;
+    }
+  }
+  const std::string &text = c.body.text();
+  if (static_cast<std::size_t>(c.body.tellp()) != text.size()) return false;
+  if (c.kw_at + c.kw_code.size() > text.size() || text.compare(c.kw_at, c.kw_code.size(), c.kw_code) != 0) return false;
+  const std::string between = text.substr(c.kw_at + c.kw_code.size());
+  for (const char *bad : {"(call ", "(label ", "(goto ", "(if ", "(return", "(set "}) {
+    if (between.find(bad) != std::string::npos) return false;
+  }
+  if (between.find(ca.argv) != std::string::npos) return false;
+  std::string all = c.body.take();
+  for (std::size_t i = c.kw_at; i < c.kw_at + c.kw_code.size(); ++i) {
+    if (all[i] != '\n') all[i] = ' ';
+  }
+  c.body.str(std::move(all));
+  c.body.seekp(0, std::ios_base::end);
+  c.kw_pc = SIZE_MAX;
+  return true;
+}
+
 void emit_send_ic(Ctx &c, const std::string &id, int finder, int miss, bool pub, int mm, const std::string &name,
                   const std::string &ret, const CallArgs &ca, unsigned n, unsigned k, const std::string &blk) {
   Shared &sh = c.sh;
@@ -14,6 +48,12 @@ void emit_send_ic(Ctx &c, const std::string &id, int finder, int miss, bool pub,
   const long meta = finder | (miss << 2) | (pub ? 16 : 0) | (mm << 5) | (k != 0 ? 128 : 0) | (static_cast<long>(n) << 8);
   const std::string ic = send_ic(sh);  // (before the name: EVAL_ORDER)
   const std::string tail = " @\"" + symbol_data(sh, name) + "\" " + ic + "))";
+  if (k != 0 && kw_rec_send(c, ca, k)) {
+    c.line("(let " + id + " int (call int &\"mrbbc_send_ic_kw\" (const long " + num(meta) + ") " + c.reg(0) + " " + ret + " " +
+           ca.argv + " " + (blk.empty() ? nil_block(c, "") : blk) + " @\"" + symbol_data(sh, name) + "\" " + ic + " " +
+           c.reg(c.kw_idx) + " (const long " + num(k) + ")))");
+    return;
+  }
   if (blk.empty() && k == 0 && ca.argv == ret) {
     c.line("(let " + id + " int (call int &\"mrbbc_send_ic\" (const long " + num(meta) + ") " + c.reg(0) + " " + ret + tail);
     return;
@@ -581,7 +621,7 @@ void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::str
   c.line("(let " + has + " bool (lt.u unsigned_char (const unsigned_char " + num(j) + ") " + ns + "))");
   c.line("(let " + ok + " bool (const bool 0))");
   c.line("(if " + known + " (then (if " + has + " (then (set " + ok + " (const bool 1))))))");
-  const std::string sym = sym_ns_arg(sh, acc.first), ic = ivar_ic(sh);
+  const std::string sym = sym_ns_arg(sh, acc.first), ic = accessor_ic(sh, m);
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
@@ -1043,8 +1083,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
     const bool main_like = c.kind == Kind::Main || (c.kind == Kind::Block && sh.block_method.count(&c.irep) == 0);
     const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
-    const int m = singleton_target(sh, g_fact_classes.at(id), name, arity_n, is_class, main_like);
-    if (m >= 0 && method_takes_kw(sh, m, n, k)) {
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, arity_n, is_class, main_like, has_blk);
+    if (m >= 0 && method_takes_kw(sh, m, n, k, has_blk)) {
       if (!has_blk && k == 0) esc_send_hook(c, "", name, a, n, m);
       const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k, !has_blk && k == 0);
       const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);

@@ -58,6 +58,7 @@ struct VecLoop {
   int slot_kind = -1;                  // a block's: the kind the iterator's slot must hold (mrbbc_it_begin's st[9])
   int ret = -1;                        // map's block: the node of its value, stored at the counter in the slot's Array (value 7)
   std::map<std::uint32_t, int> slot_regs;  // a block's: a register that is a value of the slot (sum's accumulator, 7)
+  std::map<std::uint32_t, std::uint32_t> up_regs;  // a block's: a register that is a local of the frame the creator, a block, was made in
   std::uint32_t bound_reg = 0;         // the register, or the Array's
   std::vector<VecNode> nodes;
   std::vector<std::uint32_t> arrays;   // the Arrays' registers, and the Strings'
@@ -538,7 +539,7 @@ std::map<std::size_t, VecLoop> vec_loops(Shared &sh, const mrb::Irep &irep, cons
 // start at the slot's next index and leave it where the iterator goes on, which calls the block for the rest (the last
 // iteration always). a: the receiver's register. Each of an Array and each of a Range are two loops; the kind the slot
 // holds tells them apart.
-std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const IterSite &s, unsigned a) {
+std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const IterSite &s, unsigned a, bool in_block) {
   std::vector<VecLoop> out;
   if (!vec_loops_on(sh, irep) || s.body == nullptr || !s.body->catches.empty() || !s.vext.empty()) return out;
   const int kind = s.kind;
@@ -573,13 +574,18 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
     synth(mrb::OP_ADD, acc + 2, 0);
     synth(mrb::OP_MOVE, acc, acc + 2);
   }
+  std::map<std::uint32_t, std::uint32_t> ups;
   for (std::size_t q = 1; q + 1 < body.size(); ++q) {
     mrb::Insn &in = ins[q];
     long long v = 0;
     if (in.ext != 0) return out;
     if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) {
-      if (in.args.at(2) != 0 || in.args.at(1) >= irep.nregs) return out;
-      const std::uint32_t mine = in.args[0] + own, up = in.args[1];
+      // level 0 is the creator's register; level 1, where the creator is a block, a local of the frame it was made in
+      // (its %3, as its own GETUPVAR of level 0 reads it), a register after the others here
+      const bool outer = in_block && in.args.at(2) == 1 && in.args.at(1) < 4096;
+      if (!outer && (in.args.at(2) != 0 || in.args.at(1) >= irep.nregs)) return out;
+      const std::uint32_t mine = in.args[0] + own, up = outer ? acc + 8 + in.args[1] : in.args[1];
+      if (outer) ups[up] = in.args[1];
       in.args[0] = in.op == mrb::OP_GETUPVAR ? mine : up;
       in.args[1] = in.op == mrb::OP_GETUPVAR ? up : mine;
       in.args[2] = 0;
@@ -615,6 +621,8 @@ std::vector<VecLoop> vec_block_loops(Shared &sh, const mrb::Irep &irep, const It
     seed.ind = own + static_cast<std::uint32_t>(s.body->nregs) + 8;
     seed.recv = a;
     VecLoop l;
+    l.up_regs = ups;
+    for (const auto &up : ups) seed.slots.insert(up.first);
     if (kind == kItTimes || kind == kItUpto || (ranged && form == 1)) {
       seed.counters.push_back(par);
       l.bound = VecLoop::kBoundReg;
@@ -669,7 +677,10 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
   // a register's place: the creator's, or a value of the iterator's slot
   auto reg_at = [&](std::uint32_t r) {
     const auto f = l.slot_regs.find(r);
-    return f == l.slot_regs.end() ? c.reg(r) : slot_at(f->second);
+    if (f != l.slot_regs.end()) return slot_at(f->second);
+    const auto up = l.up_regs.find(r);
+    if (up != l.up_regs.end()) return let(pt, "(offset %3 " + num(kV() * static_cast<long long>(up->second)) + ")");
+    return c.reg(r);
   };
 
   // Ranges. A byte is 0..255, so an operator on bytes, constants, the counter and registers of 32 bits (those in the tree
@@ -707,7 +718,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
   // words and the Arrays' items.
   const std::string count = let(wt, k(0)), first = let(wt, k(0));
   std::map<std::uint32_t, std::string> items, words, lens;
-  for (std::uint32_t r : l.arrays) items[r] = let(pt, "(offset " + c.reg(r) + " 0)");
+  for (std::uint32_t r : l.arrays) items[r] = let(pt, "(offset " + reg_at(r) + " 0)");
   const std::string ret_items = l.ret >= 0 ? let(pt, "(offset " + slot + " 0)") : std::string();
   const std::string ret_len = l.ret >= 0 ? let("(ptr " + wt + ")", "(offset " + slot + " 0)") : std::string();
   for (const auto &z : l.sized) lens[z.first] = let(wt, k(0));
@@ -728,7 +739,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
       c.line("(if " + cmp("eq", kw, k(small_word(l.slot_kind))) + " (then");
       ++opened;
     }
-    const std::string i0 = open_if_index(c, slot.empty() ? c.reg(l.ind) : slot_at(2), opened);
+    const std::string i0 = open_if_index(c, slot.empty() ? reg_at(l.ind) : slot_at(2), opened);
     c.line("(if " + cmp("ge.s", i0, k(0)) + " (then");
     ++opened;
     // the iterations in range of every Array
@@ -754,7 +765,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
       if (l.strs.count(r) != 0) {
         // a String of no program subclass (MStr.sub, as emit_str_word reads it); where it is written, one that is neither
         // frozen nor static and owns its bytes (emit_str_setbyte)
-        const std::string p = open_if_kind(c, c.reg(r), kGcStr, kTagStr, opened);
+        const std::string p = open_if_kind(c, reg_at(r), kGcStr, kTagStr, opened);
         const std::string sp = let(pt, "(offset " + p + " " + num(3 * g_pointer_bytes + 1) + ")");
         const std::string sub = let("unsigned_char", "(load unsigned_char " + sp + ")");
         c.line("(if " + let("bool", "(eq unsigned_char " + sub + " (const unsigned_char 0))") + " (then");
@@ -774,7 +785,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
         note_room(r, p);
         continue;
       }
-      const std::string p = open_if_ary(c, c.reg(r), opened);
+      const std::string p = open_if_ary(c, reg_at(r), opened);
       if (l.loaded.count(r) != 0) ary_index_core(c, sh, "[]", p, opened);
       if (l.stored.count(r) != 0) ary_index_core(c, sh, "[]=", p, opened);
       // not frozen where it is written (bit 1); no unboxed Float item where it is read (bit 4, the fitems bit)
@@ -803,13 +814,13 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
     }
     // two registers that must hold two objects
     for (const auto &ap : l.apart) {
-      const std::string x = load_word(c, c.reg(ap.first)), y = load_word(c, c.reg(ap.second));
+      const std::string x = load_word(c, reg_at(ap.first)), y = load_word(c, reg_at(ap.second));
       c.line("(if " + cmp("ne", x, y) + " (then");
       ++opened;
     }
     // the iterations left but the last (two values of the small range: the difference does not wrap)
     const std::string n = l.bound == VecLoop::kBoundConst ? k(l.bound_k) : l.bound == VecLoop::kBoundLen ? got_len.at(l.bound_reg)
-                          : open_if_index(c, l.bound_slot >= 0 ? slot_at(l.bound_slot) : c.reg(l.bound_reg), opened);
+                          : open_if_index(c, l.bound_slot >= 0 ? slot_at(l.bound_slot) : reg_at(l.bound_reg), opened);
     const std::string left = op("wsub", n, i0), most = op("wadd", left, k(l.le ? 0 : -1));
     c.line("(if " + cmp("lt.s", most, room) + " (then (set " + room + " " + most + ")))");
     // the registers that are operands: small integers
@@ -1110,7 +1121,7 @@ void emit_vec_loop(Ctx &c, Shared &sh, const VecLoop &l, const std::map<std::uin
   set(done, op("wadd", done, m));
   if (l.ret >= 0) c.line("(store " + wt + " " + ret_len + " " + op("wadd", first, done) + ")");
   const std::string iw = op("wadd", op("wmul", op("wadd", first, done), k(2)), k(1));
-  c.line("(store " + wt + " " + let("(ptr " + wt + ")", "(offset " + (slot.empty() ? c.reg(l.ind) : slot_at(2)) + " 0)") + " " + iw + ")");
+  c.line("(store " + wt + " " + let("(ptr " + wt + ")", "(offset " + (slot.empty() ? reg_at(l.ind) : slot_at(2)) + " 0)") + " " + iw + ")");
   c.line("(goto " + vc + ")");
   c.line("(label " + vx + ")");
 }

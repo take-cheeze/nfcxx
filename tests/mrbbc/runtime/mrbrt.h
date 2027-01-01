@@ -118,6 +118,17 @@ long long mrbbc_flt_bits(const MV *v);
 /* the live and ever-allocated object counts of each mrb_vtype (13 entries, mruby's order), from the collector */
 void mrbbc_gc_type_counts(size_t *live, size_t *allocs);
 int mrbbc_int_read(const MV *value, int64_t *out);
+/* mrbbc_int_read with no call for an Integer that is in the value itself (the small range of a word layout): for a
+ * native's loop over an Array of them. */
+static inline int mrbbc_int_read_here(const MV *value, int64_t *out) {
+#if MRBBC_VALUE == 8 || MRBBC_VALUE == 4
+  if (value->w & 1) {
+    *out = (int64_t)((MRBBC_SWORD)value->w >> 1);
+    return 1;
+  }
+#endif
+  return mrbbc_int_read(value, out);
+}
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
 /* The record sits in the frame of every function with a rescue, and in the stack of each protect: a small target shrinks the
@@ -522,6 +533,15 @@ void mrbbc_aref_any(MV *dst, MV *argv, long argc);
 /* A heap frame of n values (see mrbbc_frame_alloc in mrbrt.c): its owner, whose data are the frame. mrbbc_clo_own records the
  * owners a block value keeps: its frame and home and its disp frames (nd). */
 void *mrbbc_frame_alloc(long n);
+/* FRAME_REUSE: at the exit of a function whose frame is on the heap (mrbbc_gc_enter_heap), before its record is unlinked: a
+ * frame that no closure took goes to the next heap frame of its size. */
+void mrbbc_frame_done(MrbbcGCFrame *f);
+void mrbbc_blk_promote_iter(MV *blk, const MV *recv, int method);
+void mrbbc_block_rec_nested(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
+                            long nd, int own);
+void mrbbc_blk_rec_drop(MV *reg);
+void mrbbc_kw_direct(const char *table);
+int mrbbc_send_ic_kw(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell, const MV *pairs, long k);
 void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp_o, long nd);
 void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max);
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);

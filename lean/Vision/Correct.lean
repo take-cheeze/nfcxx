@@ -25,7 +25,7 @@ theorem getD_lt {l : List Nat} {h i : Nat} (hl : l.all (fun v => decide (v < h))
 /-! ### Images as tensors -/
 
 theorem img_ten (h w : Nat) (f : Nat → Nat → Int) : (img h w f).ten = ten 1 1 h w fun _ _ i j => f i j :=
-  ten_congr fun _ _ _ _ _ _ hi hj => if_pos ⟨hi, hj⟩
+  ten_congr fun _ _ _ _ _ _ hi hj => ite_eq_left ⟨hi, hj⟩
 
 /-- `ns` takes the tensor `X` to the tensor `Y`, whatever came before. -/
 def Takes (rt : Bool) (ns : List Node) (X Y : Ten) : Prop := ∀ env, ∃ env', run rt ns (X :: env) = Y :: env'
@@ -343,7 +343,7 @@ theorem kernel_takes {rt : Bool} {x : Img} {h w r : Nat} {b : Border} {k : List 
   congr 1
   refine kSum_congr k kw fun u t hu ht => ?_
   have := b.read_lt okh (show i + u < h + 2 * r by omega)
-  rw [inside, if_pos this]
+  rw [inside, ite_eq_left this]
 
 /-! ### Windows' extremes -/
 

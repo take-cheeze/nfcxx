@@ -187,6 +187,8 @@
 ; are themselves contracted may-throw.
 (call-effects "_ZNSt6localeC1Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt6locale"))))
 (call-effects "_ZNSt6localeD1Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt6locale"))))
+; The copy constructor shares the implementation of the other locale and counts the new reference (it does not throw).
+(call-effects "_ZNSt6localeC1ERKS_" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt6locale")) (read (struct "_ZSt6locale"))))
 (call-effects "_ZNSt8ios_baseC2Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt8ios_base"))))
 (call-effects "_ZNSt8ios_baseD2Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt8ios_base"))))
 (call-effects "_ZNSt9basic_iosIcSt11char_traitsIcEEC1Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt9basic_iosIcSt11char_traitsIcEE"))))

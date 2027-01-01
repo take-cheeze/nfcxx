@@ -11,6 +11,7 @@
 // ERROR: _ZN3opt8bad_uptrEi: use-after-free: o
 // ERROR: _ZN3opt9bad_resetEi: use-after-free: o
 // ERROR: _ZN3opt9bad_scopeEi: use-after-free: o
+// ERROR: _ZN4kept7bad_setEi: use-after-free: a
 // ERROR: _ZN5range10bad_mallocEi: use-after-free: tmp.1
 // ERROR: _ZN5range10bad_nestedEi: use-after-free: tmp.1
 // ERROR: _ZN5range6bad_atEi: use-after-free: tmp
@@ -82,5 +83,13 @@ int bad_close(int n) { B b(n); int *q = b.data(); b.close(); return *q; }
 int bad_impl(int n) { int *q; { P p(n); q = p.data(); } return *q; }
 int bad_moved(int n) { int *q; { X a(n); q = a.get(); X b(std::move(a)); } return *q; }
 int bad_copy(int n) { C a(n); C b = a; return *b.a; }
+}
+// A pointer that a call stored in an object the caller still has, after the unique_ptr that owned it ended: the unique_ptr's
+// deleter only frees (G has no destructor), so its end writes nothing in `v`.
+namespace kept {
+struct G { int x; };
+struct V { G *o; };
+void set(V &v, G *g) { v.o = g; }
+int bad_set(int n) { V v; { std::unique_ptr<G> a(new G{n}); set(v, a.get()); } return v.o->x; }
 }
 int main() { return 0; }

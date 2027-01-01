@@ -11,7 +11,7 @@ namespace Nfcxx.IR
 
 /-- The name of a sigil-prefixed quoted atom: `$"x"`, `@"x"`, `&"f"`. -/
 def sigilName (c : Char) (s : String) : Except String String :=
-  if s.startsWith c.toString then decodeString (s.drop 1)
+  if s.startsWith c.toString then decodeString (s.drop 1).copy
   else .error s!"expected a {c}\"...\" name, got {s}"
 
 /-- A register `%N`. -/
@@ -88,7 +88,7 @@ partial def decodeOperand : SExp → Except String Operand
 
 /-- `store.v` and `load.v`: the head with its volatile suffix. -/
 def splitVol (h : String) : String × Bool :=
-  if h.endsWith ".v" then (h.dropRight 2, true) else (h, false)
+  if h.endsWith ".v" then ((h.dropEnd 2).copy, true) else (h, false)
 
 def binOp? : String → Option BinOp
   | "wadd" => some .wadd | "wsub" => some .wsub | "wmul" => some .wmul

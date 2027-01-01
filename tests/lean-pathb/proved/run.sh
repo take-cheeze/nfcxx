@@ -28,14 +28,20 @@ export LEANPATHB_SKIP_LAKE=1 QBE="$qbe"
 work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-proved-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fail=0
-lib="$root/lean/.lake/build/lib"
+lib="$root/lean/.lake/build/lib/lean"
+# The exporter's modules as Lake precompiled them, in import order (scripts/lean-pathb-run.sh loads the same).
+dynlibs=()
+for l in "$lib/../libnfcxx__lean_PathBProved.so" "$lib/nfcxx__lean_LeanPathB_Compat.so" \
+    "$lib/nfcxx__lean_LeanPathB_Proved.so" "$lib/nfcxx__lean_LeanPathB_Export.so" "$lib/nfcxx__lean_LeanPathB_ProvedCmd.so"; do
+  [ -f "$l" ] && dynlibs+=(--load-dynlib="$l")
+done
 # check FILE ENTRY NTHEOREMS NFUNCTIONS FN...: steps 1 to 4 for one file of definitions and theorems.
 check() {
   local file=$1 entry=$2 nthm=$3 nfun=$4; shift 4
   local tag; tag=$(basename "$file" .lean)
   # 1. The theorems.
-  if ! LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lib" \
-      lean --load-dynlib="$lib/libLeanPathB-Export-1.so" "$file" > "$work/$tag.check" 2>&1 ||
+  if ! LD_LIBRARY_PATH="$lib/..:$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lib" \
+      lean "${dynlibs[@]}" "$file" > "$work/$tag.check" 2>&1 ||
      grep -q 'error\|sorry' "$work/$tag.check"; then
     cat "$work/$tag.check"; echo "FAIL: $tag.lean does not check"; fail=1
   fi
@@ -95,16 +101,16 @@ check() {
   summary="$summary $tag.lean: $nthm theorems on Lean's own axioms, $nsame functions of the dump are the text of the proved module, program output $want;"
 }
 summary=
-check "$here/Proved.lean" Fx.entry 27 20 Fx.entry Fx.sumList Fx.upTo Fx.getOr Fx.firstBig Fx.norm1 Fx.swap Fx.mkPt \
+check "$here/Proved.lean" Fx.entry 27 19 Fx.entry Fx.sumList Fx.upTo Fx.getOr Fx.firstBig Fx.norm1 Fx.swap Fx.mkPt \
   Fx.pick Fx.sumTo Fx.band Fx.eqn Fx.isSmall Fx.clampAdd Fx.fact Fx.poly Fx.atMost Fx.greet Fx.twoIfs
 # What the lowering took in second: closures that are called, `==` through an instance, the `Except` dictionary.
-check "$here/Wider.lean" Wx.entry 17 19 Wx.entry Wx.entry._lam_0 Wx.instMixNat Wx.force Wx.lenPlus Wx.getOk \
-  Wx.safeDiv Wx.pick Wx.notLt Wx.strNe Wx.samePt Wx.sumWith Wx.addK Wx.useTwice Wx.applyTwice Wx.instDecidableEqPt \
-  Wx.mixNat
+check "$here/Wider.lean" Wx.entry 17 22 Wx.entry Wx.konst Wx.useMix Wx.eqVia Wx.instMixNat Wx.force Wx.lenPlus \
+  Wx.getOk Wx.safeDiv Wx.pick Wx.notLt Wx.strNe Wx.samePt Wx.sumWith Wx.addK Wx.useTwice Wx.applyTwice \
+  Wx.instDecidableEqPt Wx.mixNat
 # What it took in third: arrays, `Int`, `UInt32`, the bit operations, `a[i]?` and `a[i]!`; every theorem of this
 # file is stated and proved by `pathb_proved_theorem`, and the file holds what the command says of the functions
 # it refuses (`#guard_msgs`: a difference is an error of step 1).
-check "$here/Arrays.lean" Ax.entry 18 31 Ax.entry Ax.two Ax.at1 Ax.pushLen Ax.toL Ax.bang Ax.opt Ax.fill Ax.setAt \
+check "$here/Arrays.lean" Ax.entry 18 26 Ax.entry Ax.two Ax.at1 Ax.pushLen Ax.toL Ax.bang Ax.opt Ax.fill Ax.setAt \
   Ax.sumL Ax.wide Ax.bits Ax.clamp Ax.dist Ax.width Ax.grow Ax.shade Ax.rank Ax.grown Ax.score Ax.total \
   Ax.usesOwn Ax.viaClosure Ax.applyTo
 grep -q '^own [0-9]* Ax.anyBig: ' "$work/Arrays.report" 2>/dev/null ||

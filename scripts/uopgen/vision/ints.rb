@@ -3,6 +3,7 @@
 # greatest value are known; a Real is an image of float32 or double. Images of numbers come as Ruby Arrays (of rows, for two
 # dimensions).
 require_relative "onnx"
+require_relative "../targets/loop_kernels"
 
 module UopGen
   module Vision
@@ -191,6 +192,38 @@ module UopGen
         @nodes << Onnx.node("Scan", [const(Array.new(n, -1), :int32, dims: [1, 1, n]), x], ["#{out}_last", out], body: body,
                             num_scan_inputs: 1, scan_input_axes: [axis], scan_output_axes: [axis])
         Val.new(v.h, v.w, lo, hi, i32: out)
+      end
+
+      # The pixels where cand is 1 that are connected to one where seed is 1 and cand is 1, through sides (eight: and corners).
+      # An ONNX Loop whose body host_image knows (targets/loop_kernels.rb).
+      def reach(seed, cand, eight)
+        raise "reach" unless seed.size == cand.size && [seed, cand].all? { |v| v.lo >= 0 && v.hi <= 1 }
+
+        @count += 1
+        name = "#{prefix}s#{@count}"
+        held = op("Min", int(seed), int(cand))
+        yes = op("Equal", const(0), const(0))
+        body = LoopKernels.reach(name, int(cand), eight, *cand.size)
+        out = "#{prefix}n#{@count += 1}"
+        @nodes << Onnx.node("Loop", ["", yes, held], [out], body: body)
+        Val.new(seed.h, seed.w, 0, 1, i32: out)
+      end
+
+      # The lines that estdif interpolates, from the lines around them: [prev, next, prev2, next2, prev3, next3], images of
+      # the same size. params: rslope, redge, ecost, mcost, dcost, interp. An ONNX Scan whose body host_image knows.
+      def estdif(lines, params)
+        h, w = lines[0].size
+        raise "estdif" unless lines.all? { |v| v.size == [h, w] && v.lo >= 0 && v.hi <= 255 }
+
+        @count += 1
+        name = "#{prefix}s#{@count}"
+        body = LoopKernels.estdif(name, lines.map { |v| int(v) }, h, w, params)
+        out = "#{prefix}n#{@count += 1}"
+        start = const(Array.new(h, 0), :int32, dims: [1, 1, h, 1])
+        xs = const((0...w).to_a, :int32, dims: [1, 1, 1, w])
+        @nodes << Onnx.node("Scan", [start, xs], ["#{out}_last", out], body: body, num_scan_inputs: 1, scan_input_axes: [3],
+                            scan_output_axes: [3])
+        Val.new(h, w, 0, 255, i32: out)
       end
 
       def float_body(what, dims) = Onnx.value(what, Onnx::FLOAT, dims)

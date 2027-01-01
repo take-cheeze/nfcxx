@@ -1177,13 +1177,18 @@ VEC
 # each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
 # map's items go into the slot's Array and sum's into its accumulator, which is inject's too (a sum of the block's first
 # parameter); of a Range, where the counter is the parameter, too.
-# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, an inject that is no sum or a
+# A block in a block takes the locals of the frame two out (the creator's own upvars); not those three out.
+# Not a block with a jump (a condition, break, next), a call, self, select, an inject that is no sum or a
 # sum from a value.
 # vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
 vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
 1|1||  n.times { |i| c[i] = a[i] + b[i] }
 1|0||  a.each_with_index { |x, i| s += x * b[i] }
 1|0||  a.each { |x| s += x }
+1|1||  2.times { n.times { |i| c[i] = a[i] + b[i] } }
+1|0||  2.times { a.each { |x| s += x } }
+1|1||  2.times { |k| a.each_with_index { |x, i| c[i] = x + k } }
+0|0||  2.times { 2.times { a.each { |x| s += x } } }
 2|0||  a.each { |x| s += x & c.size }
 1|1||  a.each { |x| s += x; c[x] = 1 }
 1|1||  (0...n).each { |i| c[i] = a[i] + b[i] }
@@ -1362,6 +1367,83 @@ if [ "$VALUE" != 16 ]; then
       fail=1
     fi
   done
+fi
+
+# KW_REBUILD: the Hash of the keywords that a body rebuilds after KEYEND is not built where nothing reads the keyword register
+# (kw_names_cached.rb runs such bodies), and stays for a zsuper in the body or in a block of it (kw_rebuild_read.rb). With --module too: it reads only the body's own bytecode.
+printf 'def plain(a: 1, b: 2) = a + b\ndef yields(a: 1) = yield(a)\nplain(a: 3) + yields { |v| v }\n' > "$work/kwreb.rb"
+printf 'class P\n  def f(**o) = o\n  def g(**o) = o\nend\nclass C < P\n  def f(a: 2) = super\n  def g(a: 2) = [1].map { super }\nend\nC.new.f\n' > "$work/kwreb_read.rb"
+for form in "kwreb:less" "kwreb --module=100,100:less" "kwreb_read:same"; do
+  # shellcheck disable=SC2086
+  with=$(aryinc_ir ${form%%:*} | grep -c 'mrbbc_hash_lit')
+  # shellcheck disable=SC2086
+  without=$(aryinc_ir ${form%%:*} --no-kw-rebuild-elide | grep -c 'mrbbc_hash_lit')
+  case ${form#*:} in
+    # (one is the caller's own: the literal keywords of `plain(a: 3)`)
+    less) [ "$with" = 1 ] && [ "$without" -ge 3 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built, $without without the rule (the caller's one, and three or more, expected)"; fail=1; } ;;
+    same) [ "$with" = "$without" ] && [ "$with" -ge 2 ] || { echo "FAIL keyword rebuild (${form%%:*}): $with Hashes built where the register is read, $without without the rule"; fail=1; } ;;
+  esac
+done
+
+# FRAME_REUSE: a function whose frame is on the heap hands it back at its exit (frame_reuse_rounds.rb runs such functions
+# with closures that keep the frame and without); a function with a frame on the stack does not, and --no-frame-reuse
+# leaves the call out.
+printf 'class K\n  def run = yield(1)\nend\ndef heap(k, n)\n  a = n\n  k.run { |x| x + a }\nend\ndef flat(n) = n + 1\nheap(K.new, 2) + flat(1)\n' > "$work/frreuse.rb"
+with=$(aryinc_ir frreuse | grep -c 'mrbbc_frame_done')
+without=$(aryinc_ir frreuse --no-frame-reuse | grep -c 'mrbbc_frame_done')
+heaps=$(aryinc_ir frreuse | grep -c 'mrbbc_gc_enter_heap')
+[ "$with" -ge 1 ] && [ "$with" -le "$heaps" ] && [ "$without" = 0 ] || { echo "FAIL frame reuse: $with exits hand a frame back for $heaps heap frames, $without with --no-frame-reuse (one or more, at most one a heap frame, and none, expected)"; fail=1; }
+
+# (a 4-byte value of a 64-bit target holds no record address: pblk_prepare)
+if [ "$VALUE" != 4 ] || [ "$POINTER" != 8 ]; then
+# BLK_REC_DYN: a literal block of a compact send is a record that the runtime's send keeps or moves to the heap
+# (blk_rec_dyn_rounds.rb runs one site against callees that yield, keep the block, pass it on and are method_missing): the
+# site has no promotion of its own and the program has the table of the methods that only yield, one '1' for K#run here.
+# Not with --no-blk-rec-dyn, and not without compact sends.
+printf 'class K\n  def run(x) = yield(x)\nend\nclass H\n  def run(x, &b) = (@b = b; 0)\nend\ndef site(o, n)\n  a = n\n  o.run(n) { |x| x + a }\nend\nsite(K.new, 2) + site(H.new, 1)\n' > "$work/brdyn.rb"
+for form in "--compact --sym-names:0:1" "--compact --sym-names --no-blk-rec-dyn:1:0" ":x:0"; do
+  flags=${form%%:*}; rest=${form#*:}
+  # shellcheck disable=SC2086
+  ir=$(aryinc_ir brdyn $flags)
+  promotes=$(printf '%s\n' "$ir" | grep -c 'mrbbc_blk_promote')
+  table=$(printf '%s\n' "$ir" | grep -c 'data "mrbbc_yield_only".*"0*10*\\000"')
+  [ "${rest%%:*}" = x ] || [ "$promotes" = "${rest%%:*}" ] || { echo "FAIL dynamic block records ($flags): $promotes promotions at the site, ${rest%%:*} expected"; fail=1; }
+  [ "$table" = "${rest#*:}" ] || { echo "FAIL dynamic block records ($flags): $table tables of the methods that only yield with one such method, ${rest#*:} expected"; fail=1; }
+done
+
+# BLK_REC_WIDE: a site inside a block body makes a nested record, and a site in a body with a rescue makes its record in the
+# region's function, with the block register made nil after the protect call (blk_rec_wide_rounds.rb runs such sites
+# against callees that keep the block). Not with --no-blk-rec-wide, in module mode, or (the nested record) without
+# compact sends.
+printf 'class K\n  def run(x) = yield(x)\nend\ndef inner(o, n)\n  [n].each do |i|\n    a = i\n    o.run(n) { |x| x + a }\n  end\nend\ndef guarded(o, n)\n  a = n\n  begin\n    o.run(n) { |x| x + a }\n  rescue IOError\n    0\n  end\nend\ninner(K.new, 2).size + guarded(K.new, 1)\n' > "$work/brwide.rb"
+for form in "--compact --sym-names:1:1:1" "--compact --sym-names --no-blk-rec-wide:0:0:0" "--compact --sym-names --module:0:0:0" ":0:1:1"; do
+  flags=${form%%:*}; rest=${form#*:}
+  # shellcheck disable=SC2086
+  ir=$(aryinc_ir brwide $flags)
+  nested=$(printf '%s\n' "$ir" | grep -c 'mrbbc_block_rec_nested')
+  recs=$(printf '%s\n' "$ir" | grep -c '"mrbbc_block_rec"')
+  drops=$(printf '%s\n' "$ir" | grep -c 'mrbbc_blk_rec_drop')
+  [ "$nested:$recs:$drops" = "$rest" ] || { echo "FAIL wide block records ($flags): $nested nested records, $recs records in a body with a rescue and $drops registers dropped after a protect call (as nested:records:drops), $rest expected"; fail=1; }
+done
+fi
+
+# (the 8-byte word layout of a 64-bit target only: kw_rec_on)
+if [ "$VALUE" = 8 ] && [ "$POINTER" = 8 ]; then
+# KW_REC: the literal keywords of a compact send are the pairs in the caller's registers (kw_rec_rounds.rb runs one site
+# against callees that bind keywords, take `**rest`, take the Hash as an argument, are method_missing and are redefined):
+# the site calls mrbbc_send_ic_kw and builds no Hash, and the main program gives the runtime the methods that only bind
+# their keywords, K#f here and not H#f with its `**rest` (method numbers 1 and 2). Not with --no-kw-rec, and not without
+# compact sends.
+printf 'class K\n  def f(x, a:, b: 2) = x + a + b\nend\nclass H\n  def f(x, **o) = o.size\nend\ndef site(o, n)\n  o.f(n, a: 1, b: n)\nend\nsite(K.new, 2) + site(H.new, 1)\n' > "$work/kwrec.rb"
+for form in "--compact --sym-names:1:0:1" "--compact --sym-names --no-kw-rec:0:1:0" ":0:1:0"; do
+  flags=${form%%:*}; rest=${form#*:}
+  # shellcheck disable=SC2086
+  ir=$(aryinc_ir kwrec $flags)
+  sends=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_send_ic_kw"')
+  hashes=$(printf '%s\n' "$ir" | grep -c '&"mrbbc_hash_new"\|&"mrbbc_hash_lit" .* (const long 2)')
+  table=$(printf '%s\n' "$ir" | grep -c 'data "mrbbc_kw_direct_names".*"1:1:a,b;\\000"')
+  [ "$sends:$hashes:$table" = "$rest" ] || { echo "FAIL keyword records ($flags): $sends sends of the pairs, $hashes Hashes built at the site and $table tables of K#f alone, $rest expected"; fail=1; }
+done
 fi
 
 # CHR_SET: include? of a constant that is always one frozen literal is a bit test. Not for a literal that is not frozen, a
@@ -1674,6 +1756,19 @@ if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ slow_rare == $MR
   fi
 fi
 
+# ACCESSOR_CELL: with --thread-state the inlined sites of one accessor share a cell, so thread_ractor_accessor_cell.rb has
+# far fewer cells of instance variables than sites; --no-accessor-cell, and a lowering without --thread-state, give each site
+# its own.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ thread_ractor_accessor_cell == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/ac_cells.rite" "$dir/thread_ractor_accessor_cell.rb" > /dev/null 2>&1
+  ac_count() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/ac_cells.rite" 2> /dev/null | grep -c '^(global "mrbbc_ivic'; }
+  ac_shared=$(ac_count --thread-state); ac_own=$(ac_count --thread-state --no-accessor-cell); ac_plain=$(ac_count)
+  if [ "$ac_own" -lt 100 ] || [ $((3 * ac_shared)) -gt "$ac_own" ] || [ "$ac_plain" != "$ac_own" ]; then
+    echo "FAIL accessor_cell: $ac_shared cells with --thread-state (a third or less of the sites' expected), $ac_own with --no-accessor-cell (100 or more expected), $ac_plain without --thread-state (as many expected)"
+    fail=1
+  fi
+fi
+
 # FAST_ENTRY: fast_entry.rb's small methods start with the fast code (a label "feN" each); --no-fast-entry has none.
 # fast_entry_open_ops.rb, which defines & and |, has it for the methods without them only; fast_entry_calls.rb has functions of
 # fast code that other fast code calls (mrb_mN_fe); fast_entry_writes.rb's methods that write have an undo log; and in
@@ -1823,6 +1918,39 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ body_notes == $MRBBC_LOWER_ONLY ]]; then
     stack=$(grep -c 'mrbbc_new_stack' "$work/bn_body_notes.ir")
     if [ "$static" != 1 ] || [ "$dyn" != 0 ] || [ "$stack" != 1 ]; then
       echo "FAIL body_notes: $static static Arrays (1 expected: KEPT), $dyn with a const_get (0 expected), $stack instances on the stack (1 expected: NotePen#near's)"
+      fail=1
+    fi
+  fi
+fi
+# A static define_method (static_dm) in a program with more methods than a def row's 14-bit number holds: its method number is
+# known only when the call is lowered, and the row once kept its low bits, so `obj.dm(1)` ran another method (the Discourse
+# world has 157,000). The program is generated: 16,500 methods, then a class whose define_method has a literal name and block.
+# The same program with few methods keeps the static row (no mrbbc_define_method, no mrbbc_def_in_mode of the name).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ static_dm_wide == $MRBBC_LOWER_ONLY ]]; } && [ "$TARGET" = host ]; then
+  sdw() {  # N: the program with N methods before the class
+    echo "class SdwBig"
+    awk -v n="$1" 'BEGIN { for (i = 0; i < n; i++) printf "  def m%d = %d\n", i, i }'
+    echo "end"
+    echo "class SdwLate"
+    echo "  def base = 40"
+    echo "  define_method(:dm) { |a| a + base }"
+    echo "  def after = dm(1) + 1"
+    echo "end"
+    echo "[SdwLate.new.dm(2), SdwLate.new.after, SdwBig.new.m7, SdwBig.new.m16499 || 0].inspect"
+  }
+  sdw 16500 > "$work/static_dm_wide.rb"
+  sdw 8 > "$work/static_dm_few.rb"
+  mrbc -o "$work/static_dm_few.rite" "$work/static_dm_few.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" "$work/static_dm_few.rite" > "$work/static_dm_few.ir" 2> /dev/null
+  few_dyn=$(grep -c 'mrbbc_define_method\|mrbbc_def_in_mode' "$work/static_dm_few.ir")
+  if ! msg=$(build "$work/static_dm_wide.rb" static_dm_wide); then
+    echo "FAIL static_dm_wide: $msg"
+    fail=1
+  else
+    got=$($RUN "$work/static_dm_wide")
+    wide_dyn=$(grep -c 'mrbbc_define_method' "$work/static_dm_wide.ir")
+    if [ "$got" != '"[42, 42, 7, 16499]"' ] || [ "$wide_dyn" != 0 ] || [ "$few_dyn" != 0 ]; then
+      echo "FAIL static_dm_wide: got [$got] ([42, 42, 7, 16499] expected), $wide_dyn mrbbc_define_method calls (0 expected), $few_dyn dynamic definitions with 8 methods (0 expected: a static row)"
       fail=1
     fi
   fi

@@ -88,7 +88,7 @@ def primName : Ty → Option String
 /-- An integer literal as the text form writes it: decimal, `0x` hexadecimal, or a leading `0` octal. -/
 def parseIntLit (v : String) : Option Int :=
   if v.startsWith "0x" then do
-    let ds ← (v.drop 2).toList.mapM hexVal
+    let ds ← (v.drop 2).copy.toList.mapM hexVal
     return Int.ofNat (ds.foldl (fun acc d => acc * 16 + d) 0)
   else v.toInt?
 where

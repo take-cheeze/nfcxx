@@ -1,0 +1,1 @@
+- Vision front end: ffmpeg's `mandelbrot`, `colorspectrum`, `nullsrc` (behind a `geq` that reads no pixel) and `nullsink`.

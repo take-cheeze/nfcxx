@@ -350,6 +350,7 @@ module UopGen
           raise Error, "geq: an expression for the luma, or for a colour of RGB"
         end
         raise Error, "geq would convert #{f.fmt}" if rgb != f.comps.include?("r")
+        raise Error, "geq: a colour not given is read from the nullsrc" if rgb && f.junk && !(%w[r g b] - o.keys).empty?
 
         text = if rgb
                  "gbr".chars.map { |c| o.fetch(c, "#{c}(X,Y)") }
