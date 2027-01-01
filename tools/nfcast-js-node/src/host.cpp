@@ -8,6 +8,12 @@
 #include <sys/random.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
+#include <openssl/x509.h>
+#include <algorithm>
 #include <dlfcn.h>
 #include <http_parser.h>
 #include <cstring>
@@ -194,6 +200,119 @@ static void net_emit(int id, const char* type, Value a, Value b) {
   if (res.status == Result::Error) fatal(res);
 }
 static NetSock* net_new() { NetSock* s = new NetSock(); s->id = g_nextSock++; uv_tcp_init(L, &s->h); s->h.data = s; g_socks[s->id] = s; return s; }
+// ---- TLS over a TCP socket: OpenSSL with memory BIOs. The ciphertext moves through the socket's libuv writes; the
+// prelude feeds received bytes in (__tlsFeed) and gets plaintext back by the __tlsEvent callback.
+struct TlsConn { int id = 0; int sock = 0; SSL* ssl = nullptr; SSL_CTX* ctx = nullptr; bool secure = false, server = false, dead = false, busy = false; };
+static std::map<int, TlsConn*> g_tls;
+static int g_nextTls = 1;
+static TlsConn* tls_find(int id) { auto it = g_tls.find(id); return it == g_tls.end() || it->second->dead ? nullptr : it->second; }
+static std::string tls_code_for(long v) {
+  switch (v) {
+    case X509_V_OK: return "";
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: return "DEPTH_ZERO_SELF_SIGNED_CERT";
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN: return "SELF_SIGNED_CERT_IN_CHAIN";
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: return "UNABLE_TO_GET_ISSUER_CERT_LOCALLY";
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: return "UNABLE_TO_GET_ISSUER_CERT";
+    case X509_V_ERR_HOSTNAME_MISMATCH: return "ERR_TLS_CERT_ALTNAME_INVALID";
+    case X509_V_ERR_IP_ADDRESS_MISMATCH: return "ERR_TLS_CERT_ALTNAME_INVALID";
+    case X509_V_ERR_CERT_HAS_EXPIRED: return "CERT_HAS_EXPIRED";
+    case X509_V_ERR_CERT_NOT_YET_VALID: return "CERT_NOT_YET_VALID";
+    default: return "CERT_VERIFICATION_FAILED";
+  }
+}
+static std::string tls_error_text() {
+  unsigned long e = ERR_get_error();
+  char buf[256] = {0};
+  if (e) ERR_error_string_n(e, buf, sizeof buf);
+  ERR_clear_error();
+  return e ? std::string(buf) : std::string("TLS error");
+}
+static void tls_emit(int id, const char* type, Value a, Value b) {
+  State& S = *G;
+  Ref ra(S, a), rb(S, b);
+  Value fn = S.get_global("__tlsEvent");
+  std::vector<Value> args = {Value::number(id), S.str(type), ra.get(), rb.get()};
+  Result res = S.call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
+static void net_write_raw(int sock, const std::string& data) {
+  auto it = g_socks.find(sock);
+  if (it == g_socks.end() || !it->second->open || data.empty()) return;
+  WReq* r = new WReq();
+  r->data = data;
+  r->buf = uv_buf_init(&r->data[0], r->data.size());
+  uv_write(&r->w, (uv_stream_t*)&it->second->h, &r->buf, 1, child_write_done);
+}
+static void tls_flush(TlsConn* t) {
+  std::string out;
+  char buf[16384];
+  for (;;) {
+    int n = BIO_read(SSL_get_wbio(t->ssl), buf, sizeof buf);
+    if (n <= 0) break;
+    out.append(buf, (size_t)n);
+  }
+  net_write_raw(t->sock, out);
+}
+// Reads what the handshake or the records have for the application, and sends what they produced.
+static void tls_pump(TlsConn* t) {
+  t->busy = true;
+  int id = t->id;
+  if (!t->secure) {
+    int r = SSL_do_handshake(t->ssl);
+    if (r == 1) {
+      t->secure = true;
+      tls_flush(t);
+      if (!tls_find(id)) { t->busy = false; return; }
+      tls_emit(id, "secure", Value(), Value());
+    } else {
+      int e = SSL_get_error(t->ssl, r);
+      tls_flush(t);
+      if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
+        long v = SSL_get_verify_result(t->ssl);
+        std::string code = v != X509_V_OK ? tls_code_for(v) : std::string("EPROTO");
+        std::string msg = v != X509_V_OK ? std::string(X509_verify_cert_error_string(v)) : tls_error_text();
+        if (tls_find(id)) tls_emit(id, "error", G->str(msg), G->str(code));
+      }
+      t->busy = false;
+      return;
+    }
+  }
+  for (;;) {
+    char buf[16384];
+    int n = SSL_read(t->ssl, buf, sizeof buf);
+    if (n > 0) {
+      if (!tls_find(id)) break;
+      tls_emit(id, "data", G->array_buffer(buf, (size_t)n), Value());
+      if (!tls_find(id)) break;
+      continue;
+    }
+    int e = SSL_get_error(t->ssl, n);
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;
+    if (e == SSL_ERROR_ZERO_RETURN) { if (tls_find(id)) tls_emit(id, "end", Value(), Value()); }
+    else if (tls_find(id)) tls_emit(id, "error", G->str(tls_error_text()), G->str("EPROTO"));
+    break;
+  }
+  if (tls_find(id)) tls_flush(t);
+  t->busy = false;
+  if (t->dead) { g_tls.erase(id); SSL_free(t->ssl); SSL_CTX_free(t->ctx); delete t; }
+}
+// PEM text into an X509 store or a certificate chain: every certificate in it.
+static bool tls_load_certs(const std::string& pem, std::vector<X509*>& out) {
+  BIO* b = BIO_new_mem_buf(pem.data(), (int)pem.size());
+  if (!b) return false;
+  for (;;) {
+    X509* x = PEM_read_bio_X509(b, nullptr, nullptr, nullptr);
+    if (!x) break;
+    out.push_back(x);
+  }
+  BIO_free(b);
+  ERR_clear_error();
+  return !out.empty();
+}
+static bool looks_like_ip(const std::string& h) {
+  unsigned char buf[16];
+  return uv_inet_pton(AF_INET, h.c_str(), buf) == 0 || uv_inet_pton(AF_INET6, h.c_str(), buf) == 0;
+}
 static void net_close_sock(NetSock* s) { if (!s->open) return; s->open = false; uv_close((uv_handle_t*)&s->h, net_release_cb); }
 static void net_read(uv_stream_t* st, ssize_t n, const uv_buf_t* b) {
   NetSock* s = (NetSock*)st->data;
@@ -535,6 +654,28 @@ int main(int argc, char** argv) {
   }));
   S.set_global("__cwd", S.native("__cwd", [](State& S, const CallArgs&, void*) {
     return NRes::ret(S.str(fs::current_path().string()));
+  }));
+  // ---- vm: a context is a realm (State::create_realm) with its own built-ins; the prelude copies sandbox values in and out
+  S.set_global("__vmNewRealm", S.native("__vmNewRealm", [](State& S, const CallArgs&, void*) {
+    return NRes::ret(Value::number(S.create_realm()));
+  }));
+  S.set_global("__vmGlobal", S.native("__vmGlobal", [](State& S, const CallArgs& a, void*) {
+    int was = S.enter_realm((int)num(S, a[0]));
+    Value g = S.global();
+    S.enter_realm(was);
+    return NRes::ret(g);
+  }));
+  S.set_global("__vmRun", S.native("__vmRun", [](State& S, const CallArgs& a, void*) {
+    int realm = (int)num(S, a[0]);
+    std::string code = S.str_utf8(a[1]), file = a[2].is_undefined() ? std::string("evalmachine.<anonymous>") : S.str_utf8(a[2]);
+    int was = S.enter_realm(realm);
+    Result r = S.exec(code, file);
+    S.enter_realm(was);
+    if (r.status == Result::Error) {
+      if (r.parse_error || !r.value.is_object()) return S.error(r.exc_type.empty() ? "Error" : r.exc_type, r.message);
+      return S.raise(r.value);
+    }
+    return NRes::ret(r.value);
   }));
   S.set_global("__bridgeLoad", S.native("__bridgeLoad", [](State& S, const CallArgs& a, void*) {
     std::string p = S.str_utf8(a[0]);
@@ -898,6 +1039,127 @@ int main(int argc, char** argv) {
     auto it = g_socks.find((int)num(S, a[0]));
     if (it != g_socks.end()) net_close_sock(it->second);
     return NRes::ret(Value());
+  }));
+  // ---- TLS natives (see tls_helpers above). __tlsCreate(sock, server, name, verify, ca, cert, key) -> id or an error text
+  S.set_global("__tlsCreate", S.native("__tlsCreate", [](State& S, const CallArgs& a, void*) {
+    bool server = S.truthy(a[1]);
+    std::string name = a[2].is_undefined() ? "" : S.str_utf8(a[2]);
+    bool verify = S.truthy(a[3]);
+    std::string ca = a[4].is_undefined() ? "" : S.str_utf8(a[4]);
+    std::string cert = a[5].is_undefined() ? "" : S.str_utf8(a[5]);
+    std::string key = a[6].is_undefined() ? "" : S.str_utf8(a[6]);
+    SSL_CTX* ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+    if (!ctx) return NRes::ret(S.str(tls_error_text()));
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    auto fail = [&](const std::string& why) { SSL_CTX_free(ctx); return NRes::ret(S.str(why)); };
+    if (!cert.empty()) {
+      std::vector<X509*> chain;
+      if (!tls_load_certs(cert, chain)) return fail("no certificate");
+      int used = SSL_CTX_use_certificate(ctx, chain[0]);
+      X509_free(chain[0]);
+      if (used != 1) { for (size_t i = 1; i < chain.size(); i++) X509_free(chain[i]); return fail(tls_error_text()); }
+      for (size_t i = 1; i < chain.size(); i++) SSL_CTX_add_extra_chain_cert(ctx, chain[i]);  // the context keeps these
+      if (!key.empty()) {
+        BIO* kb = BIO_new_mem_buf(key.data(), (int)key.size());
+        EVP_PKEY* pk = PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr);
+        BIO_free(kb);
+        if (!pk) return fail("bad private key");
+        int ok = SSL_CTX_use_PrivateKey(ctx, pk);
+        EVP_PKEY_free(pk);
+        if (ok != 1) return fail(tls_error_text());
+      }
+    }
+    if (server && cert.empty()) return fail("no certificate");
+    if (!server && verify) {
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+      if (!ca.empty()) {
+        std::vector<X509*> roots;
+        tls_load_certs(ca, roots);
+        X509_STORE* st = SSL_CTX_get_cert_store(ctx);
+        for (X509* x : roots) { X509_STORE_add_cert(st, x); X509_free(x); }
+      } else {
+        SSL_CTX_set_default_verify_paths(ctx);
+      }
+    }
+    SSL* ssl = SSL_new(ctx);
+    if (!ssl) return fail(tls_error_text());
+    if (!server) {
+      if (!name.empty() && !looks_like_ip(name)) SSL_set_tlsext_host_name(ssl, name.c_str());
+      if (verify && !name.empty()) {
+        X509_VERIFY_PARAM* vp = SSL_get0_param(ssl);
+        if (looks_like_ip(name)) X509_VERIFY_PARAM_set1_ip_asc(vp, name.c_str());
+        else X509_VERIFY_PARAM_set1_host(vp, name.c_str(), name.size());
+      }
+      SSL_set_connect_state(ssl);
+    } else {
+      SSL_set_accept_state(ssl);
+    }
+    BIO* rb = BIO_new(BIO_s_mem());
+    BIO* wb = BIO_new(BIO_s_mem());
+    SSL_set_bio(ssl, rb, wb);
+    TlsConn* t = new TlsConn();
+    t->id = g_nextTls++;
+    t->sock = (int)num(S, a[0]);
+    t->ssl = ssl;
+    t->ctx = ctx;
+    t->server = server;
+    g_tls[t->id] = t;
+    return NRes::ret(Value::number(t->id));
+  }));
+  S.set_global("__tlsFeed", S.native("__tlsFeed", [](State& S, const CallArgs& a, void*) {
+    TlsConn* t = tls_find((int)num(S, a[0]));
+    if (!t) return NRes::ret(Value());
+    std::string in;
+    if (!a[1].is_undefined() && bytes_of(S, a[1], in) && !in.empty()) BIO_write(SSL_get_rbio(t->ssl), in.data(), (int)in.size());
+    tls_pump(t);
+    return NRes::ret(Value());
+  }));
+  S.set_global("__tlsWrite", S.native("__tlsWrite", [](State& S, const CallArgs& a, void*) {
+    TlsConn* t = tls_find((int)num(S, a[0]));
+    std::string data;
+    if (!t || !t->secure || !bytes_of(S, a[1], data)) return NRes::ret(Value::boolean(false));
+    size_t off = 0;
+    while (off < data.size()) {
+      int n = SSL_write(t->ssl, data.data() + off, (int)std::min<size_t>(data.size() - off, 16384));
+      if (n <= 0) { ERR_clear_error(); return NRes::ret(Value::boolean(false)); }
+      off += (size_t)n;
+    }
+    tls_flush(t);
+    return NRes::ret(Value::boolean(true));
+  }));
+  S.set_global("__tlsEnd", S.native("__tlsEnd", [](State& S, const CallArgs& a, void*) {
+    TlsConn* t = tls_find((int)num(S, a[0]));
+    if (t && t->secure) { SSL_shutdown(t->ssl); ERR_clear_error(); tls_flush(t); }
+    return NRes::ret(Value());
+  }));
+  S.set_global("__tlsFree", S.native("__tlsFree", [](State& S, const CallArgs& a, void*) {
+    auto it = g_tls.find((int)num(S, a[0]));
+    if (it == g_tls.end()) return NRes::ret(Value());
+    TlsConn* t = it->second;
+    if (t->dead) return NRes::ret(Value());
+    t->dead = true;
+    if (!t->busy) { g_tls.erase(it); SSL_free(t->ssl); SSL_CTX_free(t->ctx); delete t; }
+    return NRes::ret(Value());
+  }));
+  S.set_global("__tlsInfo", S.native("__tlsInfo", [](State& S, const CallArgs& a, void*) {
+    TlsConn* t = tls_find((int)num(S, a[0]));
+    if (!t) return NRes::ret(S.str("{}"));
+    long v = SSL_get_verify_result(t->ssl);
+    X509* peer = SSL_get1_peer_certificate(t->ssl);
+    std::string subj, iss;
+    char buf[512];
+    if (peer) {
+      X509_NAME_oneline(X509_get_subject_name(peer), buf, sizeof buf); subj = buf;
+      X509_NAME_oneline(X509_get_issuer_name(peer), buf, sizeof buf); iss = buf;
+      X509_free(peer);
+    }
+    bool authorized = !t->server && v == X509_V_OK && !subj.empty();
+    std::string j = "{\"authorized\":" + std::string(authorized ? "true" : "false")
+      + ",\"authorizationError\":" + (v == X509_V_OK ? std::string("null") : json_str(tls_code_for(v)))
+      + ",\"protocol\":" + json_str(SSL_get_version(t->ssl))
+      + ",\"cipher\":" + json_str(SSL_get_cipher_name(t->ssl))
+      + ",\"subject\":" + json_str(subj) + ",\"issuer\":" + json_str(iss) + "}";
+    return NRes::ret(S.str(j));
   }));
   // ---- HTTP/1 parser, streaming (http_parser): __httpNew(isResponse) -> id; __httpFeed(id, bytes); __httpFree(id)
   S.set_global("__httpNew", S.native("__httpNew", [](State& S, const CallArgs& a, void*) {
