@@ -12,11 +12,13 @@ that assumption sound.
   and friends) and `rescue` modifiers. Each one must be refused, guarded by a receiver test, or left to the
   dynamic path, never silently assumed away.
 - The switches that turn the static paths off are `--no-direct-static-sends`, `--no-recv-guards`,
-  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final`, `--no-um-plain`, `--no-send-guard`, `--no-attr-site` and the static-const flags. Module mode (`--module`)
+  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final`, `--no-um-plain`, `--no-send-guard`, `--no-attr-site` and the static-const flags. `--allow-core-redef` turns off the refusal of a redefined core
+  method. Module mode (`--module`)
   turns the closed-world-only rules (CALL_FACTS and the others that depend on the whole program) off.
-- `--refuse-core-redef` (off by default) refuses a program that defines a core class's method again in the class's reopened
-  body (CORE_REDEF in `docs/notes/mrbbc-pathb.md`). Without it such a program is lowered, so a rule that reads a core method
-  still needs its own-method test.
+- A program that defines a core class's method again in the class's reopened body is refused (CORE_REDEF in
+  `docs/notes/mrbbc-pathb.md`); `--allow-core-redef` (`BC2CPP_MRBBC_ALLOW_CORE_REDEF=1`) and module mode lower it. A rule
+  that reads a core method therefore still needs its own-method test: it must hold with the switch, in a module, and for
+  the forms the refusal does not see.
 - A new static rule needs a test that checks both the static path and a program that breaks the assumption
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
 - The design notes are `docs/notes/mrbbc-pathb.md` and `docs/notes/mrbbc-unported-bc2cpp-rules.md`.

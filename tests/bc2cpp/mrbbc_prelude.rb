@@ -34,9 +34,13 @@ def check(program, dir)
   with = File.read(program).scan(/^# with: (\S+)$/).flatten.map { |file| File.join(File.dirname(PRELUDE), file) }
   # `# no-const-final`: a program that reassigns or removes a constant (mrbbc_lower's --no-const-final)
   const_final = !File.read(program).include?("\n# no-const-final\n")
+  # `# allow-core-redef`: a program that defines a core class's method again, which the closed world otherwise refuses
+  # (mrbbc_lower's --allow-core-redef)
+  allow_core_redef = File.read(program).include?("\n# allow-core-redef\n")
   %w[8 4].product([nil, '1']).each do |value, threshold|
     exe = File.join(dir, "#{name}-#{value}")
-    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER, const_final: const_final) unless File.exist?(exe)
+    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER, const_final: const_final,
+                               allow_core_redef: allow_core_redef) unless File.exist?(exe)
     out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold, 'MRBBC_TEST_RUBY' => RbConfig.ruby }, exe)
     raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
   end.size

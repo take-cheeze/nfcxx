@@ -222,10 +222,10 @@ struct LowerOptions {
   bool no_attr_self_site = false;
   // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
   bool no_attr_site = false;
-  // CORE_REDEF (--refuse-core-redef; off by default): a program that defines again a method the core already has (a def or an
-  // alias of a core method's name in the body of a reopened core class or module) is refused instead of lowered. Module mode
-  // never refuses it (the modules of an open world are not the whole program).
-  bool refuse_core_redef = false;
+  // CORE_REDEF: a program that defines again a method the core already has (a def or an alias of a core method's name in the
+  // body of a reopened core class or module) is refused; --allow-core-redef lowers it. Module mode never refuses it (the
+  // modules of an open world are not the whole program).
+  bool allow_core_redef = false;
   // NUM_SHORT off (--no-num-short): to_i and a two-item literal min/max always call the runtime
   bool no_num_short = false;
   // FLT_ROUND off (--no-flt-round): abs, ceil and floor of an unboxed Float box it and send

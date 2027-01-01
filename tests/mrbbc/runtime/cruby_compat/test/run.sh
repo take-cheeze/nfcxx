@@ -96,7 +96,11 @@ run_one() {
   $ruby_cmd "$cx/gen_send.rb" bc2cpp/tools/mrbc_rb/bin/mrbc_rb build/mrbbc/mrbbc_lower "$w/mrbbc" "${files[@]}" > "$w/mrbbc/program.rb"
   [ ${#inl_files[@]} -gt 0 ] && cat "${inl_files[@]}" >> "$w/mrbbc/program.rb"
   cat "$app" >> "$w/mrbbc/program.rb"
-  MRBBC_CLOSED_REQUIRES=1 BC2CPP_MRBBC_NATIVE=$natives OUT_DIR=$w/mrbbc OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value=8 "$w/mrbbc/program.rb" > "$w/mrbbc/app.ir"
+  # a test with an `allow_core_redef` file: its program (the gem's Ruby part, or the dispatcher) defines a core method again,
+  # which the closed world refuses without --allow-core-redef (date: its app.rb's Rational stand-in)
+  local redef=0
+  [ -f "$(dirname "$app")/allow_core_redef" ] && redef=1
+  BC2CPP_MRBBC_ALLOW_CORE_REDEF=$redef MRBBC_CLOSED_REQUIRES=1 BC2CPP_MRBBC_NATIVE=$natives OUT_DIR=$w/mrbbc OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value=8 "$w/mrbbc/program.rb" > "$w/mrbbc/app.ir"
   $ruby_cmd scripts/pathb-qbe-emit.rb "$w/mrbbc/app.ir" > "$w/mrbbc/app.ssa"
   scripts/mrbbc-codegen "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"

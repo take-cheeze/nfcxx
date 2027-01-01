@@ -7532,15 +7532,17 @@ warm-up round, no constant is touched and the pages are unchanged; frozen at the
 required at first use (`Scheduler`, `http_accept_language` and more, about 150 constant events in the first round). A server has to
 warm up every path before it freezes, and a path it missed raises.
 
-## Refusing a redefined core method (`CORE_REDEF`, `--refuse-core-redef`; off by default)
+## Refusing a redefined core method (`CORE_REDEF`; `--allow-core-redef` turns it off)
 
-The closed world's rule that a program does not define a core method again, as a refusal at build time. With
-`--refuse-core-redef` (`BC2CPP_MRBBC_REFUSE_CORE_REDEF=1` through bc2cpp's backend) the lowering exits 3 with
+The closed world's rule that a program does not define a core method again, as a refusal at build time. The lowering exits 3
+with
 
-    refused: the closed world refuses the redefinition of a core method: Array#[] (the core already has it; the refusal is --refuse-core-redef's)
+    refused: the closed world refuses the redefinition of a core method: Array#[] (the core already has it; --allow-core-redef lowers the program)
 
-naming every redefinition once, in the program's order (eight at most, then a count). `--module` never refuses: a module of
-the open world is not the whole program.
+naming every redefinition once, in the program's order (eight at most, then a count). `--allow-core-redef`
+(`BC2CPP_MRBBC_ALLOW_CORE_REDEF=1` through bc2cpp's backend, `allow_core_redef:` of `ScriptWorldMrbbcBuild.build`) lowers such
+a program as before, its own methods being the ones that run. `--module` never refuses: a module of the open world is not the
+whole program.
 
 **What is a redefinition** (`core_redefinitions`, mrb_lower.cpp): in the body of a class or module whose lexical scope is
 exactly a core name,
@@ -7558,11 +7560,11 @@ with what they inherit from Comparable and Enumerable); Exception's for the othe
 `mrbbc_object_names.inc` for Object, Kernel and BasicObject (every object's methods, Kernel's private functions and
 `method_missing` included).
 
-**What is not one**, and is lowered with the switch (`lower/core_redef_new.rb`):
+**What is not one**, and is lowered without the switch (`lower/core_redef_new.rb`):
 
 - a method of a name the class does not have (`Array#second`, `Enumerable#index_with`), and an alias to a new name;
 - a subclass's method (`class Stack < Array; def first`): an override;
-- a class of a core name inside the program's own module (`module Own; class Array`): another class;
+- a class of a core name inside the program's own module (`module Own; class Array`, `class Own::Array`): another class;
 - a `def` or an `alias` of the main program. It is a method of Object, but it reopens nothing, and Kernel's functions have the
   names a program gives its own methods (`test`, `load`, `select`, `open`, `format`). Eight programs of the suite have one
   (`def ==`, `def to_s`, `def itself`, `def fork`, `def load`, `def test`, `def Array`).
@@ -7577,31 +7579,23 @@ and `closed_world_bundler.rb` sit next to it. A body whose file the RITE's DBG t
 looked at; bc2cpp's builds carry that table. A build without it that compiles the prelude would be refused for the prelude's
 own methods.
 
-**Why it is off by default.** Measured on this tree with a temporary listing of every redefinition:
+**Programs that are built with `--allow-core-redef`.** They redefine a core method on purpose, to check that the program's
+method is the one that runs or what a rule does beside one:
 
-- `tests/mrbbc/lower`: 64 of the 1633 programs that are not
-  this rule's own tests redefine a core method (63 value programs and `err/sym_to_proc_own.rb`), each to
-  show that a guard keeps the program's method the one that runs (`*_own`, `*_redef*`, `ary_include_*`, `case_literal_*`,
-  `const_rom_strings_core_*`, `word_*`, `vec_loops_*own`, `elem_facts_open_array`, `reopen_ary_index_call`,
-  `iter_reverse_each_redef`, `ver_kernel_redef` and the like), and about forty of the programs `run.sh` writes for its IR
-  checks do the same.
-- Outside the suite, 13 programs: `tests/mrbbc/prelude/` (`core_operator_overrides`, `enumerable_reopened`, `iter_guards`,
-  `own_core_names`, `require_alias`, `self_alias`, `site_answers`, `time_plus_alias_chain`), `tests/mrbbc/discourse/`
-  (`batch3_fixtures`: a `Hash#except` behind `unless {}.respond_to?(:except)`; `batch6_fixtures`: an Enumerable stand-in;
-  `support`: `Array#to_set`), `tests/mrbbc/autoload/main.rb` and `tests/mrbbc/gem_layers/app.rb`.
-- Those prelude programs are the shapes of real gems: Zeitwerk and Bootsnap wrap `Kernel#require`
-  (`alias_method :original_require, :require; def require`), and Active Support keeps `Time#+` under another name and defines
-  it again. So the Discourse world, and any program that loads Zeitwerk or Active Support, is refused with the switch; no
-  definition of the closed world's own can be dropped to change that. (The Discourse world was not built for this count.)
-- optcarrot's native bundle and DOOM Ruby's define no core method again (the VM bundle's shims, `Integer#[]`,
-  `Hash#compare_by_identity` and `String#sum`, are not in the native one), and neither do the scripts this repository
-  compiles with mrbbc.
+- `tests/mrbbc/lower`: the value programs and `err/` programs with `--allow-core-redef` in their `NAME.flags`, and the
+  programs `run.sh` writes for its IR checks, which get the switch where they are lowered;
+- `tests/mrbbc/prelude`: the programs with a `# allow-core-redef` line;
+- the tests under `tests/bc2cpp` that pass `allow_core_redef: true` or set `BC2CPP_MRBBC_ALLOW_CORE_REDEF=1`;
+- the CRuby layer's `date` test (`tests/mrbbc/runtime/cruby_compat/test/date/allow_core_redef`): its Rational stand-in defines
+  methods of a class CRuby has and the runtime has not, which the rule counts as the core's all the same.
 
-Turning it on by default takes the switch's opposite (`--allow-core-redef`) in the `NAME.flags` of those 64 programs and in
-the checks of `run.sh` that write such programs, the same for the 13 outside, and the Discourse world built with it.
+Some of these are the shapes of real gems: Zeitwerk and Bootsnap wrap `Kernel#require`
+(`alias_method :original_require, :require; def require`), and Active Support keeps `Time#+` under another name and defines
+it again. So a program that loads Zeitwerk or Active Support, the Discourse world among them, needs the switch. optcarrot's
+native bundle and DOOM Ruby's define no core method again, and neither do the scripts this repository compiles with mrbbc.
 
-**Guards the refusal makes unreachable** (follow-up; none is removed). With the switch on and outside module mode, a `def`
-or `alias` in a reopened core class cannot be what these test for; with the switch off, and in a module, all of them are
+**Guards the refusal makes unreachable** (follow-up; none is removed). Without the switch and outside module mode, a `def`
+or `alias` in a reopened core class cannot be what these test for; with `--allow-core-redef`, and in a module, all of them are
 needed as before. Their other arms stay needed either way (a def of the main program, a mixin, a singleton or a subclass's
 method, a computed `define_method`, a native method):
 

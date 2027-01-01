@@ -7028,8 +7028,8 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 }
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
-// CORE_REDEF (LowerOptions::refuse_core_redef, --refuse-core-redef; off by default): the closed world refuses a program that
-// defines again a method the core already has. The redefinitions seen, as "Class#name":
+// CORE_REDEF (LowerOptions::allow_core_redef; --allow-core-redef lowers such a program): the closed world refuses a program
+// that defines again a method the core already has. The redefinitions seen, as "Class#name":
 //   - a `def` (or a define_method of a literal name, static_dm_body) directly in the body of a reopened core class or module, of a
 //     name that class answers in CRuby: the classes of mrbbc_core_shapes.inc (their public methods and initialize, the inherited
 //     ones of Comparable and Enumerable included), the exception classes of the core (Exception's methods), Numeric, Comparable
@@ -7146,7 +7146,7 @@ void core_redef_refuse(const Shared &sh) {
   if (found.size() > 8) list += " and " + std::to_string(found.size() - 8) + " more";
   throw Refused("refused: the closed world refuses the redefinition of a core method: " + list +
                 " (the core already has " + (found.size() == 1 ? "it" : "them") +
-                "; the refusal is --refuse-core-redef's)");
+                "; --allow-core-redef lowers the program)");
 }
 
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
@@ -7479,7 +7479,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root(), Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
-  if (!g_module_mode && options.refuse_core_redef) {  // CORE_REDEF
+  if (!g_module_mode && !options.allow_core_redef) {  // CORE_REDEF
     try {
       core_redef_refuse(sh);
     } catch (const Refused &r) {
@@ -8809,7 +8809,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect(sh, root, Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
-  if (!g_module_mode && options.refuse_core_redef) core_redef_refuse(sh);  // CORE_REDEF
+  if (!g_module_mode && !options.allow_core_redef) core_redef_refuse(sh);  // CORE_REDEF
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
