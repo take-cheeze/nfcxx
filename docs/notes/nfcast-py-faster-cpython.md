@@ -126,13 +126,15 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   native, host, type and generator
   calls, `__init__` (`R_INIT`) and `yield from` (`SEND`) are generic. There is no
   call inlining.
-- **Binary operators beyond int/float.** String concatenation and repetition,
-  mixed int/float with bools outside the classed forms, and `BINARY_OP` on
-  instances (dunder dispatch) are generic.
+- **Binary operators beyond int/float.** String concatenation is specialized
+  (the `Q_STR` feedback class); string repetition and `%`, mixed types and
+  `BINARY_OP` on instances (dunder dispatch) are generic.
 - **Stores.** `STORE_GLOBAL` is a versioned `dict_set_str` (the version bump is
-  what invalidates `LOAD_GLOBAL` caches); `STORE_ATTR` goes through `setattr`,
-  which walks the type chain looking for a property on every store; dict and
-  string `BINARY_SUBSCR`/`STORE_SUBSCR` are generic.
+  what invalidates `LOAD_GLOBAL` caches). `STORE_ATTR` has a fast path for plain
+  direct subclasses of `object` with no property for the name in either dict,
+  guarded by both dict versions; other instances go through `setattr`, which
+  walks the type chain looking for a property on every store. Dict subscripts
+  already hit `dict_find` directly; string subscripts are generic.
 - **Bigints.** The int tag's overflow paths raise `OverflowError` instead of
   widening to an arbitrary-precision integer (see `nfcast-py.md`, Next, item 2).
   This is the remainder of the plan's "improved performance for integers".
@@ -194,7 +196,7 @@ eligible for anything longer than a single call.
 - [ ] Generational/incremental GC; small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
 - [ ] Feedback for calls, methods, assignments and the other quickened forms
-- [ ] String/mixed binary ops, `STORE_GLOBAL`/`STORE_ATTR`, dict/string subscripts
+- [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
 - [ ] Precompiled tier via nfcxx (the Stage 3/4 replacement)

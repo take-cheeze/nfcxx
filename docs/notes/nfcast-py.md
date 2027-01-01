@@ -232,7 +232,7 @@ Caches are not GC roots (a cached global must not keep a dropped generator alive
 clears them before marking. Feedback before speculation, as nfcast does (`ast.md`, "Feedback"),
 is in for `BINARY_OP`/`COMPARE_OP`: an instruction records operand classes (int/float/other) until
 `State::feedback_warm` (2) agreeing observations, then installs the integer or numeric form (int: add/sub/mul,
-floordiv/mod, pow, shifts, bitwise; float: add/sub/mul/truediv and comparisons); a numeric guard failure
+floordiv/mod, pow, shifts, bitwise; float: add/sub/mul/truediv and comparisons; str: concatenation); a numeric guard failure
 re-profiles at most `State::reprofile_max` (2) times, and a non-numeric or disagreeing observation gives up
 to the generic form (`stats.feedback_records`, `speculations_installed`, `feedback_generic`, `reprofiles`).
 Then nfcast's tier: a hot code object whose instructions are all quickened is lowered to C++ like
@@ -263,8 +263,8 @@ Stage 2 (runtime tweaks):
       only (no generational or incremental collection), run at safe points.
 - [ ] Faster calls and returns beyond the fast paths above: native/host calls, generator resume and
       `__init__` still go through the generic binder; no call inlining.
-- [ ] Binary operators beyond int/float (string concatenation/repetition, mixed types) and `STORE_GLOBAL` /
-      `STORE_ATTR` / `BINARY_SUBSCR` on dicts and strings: still generic.
+- [x] String concatenation and `STORE_ATTR` for plain instances (dict-version guarded). Still generic:
+      string repetition/`%`, mixed types, `STORE_GLOBAL`, dict/string subscripts.
 - [ ] Feedback for calls, methods and assignments (only arithmetic/comparison profile; the caches above
       specialize on first sight), and feedback for the other quickened forms.
 - [ ] Bigints (see Next, item 2): overflow still raises `OverflowError` instead of widening.
