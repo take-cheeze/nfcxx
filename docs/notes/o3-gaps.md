@@ -42,9 +42,10 @@ See section 1 below: `scripts/pathb-cc.rb` maps `-O*` onto the IR passes, the in
 ### 1. Path B -O levels (done, as plumbing over the existing switches)
 
 `scripts/pathb-cc.rb` now maps `-O*` (last wins; the driver threads `optlvl` into `pb_flags`
-only when it is not the `-O2` default): `-O0` takes the optimization passes and vectorizing off
-(it keeps only the EH hygiene passes — `--strip-leaf-eh`, `--shrink-eh-frames` — which the
-emitter relies on to drop personality symbols from `-fno-exceptions` units), `-Og`
+only when it is not the `-O2` default): `-O0` keeps inline only (no `hoist-pure`, no vectorizing;
+dropping inlining breaks `thread_local` in a new thread — `tests/cxx-driver` — and dropping
+`--strip-leaf-eh` keeps `__gxx_personality_v0` in `-fno-exceptions` units — `tests/driver-vec-loops`),
+`-Og`
 keeps inline only with tight caps and no vectorizing, `-O1` runs `inline,hoist-pure` with
 tighter inliner caps, `-O3`/`-O4` widen the inliner caps, `-Os`/`-Oz` set `--optsize` with
 tighter caps. An explicit `--ir-opt=` or `--vectorize`/`--no-vectorize` wins over the level, in
