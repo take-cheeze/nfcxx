@@ -122,8 +122,8 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   counted in bytes (`obj_size`) for `heap_limit`, but allocation never collects
   and collection is a single mark-and-sweep at safe points — no generational or
   incremental collector.
-- **Calls and returns beyond the fast paths.** `CALL_EX` still unpacks into
-  vectors and goes through the generic binder; native, host, type and generator
+- **Calls and returns beyond the fast paths.** `CALL_EX` has a fast path (above);
+  native, host, type and generator
   calls, `__init__` (`R_INIT`) and `yield from` (`SEND`) are generic. There is no
   call inlining.
 - **Binary operators beyond int/float.** String concatenation and repetition,
@@ -192,11 +192,11 @@ eligible for anything longer than a single call.
 - [x] Adaptive specializing interpreter: quickening, feedback, inline caches
 - [x] Small ints as tagged immediates; exception tables; heap frames
 - [ ] Generational/incremental GC; small-dict/small-list inline forms
-- [ ] `CALL_EX`, native/host/type/generator calls, `__init__`, `yield from` fast paths; call inlining
+- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
 - [ ] Feedback for calls, methods, assignments and the other quickened forms
 - [ ] String/mixed binary ops, `STORE_GLOBAL`/`STORE_ATTR`, dict/string subscripts
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
 - [ ] Precompiled tier via nfcxx (the Stage 3/4 replacement)
 - [ ] Tier -1 profiling hook in quickening
-- [ ] Benchmark suite
+- [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp` (not in `run.sh`, so CI timing cannot flake)

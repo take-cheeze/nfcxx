@@ -224,7 +224,8 @@ cached against the globals and builtins dict versions (every `dict_set`/`dict_de
 (str, list, dict, scalars...) against the immediate type dict's version, `CALL` of a Python function (plain or bound
 method) with exact arity and no defaults/`*args`/`**kwargs`/keyword-only skipping generic argument binding,
 `CALL_KW` keyed on the `LOAD_CONST` names tuple (interned names resolve to slots by pointer; duplicates,
-unknown or positional collisions fall through to the generic binder), `FOR_ITER` inlined over a range, list or
+unknown or positional collisions fall through to the generic binder), `CALL_EX` keyed on the function
+with keyword keys validated against the remaining slots, `FOR_ITER` inlined over a range, list or
 tuple, `BINARY_SUBSCR` inlined over a list/tuple at an int index, and `UNPACK_SEQUENCE`/`UNPACK_EX` pushing
 straight out of a list/tuple vector instead of copying it first.
 Caches are not GC roots (a cached global must not keep a dropped generator alive), so a collection
@@ -260,7 +261,7 @@ Stage 2 (runtime tweaks):
 - [ ] Object layout and memory management: dicts keep a separate entries vector and probe-index vector, strings
       are `std::string`, there are no small-dict/small-list inline forms, and the collector is mark-and-sweep
       only (no generational or incremental collection), run at safe points.
-- [ ] Faster calls and returns beyond the fast paths above: `CALL_EX`, native/host calls, generator resume and
+- [ ] Faster calls and returns beyond the fast paths above: native/host calls, generator resume and
       `__init__` still go through the generic binder; no call inlining.
 - [ ] Binary operators beyond int/float (string concatenation/repetition, mixed types) and `STORE_GLOBAL` /
       `STORE_ATTR` / `BINARY_SUBSCR` on dicts and strings: still generic.
@@ -280,8 +281,8 @@ Guidelines from the plan:
 
 - [ ] Tier -1: no `sys.settrace`-style profiling/debugging API (deliberately, as in the plan); only the
       `stats` counters. A low-overhead profiling hook, if one is wanted, belongs in quickening.
-- [ ] Predictable performance: no benchmark suite for nfcast-py (only the correctness cases and `stats`).
-      Add one before optimizing further, so a change to a cache or handler is measured, not asserted.
+- [x] Predictable performance: benchmark suite in `tests/nfcast-py/bench.sh` (not in `run.sh`), so a
+      change to a cache or handler can be measured on one machine.
 - [ ] Maintainability: the quickening state and caches live in `Instr`, with the guards in the VM loop; keep
       new specializations in that shape, and give each a case that breaks its assumption (as `quickening.py`
       and `feedback.py` do).

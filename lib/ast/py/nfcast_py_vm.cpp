@@ -2848,6 +2848,50 @@ St VM::run() {
           Value args = pop();
           Value fn = pop();
           std::vector<Value> pos = static_cast<Tuple*>(args.o)->v;
+          int npos = static_cast<int>(pos.size());
+          int nkw = 0;
+          if (!kw.is_null()) for (DEntry& e : static_cast<Dict*>(kw.o)->e) if (!e.k.is_null()) nkw++;
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: the same eligible Func, with keyword keys (from the freshly built ** dict) validated
+          // against the remaining parameter slots. The args tuple and kwargs dict are rebuilt on every
+          // execution, so the cache is keyed on the Func alone; any mismatch falls through to the generic call.
+          if (q.aux == Q_CALL_EX && q.cache_ok && is_kind(fn, K_FUNC) && fn.o == q.cached.o &&
+              call_eligible(static_cast<Func*>(fn.o), npos + nkw)) {
+            Func* fu = static_cast<Func*>(fn.o);
+            std::vector<int> slots;
+            slots.reserve(static_cast<std::size_t>(nkw));
+            bool ok = true;
+            if (!kw.is_null()) {
+              for (DEntry& e : static_cast<Dict*>(kw.o)->e) {
+                if (e.k.is_null()) continue;
+                if (!is_kind(e.k, K_STR)) { ok = false; break; }
+                Str* nm = as_str(e.k);
+                int slot = -1;
+                for (int j = npos; j < fu->code->argcount; j++)
+                  if (fu->code->varnames[static_cast<std::size_t>(j)] == nm ||
+                      fu->code->varnames[static_cast<std::size_t>(j)]->s == nm->s) { slot = j; break; }
+                if (slot < 0) { ok = false; break; }
+                for (int s : slots) if (s == slot) { ok = false; break; }
+                if (!ok) break;
+                slots.push_back(slot);
+              }
+            }
+            if (ok) {
+              Frame* nf = new_frame(fu->code, fu, fu->globals);
+              for (int k = 0; k < npos; k++) nf->r[static_cast<std::size_t>(k)] = pos[static_cast<std::size_t>(k)];
+              int ki = 0;
+              if (!kw.is_null())
+                for (DEntry& e : static_cast<Dict*>(kw.o)->e)
+                  if (!e.k.is_null()) nf->r[static_cast<std::size_t>(slots[static_cast<std::size_t>(ki++)])] = e.v;
+              for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+                if (fu->code->cell2arg[k] >= 0) {
+                  nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+                  nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+                }
+              CHECK(enter(nf, R_NORMAL, Value()));
+              break;
+            }
+          }
           std::vector<Value> kn, kv;
           if (!kw.is_null()) {
             for (DEntry& e : static_cast<Dict*>(kw.o)->e)
@@ -2856,7 +2900,15 @@ St VM::run() {
                 kv.push_back(e.v);
               }
           }
-          CHECK(call(fn, pos.data(), static_cast<int>(pos.size()), kn.data(), kv.data(), static_cast<int>(kn.size()), R_NORMAL));
+          St cs = call(fn, pos.data(), npos, kn.data(), kv.data(), static_cast<int>(kn.size()), R_NORMAL);
+          if (cs == ST_OK && is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), npos + static_cast<int>(kn.size()))) {
+            if (q.aux == Q_CALL_EX && q.cache_ok) I->S->stats.deopts++;
+            else if (q.aux == Q_NONE) I->S->stats.quickened++;
+            q.aux = Q_CALL_EX;
+            q.cache_ok = true;
+            q.cached = fn;
+          }
+          CHECK(cs);
           break;
         }
         case MAKE_FUNCTION: {
