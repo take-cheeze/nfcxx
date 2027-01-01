@@ -239,7 +239,9 @@ nfcast's numeric kernels, with the frame as the entry and exit state, so a suspe
 
 ## faster-cpython: done and left
 
-Against `markshannon/faster-cpython`'s plan (four stages, ~1.5x each) and `tiers.md`. nfcast-py is not CPython:
+Against `markshannon/faster-cpython`'s plan (four stages, ~1.5x each) and `tiers.md`.
+The full write-out, with evidence per item, is `nfcast-py-faster-cpython.md`.
+nfcast-py is not CPython:
 it is a closed, suspendable subset for wasm/PSP/32-bit targets with no runtime code generation, no `ucontext`
 and no C++ exceptions, so the JIT stages cannot be taken as written; the entries below say what that means here.
 
