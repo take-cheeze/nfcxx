@@ -3005,7 +3005,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         break;
       }
     }
-    if (!has_container) arrs = false;
+    // (STRUCT_FLOW: a struct's class may reach any body)
+    if (!has_container && g_sflow.classes.empty()) arrs = false;
   }
   const std::vector<std::vector<bool>> *alive = arrs ? &arrs_liveness(irep, insns) : nullptr;
   auto arrs_live = [&](std::size_t j, std::uint32_t r) {
@@ -3264,6 +3265,32 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       const int r = stays_small(i, A, kTySmall) ? kTySmall : arith(A, kTySmall);
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
+    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && g_sflow.new_sites.count({&irep, in.pc}) != 0) {
+      // STRUCT_FLOW: a followed Struct class's `new`
+      const int k = struct_kind(g_sflow.new_sites.at({&irep, in.pc}));
+      forget_captured();
+      forget_from(a);
+      if (k != kTyNone) f[a] = k;
+    } else if ((is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0 || in.op == mrb::OP_SETIDX) &&
+               in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB && in.op != mrb::OP_SUPER &&
+               g_flow_sh != nullptr &&
+               struct_of(kind_of(f, in.op == mrb::OP_GETIDX0 ? in.args.at(1) : a)) >= 0 &&
+               struct_send(*g_flow_sh, irep, insns, i, kind_of(f, in.op == mrb::OP_GETIDX0 ? in.args.at(1) : a)).handled) {
+      // STRUCT_FLOW: a member read or written, and the builtins that keep the instance in view (struct_send)
+      const int recv_k = kind_of(f, in.op == mrb::OP_GETIDX0 ? in.args.at(1) : a);
+      const StructSend how = struct_send(*g_flow_sh, irep, insns, i, recv_k);
+      int result = kTyNone;
+      if (how.use == kStRead && how.member >= 0) result = struct_member_kind(struct_of(recv_k), static_cast<std::size_t>(how.member));
+      else if (how.use == kStWrite) result = kind_of(f, how.value);
+      else if (how.use == kStSelf) result = ty_strip_nil(recv_k);
+      forget_captured();
+      if (in.op == mrb::OP_GETIDX0) {
+        f.erase(a);
+        f.erase(a + 1);
+      } else {
+        forget_from(a);
+      }
+      if (result != kTyNone && in.op != mrb::OP_SETIDX) f[a] = result;
     } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && g_new_safe &&
                (ty_is_cls(kind_of(f, a)) || ty_is_cls_sub(kind_of(f, a))) && sym_at(irep, in.args[1], in.pc) == "new") {
       // Class#new of a class object: an instance of that class (see type_class_prepare), of exactly it when neither
@@ -3276,7 +3303,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
     } else if (is_send(in.op) || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
       const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
-      const int recv_k = self_send ? self_kind : kind_of(f, a);
+      int recv_k = self_send ? self_kind : kind_of(f, a);
+      if (struct_of(recv_k) >= 0) recv_k = kTyNone;  // (STRUCT_FLOW: a struct's instance is nothing to the rules below)
       const std::string sname =
           (in.op != mrb::OP_GETIDX && in.op != mrb::OP_SETIDX && in.args.at(1) < irep.syms.size())
               ? sym_at(irep, in.args.at(1), in.pc)
@@ -3322,20 +3350,29 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           (recv_k == kTyArr || recv_k == kTyStr || recv_k == kTyHsh) && g_flow_sh->native_names.count("freeze") == 0 &&
           core_freeze_ok(*g_flow_sh))
         f[a] = recv_k;
+      // (STRUCT_FLOW: what a push on a receiver not known yet gives is not known yet either: the next push of a chain would
+      // otherwise lose a struct it stores, for good)
+      if (recv_k == kTyBot && !g_arrs.frozen && !g_sflow.classes.empty() && (sname == "<<" || sname == "push" || sname == "concat" || struct_member_name(sname)))
+        f[a] = kTyBot;
+      // (and a member of what is nil so far, an element not stored yet: the send raises)
+      if (recv_k == kTyNil && !g_arrs.frozen && g_sflow.nil_free.count(sname) != 0) f[a] = kTyBot;
       // ARRAY_ELEMS: the builtin's result on an Array of a site (arrs_use; type_flow_prepare has the stores)
-      if (g_arrs.on && !self_send && in.op != mrb::OP_SUPER && arrs_class(recv_k) >= 0 && g_flow_sh != nullptr) {
+      if (g_arrs.on && !self_send && in.op != mrb::OP_SUPER && arrs_class(recv_k) >= 0 && struct_of(recv_k) < 0 &&
+          g_flow_sh != nullptr) {
         const bool zero = in.op == mrb::OP_SEND0;
         const unsigned c = in.op == mrb::OP_GETIDX ? 1 : in.op == mrb::OP_SETIDX ? 2 : zero ? 0 : in.args.at(2);
         const std::string name = in.op == mrb::OP_GETIDX ? "[]" : in.op == mrb::OP_SETIDX ? "[]=" : sname;
         const int plain = ty_strip_nil(recv_k);
         f.erase(a);
-        switch (site_use(*g_flow_sh, recv_k, name, c & 0x0f, (c >> 4) & 0x0f, has_blk, ty_num(index_k))) {
+        switch (site_use(*g_flow_sh, recv_k, name, c & 0x0f, (c >> 4) & 0x0f, has_blk,
+                         ty_num(struct_elems(recv_k) ? ty_strip_nil(index_k) : index_k))) {
           case kArrElem:
             if (const int e = arrs_read(recv_k); e != kTyNone) f[a] = e;
             break;
           case kArrSelf: f[a] = recv_k; break;
           case kArrSelfNil: f[a] = ty_maybe(plain); break;
-          case kArrPush: case kArrInsert: case kArrConcat: f[a] = plain; break;
+          // (STRUCT_FLOW: the Array a push gives back is the receiver itself, followed: a chain of pushes stores structs)
+          case kArrPush: case kArrInsert: case kArrConcat: f[a] = g_sflow.classes.empty() ? plain : recv_k; break;
           default: break;
         }
         if (in.op == mrb::OP_SETIDX) f.erase(a);
@@ -3539,7 +3576,8 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     for (std::size_t i = 0; i < out.size(); ++i) {
       for (const auto &e : out[i]) {
         const int c = arrs_class(e.second);
-        if (c >= 0 && !g_arrs.escaped[static_cast<std::size_t>(c)]) (*sites)[i][e.first] = arrs_is_hash(e.second) ? 2 : 1;
+        if (c >= 0 && !g_arrs.escaped[static_cast<std::size_t>(c)] && struct_of(e.second) < 0)
+          (*sites)[i][e.first] = arrs_is_hash(e.second) ? 2 : 1;
       }
     }
   }
@@ -3552,6 +3590,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
         continue;
       }
       // (ARRAY_ELEMS: a site's Array is an Array to the lowering)
+      if (struct_of(it->second) >= 0) {
+        it = f.erase(it);  // (STRUCT_FLOW: no struct kind outside the flow)
+        continue;
+      }
       if (arrs_class(it->second) >= 0) it->second = (ty_has_nil(it->second) ? kTyMaybe : 0) + arrs_plain(it->second);
       if (ty_has_nil(it->second) || it->second == kTyBot) {
         if (maybe != nullptr && it->second != kTyBot && it->second != kTyNil && ty_strip_nil(it->second) != kTyNone)

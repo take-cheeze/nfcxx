@@ -2031,6 +2031,21 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER
   fi
 fi
 
+# STRUCT_FLOW: the members of struct_flow.rb's classes have kinds, none with --no-struct-flow, and a class that escapes none.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ struct_flow == $MRBBC_LOWER_ONLY ]]; then
+  for name in struct_flow struct_flow_open; do mrbc -o "$work/$name.stats.rite" "$dir/$name.rb" > /dev/null 2>&1; done
+  members() { MRBBC_FLOW_STATS=1 "$work/lower" --value="$VALUE" "$@" 2>&1 > /dev/null | sed -n 's/^type_flow: struct \(.*\): [0-9]* members, \([0-9]*\) with.*/\1=\2/p' | tr '\n' ' '; }
+  got=$(members "$work/struct_flow.stats.rite")
+  if [ "$got" != "Geo::Vertex=2 Geo::Seg=3 Geo::Line=2 " ]; then echo "FAIL struct_flow: members with a kind [$got]"; fail=1; fi
+  got=$(members --no-struct-flow "$work/struct_flow.stats.rite")
+  if [ -n "$got" ]; then echo "FAIL struct_flow --no-struct-flow: [$got]"; fail=1; fi
+  got=$(members "$work/struct_flow_open.stats.rite")
+  case " $got" in
+    *" Unk=0 Key=0 Snd=0 Hsh=0 "*" Dup=0 Re=0 Ini=0 "*" Kw=0 Alias=0 "*" Mth=0 Glo=0 "*) ;;
+    *) echo "FAIL struct_flow_open: members with a kind [$got]"; fail=1 ;;
+  esac
+fi
+
 # --type-flow-in: a program with a native has no type flow until it names the scopes no native touches, and a module that is not
 # --type-flow-apart may hand anything to a class it takes from a variable (Away::H's o.new).
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_in == $MRBBC_LOWER_ONLY ]]; then

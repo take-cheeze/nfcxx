@@ -1747,6 +1747,7 @@ struct ArraySites {
   // a class one of whose Arrays may be where the flow does not follow it (arrs_lose). One that is not has every use of its
   // Arrays in the flow's view, also when a store of no known kind left elem with nothing.
   std::vector<bool> escaped;
+  std::vector<int> st;  // STRUCT_FLOW: the struct class whose instances the site is, or -1 (a literal's)
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> site;
   std::map<const mrb::Irep *, std::vector<std::vector<bool>>> live;  // (type_facts_raw: the registers read later, by instruction)
   // BLOCK_UPVARS: (a block given to a builtin that runs it at once, a register of the body it is in) -> the register's kind
@@ -1769,6 +1770,7 @@ struct ArraySites {
 };
 ArraySites g_arrs;
 bool g_array_elems = true;  // LowerOptions::array_elems
+extern bool g_struct_flow;
 int arrs_find(int s) {
   while (g_arrs.parent[static_cast<std::size_t>(s)] != s) {
     const int up = g_arrs.parent[static_cast<std::size_t>(g_arrs.parent[static_cast<std::size_t>(s)])];
@@ -1787,7 +1789,13 @@ bool arrs_is_hash(int k) {
   const int c = arrs_class(k);
   return c >= 0 && g_arrs.hash[static_cast<std::size_t>(c)];
 }
-int arrs_plain(int k) { return arrs_is_hash(k) ? kTyHsh : kTyArr; }
+int struct_of(int k);               // (mrb_lower_struct_flow.hpp)
+void struct_lose_members(int i);
+int arrs_plain(int k) {
+  // (a struct's instance is nothing to the lowering)
+  if (struct_of(k) >= 0) return kTyNone;
+  return arrs_is_hash(k) ? kTyHsh : kTyArr;
+}
 // The kind of the literal at pc of irep (the plain kind once the fixpoint is over: a body lowered again has no site of its own)
 int arrs_site(const mrb::Irep &irep, std::size_t pc, bool hash = false) {
   const int plain = hash ? kTyHsh : kTyArr;
@@ -1802,6 +1810,7 @@ int arrs_site(const mrb::Irep &irep, std::size_t pc, bool hash = false) {
   g_arrs.inner.emplace_back();
   g_arrs.shown.push_back(false);
   g_arrs.escaped.push_back(false);
+  g_arrs.st.push_back(-1);
   g_arrs.site[{&irep, pc}] = s;
   return kTyArrS + s;
 }
@@ -1824,9 +1833,12 @@ void arrs_lose(int k) {
     g_arrs.escaped[static_cast<std::size_t>(c)] = true;
     ++g_arrs.changed;
     if (g_arrs.stats) g_arrs.why_escaped[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
+    if (g_arrs.st[static_cast<std::size_t>(c)] >= 0) struct_lose_members(g_arrs.st[static_cast<std::size_t>(c)]);
   }
   if (g_arrs.elem[static_cast<std::size_t>(c)] == kTyNone) return;
+  const int held = g_arrs.elem[static_cast<std::size_t>(c)];
   g_arrs.elem[static_cast<std::size_t>(c)] = kTyNone;
+  if (struct_of(held) >= 0) arrs_lose(held);  // (STRUCT_FLOW: the elements are out of view with their Array)
   ++g_arrs.changed;
   if (g_arrs.stats && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, g_arrs.op};
 }
@@ -1834,7 +1846,13 @@ void arrs_lose(int k) {
 void arrs_store(int k, int v) {
   const int c = arrs_class(k);
   if (c < 0 || g_arrs.frozen) return;
-  if (arrs_class(v) >= 0) {
+  if (struct_of(v) >= 0) {
+    // (STRUCT_FLOW: an Array of a literal keeps its struct elements' class; a Hash and a struct do not)
+    if (g_arrs.hash[static_cast<std::size_t>(c)] || g_arrs.st[static_cast<std::size_t>(c)] >= 0) {
+      arrs_lose(v);
+      v = kTyNone;
+    }
+  } else if (arrs_class(v) >= 0) {
     // (kept in the class until its elements are read)
     const int plain = arrs_plain(v);
     if (g_arrs.shown[static_cast<std::size_t>(c)]) {
@@ -1847,9 +1865,14 @@ void arrs_store(int k, int v) {
   }
   v = v >= kTyMaybe ? v - kTyMaybe : v == kTyNil ? static_cast<int>(kTyBot) : v;  // (a read may give nil anyway)
   int &e = g_arrs.elem[static_cast<std::size_t>(c)];
-  const int j = ty_join(e, v);
-  if (j == e) return;
-  e = j;
+  const int was = e;
+  const int j = ty_join(was, v);
+  // (STRUCT_FLOW: a join that drops a struct's class loses its instances)
+  if (struct_of(was) >= 0 && arrs_class(j) != arrs_class(was)) arrs_lose(was);
+  if (struct_of(v) >= 0 && arrs_class(j) != arrs_class(v)) arrs_lose(v);
+  int &now = g_arrs.elem[static_cast<std::size_t>(c)];
+  if (j == now) return;
+  now = j;
   ++g_arrs.changed;
   if (g_arrs.stats && j == kTyNone && g_arrs.why.count(c) == 0) g_arrs.why[c] = {g_arrs.at, g_arrs.pc, "(a store of no known kind) " + g_arrs.op};
 }
@@ -1865,10 +1888,14 @@ int arrs_read(int k) {
 // The join of two kinds of which one is a site's Array: one class when both are, else the Arrays are lost
 int arrs_join(int a, int b) {
   const int ca = arrs_class(a), cb = arrs_class(b);
-  if (ca >= 0 && cb >= 0 && g_arrs.hash[static_cast<std::size_t>(ca)] == g_arrs.hash[static_cast<std::size_t>(cb)]) {
+  if (ca >= 0 && cb >= 0 && g_arrs.hash[static_cast<std::size_t>(ca)] == g_arrs.hash[static_cast<std::size_t>(cb)] &&
+      g_arrs.st[static_cast<std::size_t>(ca)] == g_arrs.st[static_cast<std::size_t>(cb)]) {
     if (ca == cb) return kTyArrS + ca;
     if (g_arrs.frozen) return arrs_plain(a);
-    const int e = ty_join(g_arrs.elem[static_cast<std::size_t>(ca)], g_arrs.elem[static_cast<std::size_t>(cb)]);
+    const int ea = g_arrs.elem[static_cast<std::size_t>(ca)], eb = g_arrs.elem[static_cast<std::size_t>(cb)];
+    const int e = ty_join(ea, eb);
+    if (struct_of(ea) >= 0 && arrs_class(e) != arrs_class(ea)) arrs_lose(ea);
+    if (struct_of(eb) >= 0 && arrs_class(e) != arrs_class(eb)) arrs_lose(eb);
     g_arrs.parent[static_cast<std::size_t>(cb)] = ca;
     {
       // (what either held, and whether either was read)
@@ -6798,8 +6825,10 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 #include "mrb_lower_passes.hpp"
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
+#include "mrb_lower_struct_flow.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_vec.hpp"
+#include "mrb_lower_struct_prepare.hpp"
 #include "mrb_lower_type_flow.hpp"
 #include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
@@ -7401,6 +7430,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
+  g_struct_flow = options.struct_flow;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -7588,6 +7618,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_flow_core_results = !options.no_flow_core_results;
+  g_struct_flow = options.struct_flow;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -8747,6 +8778,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_call_facts = options.call_facts;
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
+  g_struct_flow = options.struct_flow;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();

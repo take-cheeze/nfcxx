@@ -1164,6 +1164,7 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
 void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &options) {
   g_flow = TypeFlow{};
   g_arrs = ArraySites{};
+  g_sflow = StructFlow{};
   g_flow_sh = &sh;
   g_flow_off = nullptr;
   const std::vector<const mrb::Irep *> all = irep_tree(root);
@@ -1415,6 +1416,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       if (g_arrs.on && is_send(in.op) && sym_at(*irep, in.args.at(1), in.pc) == "each_object") g_arrs.on = false;
     }
   }
+  struct_flow_prepare(sh, all);
   bool changed = true;
   std::size_t edits = 0;  // (the changes of a round, counted: epoch)
   auto add = [&](int &to, int k) {
@@ -1760,6 +1762,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (g_flow_rounds > 200) {
       g_flow = TypeFlow{};
       g_arrs = ArraySites{};
+      g_sflow = StructFlow{};
       g_flow_off = "no fixpoint";
       std::fprintf(stderr, "type_flow: off (%s)\n", g_flow_off);
       return;
@@ -1831,7 +1834,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             const RegUse uu = reg_use(use);
             if (!uu.all && std::count(uu.use.begin(), uu.use.end(), r) == 0 && std::count(uu.def.begin(), uu.def.end(), r) == 0) continue;
             const bool send = use.op == mrb::OP_SEND || use.op == mrb::OP_SEND0 || use.op == mrb::OP_SENDB;
-            if (!(send || use.op == mrb::OP_GETIDX) || use.args.at(0) != r) break;
+            if (!(send || use.op == mrb::OP_GETIDX) || use.args.at(0) != r || struct_of(k) >= 0) break;
             const std::uint32_t cc = use.op == mrb::OP_GETIDX ? 1 : use.op == mrb::OP_SEND0 ? 0 : use.args.at(2);
             // (the arguments are not the Array itself)
             bool again = false;
@@ -1865,6 +1868,31 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           }
           arrs_lose(k);
         };
+        // STRUCT_FLOW: an instance of a followed class as the receiver of GETIDX, SETIDX or a send it keeps in view
+        auto struct_step = [&](int recv, const StructSend &how) {
+          const int ci = struct_of(recv);
+          StructClass &sc = g_sflow.classes[static_cast<std::size_t>(ci)];
+          const std::uint32_t a = in.args.at(0);
+          switch (how.use) {
+            case kStRead:
+              if (how.member >= 0) arrives(a, struct_member_kind(ci, static_cast<std::size_t>(how.member)));
+              else struct_spill_members(ci);
+              break;
+            case kStWrite: {
+              const int v = kind(how.value);
+              for (std::size_t m = 0; m < sc.members.size(); ++m) {
+                if (how.member < 0 || static_cast<int>(m) == how.member) struct_store(ci, m, v);
+              }
+              // (the value of `s[k] = v` is in no register the facts follow)
+              if (in.op == mrb::OP_SETIDX) arrs_lose(v);
+              else arrives(a, v);
+              break;
+            }
+            case kStSelf: arrives(a, ty_strip_nil(recv)); break;
+            case kStValues: struct_spill_members(ci); break;
+            default: break;
+          }
+        };
         if (g_arrs.on) {
           g_arrs.pc = static_cast<long>(in.pc);
           if (g_arrs.stats)
@@ -1876,6 +1904,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
           switch (in.op) {
             case mrb::OP_AREF:
+              struct_spill_elems(kind(in.args.at(1)));
+              if (struct_of(kind(in.args.at(1))) >= 0) arrs_lose(kind(in.args.at(1)));
               arrs_show(kind(in.args.at(1)));  // (one element, read)
               break;
             case mrb::OP_EXCEPT: case mrb::OP_RESCUE: case mrb::OP_RAISEIF:  // (an exception and a class: no site's)
@@ -1887,6 +1917,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             case mrb::OP_SUPER: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
               break;  // (a copy, a test, a comparison of the builtin's, a number's sum; the others below)
             case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV:
+              struct_spill_elems(kind(a));
+              struct_spill_elems(kind(a + 1));
+              if (struct_of(kind(a)) >= 0) arrs_lose(kind(a));
               arrs_show(kind(a));  // (the elements go into a new Array)
               arrs_show(kind(a + 1));
               if (!arrs_core_name(sh, in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : in.op == mrb::OP_MUL ? "*" : "/"))
@@ -1970,7 +2003,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               // the block's parameters: an element of the Array, a value of the Hash (the element may be nil)
               Params bp;
               if (!body_params(block, bp) || bp.req == 0 || bp.opt != 0 || bp.rest != 0 || bp.post != 0) break;
-              if (verdict == 1 || iter_params.count(&block) != 0) {
+              if (verdict == 1 || iter_params.count(&block) != 0 || (verdict == -1 && !g_sflow.classes.empty())) {
                 const auto rk = verdict == 1 ? tf[at].find(b.insns[at].args[0]) : tf[at].end();
                 const int recv = verdict == 1 && rk != tf[at].end() ? rk->second : static_cast<int>(kTyNone);
                 const std::string name = verdict == 1 ? sym_at(irep, b.insns[at].args.at(1), b.insns[at].pc) : std::string();
@@ -1986,6 +2019,14 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                 }
                 bool any = iter_params.count(&block) != 0;
                 for (const int kd : kinds) any = any || kd != kTyNone;
+                // (STRUCT_FLOW: a call not known yet leaves the parameters not known yet, not unknown: a method given one of
+                // them would lose the kind for good)
+                any = any || (verdict == -1 && !g_sflow.classes.empty());
+                // (STRUCT_FLOW: the call whose block takes the element in a parameter with a kind)
+                if (verdict == 1 && struct_elems(recv) &&
+                    ((bp.req == 1 && (yields_elem.count(name) != 0 || name == "each_with_index" || name == "each_with_object")) ||
+                     (bp.req == 2 && (name == "each_with_index" || name == "each_with_object"))))
+                  g_sflow.typed_blocks.insert({&irep, b.insns[at].pc});
                 if (any) {
                   iter_params.insert(&block);
                   std::vector<int> &to = fl.params[&block];
@@ -2020,6 +2061,15 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             case mrb::OP_GETIDX: case mrb::OP_GETIDX0: {
               // (the element or a copy; an Array as the index is kept by nothing. A `[]` of the program's may hand one back)
               const int recv = kind(in.op == mrb::OP_GETIDX ? a : in.args.at(1));
+              if (struct_of(recv) >= 0) {
+                const StructSend how = struct_send(sh, irep, b.insns, i, recv);
+                struct_step(recv, how);
+                break;
+              }
+              if (struct_elems(recv)) {
+                if (in.op == mrb::OP_GETIDX0 || ty_num(ty_strip_nil(kind(a + 1)))) arrives(a, arrs_read(recv));
+                else if (kind(a + 1) != kTyBot) struct_spill_elems(recv);
+              }
               const bool core = arrs_class(recv) >= 0 && arrs_core_name(sh, "[]", arrs_is_hash(recv));
               arrs_show(recv);
               if (arrs_class(recv) >= 0 ? !core : !ty_exact_core(ty_strip_nil(recv))) {
@@ -2030,7 +2080,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               break;
             }
             case mrb::OP_SETIDX:
-              if (arrs_class(kind(a)) >= 0 && arrs_core_name(sh, "[]=", arrs_is_hash(kind(a)))) {
+              if (struct_of(kind(a)) >= 0) {
+                struct_step(kind(a), struct_send(sh, irep, b.insns, i, kind(a)));
+              } else if (arrs_class(kind(a)) >= 0 && arrs_core_name(sh, "[]=", arrs_is_hash(kind(a)))) {
                 if (arrs_is_hash(kind(a)) || ty_num(kind(a + 1))) arrs_store(kind(a), kind(a + 2));
                 else arrs_lose(kind(a));  // (an Array's Range: its elements come out of the value)
                 arrs_lose(kind(a + 1));
@@ -2130,6 +2182,31 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
             continue;
           }
+          if (!g_sflow.classes.empty() && !sup && !self_send) {
+            // STRUCT_FLOW: a followed class's `new` fills its members from the arguments
+            if (const auto at = g_sflow.new_sites.find({&irep, in.pc}); at != g_sflow.new_sites.end()) {
+              if (const int made = struct_kind(at->second); made != kTyNone) {
+                StructClass &sc = g_sflow.classes[static_cast<std::size_t>(at->second)];
+                const bool plain = positional && !kw;
+                for (std::size_t m = 0; m < sc.members.size(); ++m)
+                  struct_store(at->second, m, !plain ? static_cast<int>(kTyNone) : m < args.size() ? args[m] : static_cast<int>(kTyNil));
+                for (const unsigned r : reg_use(in).use) {
+                  if (r > in.args[0] && (!plain || r - in.args[0] > sc.members.size())) arrs_lose(kind(r));
+                }
+                arrives(in.args[0], made);
+                continue;
+              }
+            }
+            if (struct_of(recv) >= 0) {
+              const StructSend how = struct_send(sh, irep, b.insns, i, recv);
+              if (how.handled) {
+                struct_step(recv, how);
+                continue;
+              }
+              if (!how.own) arrs_lose(recv);
+              recv = kTyNone;
+            }
+          }
           // IVAR_SET: instance_variable_set of a computed name in a receiver that is not a method's self: the variables of
           // the receiver's class (and by flow_ivar of the classes above and below it) have no kind; of a receiver of no
           // known class, or a class or module itself, no variable has one.
@@ -2204,6 +2281,23 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                                                           "kind_of?", "instance_of?", "respond_to?", "!", "key?", "has_key?",
                                                           "equal?", "clear", "freeze"};
               if (use != kArrPush && use != kArrInsert && use != kHshStore && blind.count(name) == 0) arrs_show(recv);
+              // STRUCT_FLOW: struct elements stay in view through one element read, a store, a block whose parameter got the
+              // element's kind, and what reads no element out
+              {
+                static const std::set<std::string> walks = {"each", "each_with_index", "reverse_each", "map", "collect", "flat_map",
+                                                            "any?", "all?", "none?", "count", "find_index", "index", "sum",
+                                                            "filter_map", "each_with_object"};
+                static const std::set<std::string> compare = {"include?", "index", "rindex", "==", "!=", "count"};
+                const bool kept = use == kArrElem || use == kArrPush || use == kArrInsert || use == kArrConcat ||
+                                  blind.count(name) != 0 ||
+                                  (has_blk ? walks.count(name) != 0 && g_sflow.typed_blocks.count({&irep, in.pc}) != 0
+                                           : use == kArrSelf || compare.count(name) != 0);
+                if (!kept) struct_spill_elems(recv);
+                if (use == kArrElem && struct_elems(recv)) arrives(a, arrs_read(recv));
+                if (use != kArrConcat && compare.count(name) == 0) {
+                  for (const int v : args) struct_spill_elems(v);
+                }
+              }
               arrs_args_kept = true;
               switch (use) {
                 case kArrLose:
@@ -2330,6 +2424,33 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     std::size_t kept = 0;
     for (std::size_t q = 0; q < g_arrs.parent.size(); ++q) kept += g_arrs.elem[static_cast<std::size_t>(arrs_find(static_cast<int>(q)))] != kTyNone;
     std::fprintf(stderr, "type_flow: %d rounds; array sites %zu, with elements known %zu\n", g_flow_rounds, g_arrs.parent.size(), kept);
+    for (std::size_t q = 0; q < g_sflow.classes.size(); ++q) {
+      const StructClass &sc = g_sflow.classes[q];
+      std::string line;
+      std::size_t known = 0;
+      for (std::size_t m = 0; sc.off == nullptr && m < sc.members.size(); ++m) {
+        const int k = struct_member_kind(static_cast<int>(q), m);
+        known += k != kTyNone && k != kTyBot;
+        const int plain = ty_strip_nil(k);
+        line += " " + sc.members[m] + "=" + (ty_has_nil(k) && k != kTyNil ? "maybe:" : "") +
+                (k == kTyNone ? std::string("?") : k == kTyNil ? std::string("nil") : arrs_class(plain) >= 0 ? std::string("site")
+                                                                                                           : std::to_string(plain));
+      }
+      std::fprintf(stderr, "type_flow: struct %s: %zu members, %zu with a kind%s:%s\n", sc.full.c_str(), sc.members.size(), known,
+                   sc.off != nullptr ? (std::string(" (not followed: ") + sc.off + ")").c_str()
+                   : sc.site < 0     ? " (never made)"
+                   : g_arrs.escaped[static_cast<std::size_t>(sc.site)] ? " (escaped)" : "",
+                   line.c_str());
+      if (sc.site >= 0) {
+        if (const auto y = g_arrs.why_escaped.find(sc.site); y != g_arrs.why_escaped.end()) {
+          const mrb::Irep *at = std::get<0>(y->second);
+          const auto home = sh.frame_owner.find(at);
+          const auto mn = sh.method_names.find(home == sh.frame_owner.end() ? at : home->second);
+          std::fprintf(stderr, "type_flow:   out of view at %s pc %ld %s\n", mn == sh.method_names.end() ? "?" : mn->second.c_str(),
+                       std::get<1>(y->second), std::get<2>(y->second).c_str());
+        }
+      }
+    }
     for (const int c : g_flow.ivar_any)
       std::fprintf(stderr, "type_flow: %s: stores of computed names (instance_variable_set, writers made at run time)\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
     if (g_flow.ivar_all) std::fprintf(stderr, "type_flow: an instance_variable_set of a computed name in a receiver of no known class\n");

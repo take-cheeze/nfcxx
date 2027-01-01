@@ -1809,6 +1809,31 @@ lowers the send as the kind alone would (the class's method, the variable's slot
 takes the builtin with no lookup, also for a name classes of the program define. Not for a name a module defines while the
 program calls `include`, a top-level method's, or a native's without `--no-core-natives`.
 
+#### Struct members
+
+`STRUCT_FLOW` (`mrb_lower_struct_flow.hpp`, `mrb_lower_struct_prepare.hpp`; `--no-struct-flow`,
+`BC2CPP_MRBBC_NO_STRUCT_FLOW=1`) gives the instances of `Name = Struct.new(:a, :b)` (with a block or not) a kind in type
+flow. Each class is one site of `ARRAY_ELEMS`, so an instance is followed into locals, variables, parameters and Arrays of a
+literal by the same rules, and one the flow loses (a global, a Hash value, a method the flow does not follow, `send`) leaves
+every member of the class without a kind. An instance in a register of no known kind is therefore never one of a class that
+still has member kinds. Member kinds join what `new` is given (a missing argument is nil), the writers, and `[]=` (a literal
+key: that member; any other: all of them). Readers and `[]` give them. `dup` and `clone` give the class again. `to_a`, `each`,
+`inspect`, `==` with a `==` of the program's and the like keep the member kinds but drop what the Arrays held in the members
+hold. Elements that are instances stay in their Array through a read by an Integer, a push, and a block of `each`,
+`each_with_index`, `map` and the like whose parameter got the element; any other way out (`find`, `sort_by`, `[0, 1]`,
+`first(n)`, a splat) loses the class. The lowering outside the flow sees no struct kind.
+
+A class is not followed when: its name is defined more than once (so reopening it counts), is used as anything but `new`,
+`===`, `members`, `is_a?` or a namespace; its block has more than plain `def`s that read members and take no `self`; a `def` or
+member has the name of a Struct or Object method (`initialize`, `[]`, `each`, ...); `keyword_init`; or the program names
+`ObjectSpace`, `Marshal`, `const_get` or `constants`. `class X < Struct.new(...)` and `class Y < X` are not covered: a
+superclass that is an expression or not a known class turns type flow off altogether, as before.
+`MRBBC_FLOW_STATS=1` prints each class, its members' kinds and where it was lost.
+
+Measured gain on Doom and optcarrot: none (Doom 55.17M instructions a frame with and without). Doom's Structs are read with
+indices unpacked from the WAD, which have no kind, so `@vertices[seg.v1]` may as well give a sub-array, and the classes are
+lost. Tests: `tests/mrbbc/lower/struct_flow.rb`, `struct_flow_open.rb`.
+
 #### Methods specialized by argument types
 
 MMC generates each method once per tuple of argument types. mrbbc lowers each method once (`mrb_m<n>`), and inside that
