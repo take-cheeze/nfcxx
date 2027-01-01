@@ -21,7 +21,7 @@ struct X64Emit : Emit {
     if (ia32 && size == 8) size = 4;
     o += '%';
     if (isfreg(g)) {
-      t(size == 32 ? "ymm" : "xmm");
+      t(size == 64 ? "zmm" : size == 32 ? "ymm" : "xmm");
       n(g - XMM0);
     } else {
       const char *s = Names[g][size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3];
@@ -180,8 +180,9 @@ struct X64Emit : Emit {
   void move(int d, int s, int size) {
     if (d == s) return;
     if (isfreg(d - 1)) {
-      v("movaps ");
-      size = size == 32 ? 32 : 16;
+      if (size == 64) t("\tvmovaps ");
+      else v("movaps ");
+      size = size >= 32 ? size : 16;
       r(s, size);
       comma();
       r(d, size);
@@ -262,16 +263,35 @@ struct X64Emit : Emit {
         if (fp) return move(i.d, i.a, 16);
         t(w ? "\tvmovd " : "\tvmovq "), r(i.a, 16), comma(), r(i.d, w ? 4 : 8);
         return nl();
+      case VBits: t("\tvpmovmskb "), r(i.a, 16), comma(), r(i.d, 4); return nl();
       case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;
-      case VMovx:
-        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : (i.imm & 15) == 1 ? "bd " : (i.imm & 15) == 2 ? "wd " : "dq "), r(i.a, 16);
+      case VMovx: {
+        const int from = i.imm & 15, to = i.size == L ? 8 : i.size == LaneH ? 2 : 4;
+        t(i.imm & 16 ? "\tvpmovsx" : "\tvpmovzx"), t(i.size == LaneH ? "bw " : from == 1 ? "bd " : from == 2 ? "wd " : "dq "), r(i.a, std::max(16, z * from / to));
         break;
+      }
       case VMulh: t(i.imm ? "\tvpmulhuw " : "\tvpmulhw "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VSqrt: t(i.size == S ? "\tvsqrtps " : "\tvsqrtpd "), r(i.a, z); break;
+      case VRound: t(i.size == S ? "\tvroundps $" : "\tvroundpd $"), n(i.imm), comma(), r(i.a, z); break;
       case VFminmax: t(i.imm ? "\tvmax" : "\tvmin"), t(i.size == S ? "ps " : "pd "), src(i, i.b, z), comma(), r(i.a, z); break;
       case VMinmax: t("\tvp"), t(Minmax[i.imm]), t(i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VShufb: t("\tvpshufb "), src(i, i.b, z), comma(), r(i.a, z); break;
+      case VGather: {   // (its mask, which it clears, in the moves' own register: xmm15, on Windows xmm5)
+        const int mask = XMM0 + (win ? 5 : 15) + 1;
+        // (the lanes are merged into the destination, which the processor waits for though all are read: a gather after
+        // one in the same register, of the iteration before, would wait for it. So the register is cleared first)
+        t("\tvpxor "), r(i.d, 16), comma(), r(i.d, 16), comma(), r(i.d, 16), nl();
+        t("\tvpcmpeqd "), r(mask, z), comma(), r(mask, z), comma(), r(mask, z), nl();
+        t("\tvpgatherdd "), r(mask, z), comma(), t("("), r(i.b, 8), comma(), r(i.a, z), t(",4)"), comma(), r(i.d, z);
+        return nl();
+      }
+      case VNarrow: {   // (x86-64: of a Z; aux: the bytes of a lane, times 16, and those of the result's)
+        const int from = (int)(i.imm >> 4), to = (int)(i.imm & 15);
+        t(from == 8 ? "\tvpmovqd " : from == 2 ? "\tvpmovwb " : to == 2 ? "\tvpmovdw " : "\tvpmovdb "), r(i.a, 64), comma(), r(i.d, z);
+        return nl();
+      }
       case VPermq: t("\tvpermq $"), n(i.imm), comma(), r(i.a, z); break;
       case VPerm2: t("\tvperm2i128 $"), n(i.imm), comma(), src(i, i.b, z), comma(), r(i.a, z); break;
       case VShuf2: case VCmpf:
@@ -285,16 +305,24 @@ struct X64Emit : Emit {
         t(i.size == 4 ? "\tvpmaskmovd " : "\tvpmaskmovq "), r(i.a, z), comma(), r(i.b, z), comma(), mem(i.mem);
         return nl();
       default:
+        if (z == 64 && (i.cc == VEq || i.cc == VGt)) return mask_compare(i);
         t(fp ? "\tv" : "\tvp"), t(Names[i.cc]);
         if (fp) t(w ? "ps " : "pd ");
         else if (i.cc == VUnpk) t(Unpk[i.imm >> 4][i.imm & 15]);
-        else if (i.cc >= VAnd && i.cc <= VXor) o += ' ';
+        else if (i.cc >= VAnd && i.cc <= VXor) t(z == 64 ? "q " : " ");
         else if (i.size >= LaneB) t(i.size == LaneB ? "b " : i.cc == VMul ? "lw " : "w ");
-        else if (i.cc == VMul) t("udq ");
+        else if (i.cc == VMul) t(i.size == L ? "lq " : i.imm ? "dq " : "udq ");
         else t(w ? "d " : "q ");
         src(i, i.b, z), comma(), r(i.a, z);
     }
     comma(), r(i.d, z), nl();
+  }
+
+  // A comparison of 64 bytes sets a mask register (k1, which nothing else uses): its bits are spread over the lanes again.
+  void mask_compare(const MIns &i) {
+    const char *lane = i.size == LaneB ? "b " : i.size == LaneH ? "w " : "d ";
+    t(i.cc == VEq ? "\tvpcmpeq" : "\tvpcmpgt"), t(lane);
+    src(i, i.b, i.sz), comma(), r(i.a, i.sz), t(", %k1\n\tvpmovm2"), t(lane), t("%k1, "), r(i.d, i.sz), nl();
   }
 
   void ins(const MIns &i, bool last) {
@@ -398,7 +426,7 @@ struct X64Emit : Emit {
         return nl();
       }
       case MLoad:
-        if (i.fp) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : i.sz == 32 && i.size == 16 ? "broadcasti128 " : "movups ");
+        if (i.fp) v(i.size == 4 ? "movss " : i.size == 8 ? "movsd " : i.sz == 32 && i.size == 16 ? "broadcasti128 " : i.sz == 64 && i.size == 16 ? "broadcasti32x4 " : "movups ");
         else if (i.size == 8) t("\tmovq ");
         else if (i.size == 4) t(i.sign && i.sz == 8 ? "\tmovslq " : "\tmovl ");
         else {
@@ -597,6 +625,7 @@ struct X64Emit : Emit {
           case VGt: name = "pcmpgt"; break;
           case VMulh: o += '\t', t(i.imm ? "pmulhuw " : "pmulhw "), r(i.b, 16); break;
           case VSqrt: t(ps ? "\tsqrtps " : "\tsqrtpd "), r(i.a, 16); break;
+          case VRound: t(ps ? "\troundps $" : "\troundpd $"), n(i.imm), comma(), r(i.a, 16); break;
           case VFminmax: t(i.imm ? "\tmax" : "\tmin"), t(ps ? "ps " : "pd "), r(i.b, 16); break;
           case VMinmax: t("\tp"), t(Minmax[i.imm]), t(lane), r(i.b, 16); break;   // (SSE2: maxub, minub, maxsw, minsw)
           case VUnpk: t("\tpunpck"), t(Unpk[i.imm >> 4][i.imm & 15]), r(i.b, 16); break;
@@ -616,6 +645,7 @@ struct X64Emit : Emit {
             t(fp ? "\tmovaps " : w ? "\tmovd " : "\tmovq ");
             r(i.a, 16), comma(), r(i.d, fp ? 16 : w ? 4 : 8);
             return nl();
+          case VBits: t("\tpmovmskb "), r(i.a, 16), comma(), r(i.d, 4); return nl();
         }
         if (name) {
           o += '\t';
@@ -660,6 +690,11 @@ struct X64Emit : Emit {
         if (vex) throw Error{"a square root among vectors of 32 bytes"};
         if (i.d != i.a) t("\txorps "), r(i.d, 16), comma(), r(i.d, 16), nl();   // (it would wait for what the register had)
         t(i.sz == 4 ? "\tsqrtss " : "\tsqrtsd "), src(i, i.a, 16), comma(), r(i.d, 16);
+        return nl();
+      case MRound:
+        if (vex) throw Error{"a rounding among vectors of 32 bytes"};
+        if (i.d != i.a) t("\txorps "), r(i.d, 16), comma(), r(i.d, 16), nl();
+        t(i.sz == 4 ? "\troundss $" : "\troundsd $"), n(i.imm), comma(), src(i, i.a, 16), comma(), r(i.d, 16);
         return nl();
       case MCvt:
         if (vex) throw Error{"a conversion among vectors of 32 bytes"};
@@ -767,8 +802,24 @@ struct X64Emit : Emit {
       default: return 255;
     }
   }
-  static bool known(MBlk &b, size_t z) {
+  bool known(MBlk &b, size_t z) const {
     const MIns &i = b.ins[z], &p = b.ins[z - 1];
+    /* Duplicate integer Cmp/Test separated only by flag-preserving instructions on x86-64 (e.g. cmp; sete; movzbl; cmp; je). */
+    if (!ia32 && (i.op == MCmp || i.op == MTest) && !i.fp && !i.afp) {
+      for (size_t k = z; k-- > 0;) {
+        const MIns &x = b.ins[k];
+        if (x.op == i.op && x.sz == i.sz && x.fp == i.fp && x.afp == i.afp &&
+            x.hasimm == i.hasimm && x.imm == i.imm && x.a == i.a && x.b == i.b &&
+            x.memfirst == i.memfirst && x.mem.on == i.mem.on &&
+            (!i.mem.on || (x.mem.slot == i.mem.slot && x.mem.base == i.mem.base && x.mem.index == i.mem.index &&
+                           x.mem.scale == i.mem.scale && x.mem.disp == i.mem.disp && x.mem.sym == i.mem.sym &&
+                           x.mem.fcon == i.mem.fcon && x.mem.out == i.mem.out)))
+          return true;
+        if (x.op != MSet && x.op != MExt && x.op != MMov && x.op != MFmov && x.op != MLoad && x.op != MStore) break;
+        if (x.op == MStore && i.mem.on) break;
+        if (x.d > 0 && (x.d == i.a || x.d == i.b || (i.mem.on && (x.d == i.mem.base || x.d == i.mem.index)))) break;
+      }
+    }
     /* Sub d, y, x followed by Cmp y, x sets identical flags (ZF, SF, OF, CF), when d is another register than both: d - x is another
        comparison (`d = a - b; if (d < b)`). */
     if (i.op == MCmp && !i.fp && !i.hasimm && !i.mem.on && i.a > 0 && i.b > 0
@@ -879,8 +930,8 @@ struct X64Emit : Emit {
       case MSet: return n + 6 + prefix;
       case MCmov: return n + 3 + rex;
       case MFmov: return n + 4 + rex;
-      case MCvt: case MSqrt: return n + 7 + rex;
-      case MVec: return n + 5 + prefix;
+      case MCvt: case MSqrt: case MRound: return n + 7 + rex;
+      case MVec: return n + (i.cc == VGather ? 16 : 5) + prefix;
       default: return 0;
     }
   }
@@ -975,12 +1026,13 @@ struct X64Emit : Emit {
 
   void run() {
     layout();
-    begin(".balign 16\n");
+    // (-z: next to no padding between functions, as a C compiler's -Os; an even address, as bit 0 of a pointer to a member function says "virtual")
+    begin(m.opt.optsize && !ia32 ? ".balign 2\n" : ".balign 16\n");
     if (ia32) {
       auto eight = [](uint8_t &x) { if (x == 8) x = 4; };
       for (MBlk &b : f.blk)
         for (MIns &i : b.ins) eight(i.sz), eight(i.size);
-    } else if (!apple)
+    } else if (!apple && !m.opt.nocet)
       t("\tendbr64\n");
     if (win && f.f->variadic && !leaf) {   // (to where the others are)
       static const int8_t Int[4] = {RCX, RDX, R8, R9};

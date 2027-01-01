@@ -20,7 +20,11 @@ int flow_ivar(int id, const std::string &iv) {
     Quiet() { ++g_arrs.quiet; }
     ~Quiet() { --g_arrs.quiet; }
   } quiet;
-  if (g_flow.ivar_none.count(iv) != 0 || g_flow.covered.count(id) == 0) return kTyNone;
+  if (g_flow.ivar_none.count(iv) != 0 || g_flow.covered.count(id) == 0 || g_flow.ivar_all) return kTyNone;
+  // (IVAR_SET: a method of a class the object may be of stores variables of names it computes)
+  for (const int d : g_flow.related[static_cast<std::size_t>(id)]) {
+    if (g_flow.ivar_any.count(d) != 0) return kTyNone;
+  }
   int k = g_flow.assured.count({id, iv}) != 0 ? kTyBot : kTyNil;
   if (const auto w = g_flow.writes.find(iv); w != g_flow.writes.end()) {
     for (const int d : g_flow.related[static_cast<std::size_t>(id)]) {
@@ -34,6 +38,23 @@ int flow_ivar(int id, const std::string &iv) {
 int flow_class(int k) {
   k = ty_strip_nil(k);
   return ty_is_inst(k) ? (k - kTyObj) / 2 : ty_is_inst_x(k) ? inst_x_id(k) : -1;
+}
+
+// RUNTIME_READERS: whether a receiver of kind recv may be an instance of a class with readers made at run time
+// (g_flow.dyn_classes) or of a subclass of one: not a number, a boolean, nil, a class or a module itself, nor an instance
+// of a class that is neither above nor below one of them.
+bool flow_dyn_reach(int recv) {
+  if (g_flow.dyn_classes.empty()) return false;
+  const int k = ty_strip_nil(recv);
+  if (recv == kTyNil || k == kTyBot || k == kTyInt || k == kTySmall || k == kTyFlt || k == kTyBool || ty_is_cls(k) || ty_is_cls_sub(k) ||
+      ty_is_mod(k))
+    return false;
+  const int id = flow_class(recv);
+  if (id < 0 || static_cast<std::size_t>(id) >= g_flow.related.size()) return true;
+  for (const int d : g_flow.dyn_classes) {
+    if (d == id || g_flow.related[static_cast<std::size_t>(id)].count(d) != 0) return true;
+  }
+  return false;
 }
 
 // The methods of name a receiver of kind recv may run: all of them, less those of classes an instance's class has nothing to
@@ -154,17 +175,21 @@ bool flow_mm_local(const Shared &sh) {
   return true;
 }
 
-// The kind of what a send of name to a receiver of kind recv gives (kTyNone: anything)
-int flow_result(const Shared &sh, int recv, const std::string &name) {
+// The kind of what a send of name to a receiver of kind recv gives (kTyNone: anything), with argc arguments (-1: any number)
+int flow_result(const Shared &sh, int recv, const std::string &name, long argc) {
   struct Quiet {
     Quiet() { ++g_arrs.quiet; }
     ~Quiet() { --g_arrs.quiet; }
   } quiet;
   if (recv == kTyBot) return kTyBot;
+  // RUNTIME_READERS: a call with no argument (argc -1: of a count not known) may be a reader's made at run time
+  // (RUNTIME_WRITERS: and one of a name= with an argument a writer's)
+  if ((argc <= 0 || (g_flow.dyn_writers && argc == 1 && !name.empty() && name.back() == '=')) && flow_dyn_reach(recv))
+    return kTyNone;
   if (sh.methods_named.count(name) == 0 || flow_mm_reach(sh, recv, name)) return kTyNone;
   auto known = g_flow.bindable.find(name);
   if (known == g_flow.bindable.end())
-    known = g_flow.bindable.emplace(name, bindable_name(sh, name, true) && !is_foreign_singleton(name)).first;
+    known = g_flow.bindable.emplace(name, bindable_name(sh, name, true, !g_flow.dyn_classes.empty()) && !is_foreign_singleton(name)).first;
   if (!known->second) return kTyNone;
   const int id = flow_class(recv);
   if (id < 0) {
@@ -208,7 +233,514 @@ int flow_result(const Shared &sh, int recv, const std::string &name) {
   return any ? k : static_cast<int>(kTyNone);
 }
 
-// The instance variables each class's initialize sets in straight-line code before self can reach any other code
+// CORE_RESULTS (docs/notes/mrbbc-pathb.md, "Type flow"): the kind a send gives whatever its receiver is, when only core has a
+// method of the name: the program defines none (a method, an accessor, a Struct member, an alias) and no native of the
+// program's spells it. `!` and `!=` give true or false, to_f a Float and to_i an Integer (String, Integer, Float and nil),
+// sin, cos and atan2 (Math's) a Float. A receiver that may have readers made at run time, which may have any name, is not one;
+// the caller keeps method_missing out (flow_mm_reach).
+bool core_alone(const Shared &sh, const std::string &name) {
+  return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && sh.methods_named.count(name) == 0;
+}
+int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc) {
+  if (!g_flow_core_results) return kTyNone;
+  static const std::map<std::string, std::pair<long, int>> kinds = {
+      {"!", {0, kTyBool}}, {"!=", {1, kTyBool}}, {"to_f", {0, kTyFlt}}, {"to_i", {0, kTyInt}},
+      {"sin", {1, kTyFlt}}, {"cos", {1, kTyFlt}}, {"atan2", {2, kTyFlt}}};
+  const auto at = kinds.find(name);
+  if (at == kinds.end() || at->second.first != argc || !core_alone(sh, name) || (argc == 0 && flow_dyn_reach(recv))) return kTyNone;
+  return recv == kTyBot ? static_cast<int>(kTyBot) : at->second.second;
+}
+
+// CORE_RESULTS for ==, <, <=, > and >=: two numbers compare to true or false. Of other operands, == of a name only core has
+// is true or false; an ordered comparison may be nil too (Module#< of unrelated classes), and a program with method_missing
+// may answer it for a receiver that has none.
+int flow_compare_result(const Shared &sh, const std::string &name, int a, int b) {
+  if (!g_flow_core_results) return kTyNone;
+  if (a == kTyBot || b == kTyBot) return kTyBot;
+  if (ty_num(a) && ty_num(b)) return kTyBool;
+  if (!core_alone(sh, name)) return kTyNone;
+  if (name == "==") return kTyBool;
+  return sh.defined.count("method_missing") == 0 && sh.native_names.count("method_missing") == 0 ? ty_maybe(kTyBool)
+                                                                                                  : static_cast<int>(kTyNone);
+}
+
+// UNPACK_KINDS (docs/notes/mrbbc-pathb.md, "Type flow"): the constants that are one frozen Array literal. A constant's name
+// has one assignment in the program, `ARRAY`, `freeze`, `SETCONST` in a straight line, and no const_set, remove_const or
+// autoload is anywhere (the closed constants; freeze is the builtin's). The elements' kinds are the flow's to find.
+void flow_unpack_prepare(const Shared &sh, const std::vector<const mrb::Irep *> &all) {
+  if (!g_unpack_kinds || !sh.closed_world_consts || sh.defined.count("freeze") != 0 || sh.native_names.count("freeze") != 0 ||
+      !core_freeze_ok(sh))
+    return;
+  std::map<std::string, int> sets;
+  std::map<std::string, std::pair<const mrb::Irep *, std::size_t>> at;
+  for (const mrb::Irep *irep : all) {
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (is_send(in.op) || in.op == mrb::OP_LOADSYM) {
+        const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "const_set" || name == "remove_const" || name == "autoload" || name == "const_missing") return;
+      }
+      if (in.op != mrb::OP_SETCONST && in.op != mrb::OP_SETMCNST) continue;
+      const std::string name = last_name_segment(sym_at(*irep, in.args.at(1), in.pc));
+      ++sets[name];
+      if (in.op == mrb::OP_SETCONST) at[name] = {irep, i};
+    }
+  }
+  for (const auto &c : at) {
+    if (sets[c.first] != 1) continue;
+    const mrb::Irep *irep = c.second.first;
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
+    const std::size_t set = c.second.second;
+    if (set < 2) continue;
+    const mrb::Insn &fr = insns[set - 1], &ar = insns[set - 2];
+    const std::uint32_t r = insns[set].args.at(0);
+    if ((ar.op != mrb::OP_ARRAY && ar.op != mrb::OP_ARRAY2) || ar.args.at(0) != r || (fr.op != mrb::OP_SEND0 && fr.op != mrb::OP_SEND) ||
+        fr.args.at(0) != r || (fr.op == mrb::OP_SEND && fr.args.at(2) != 0) || sym_at(*irep, fr.args.at(1), fr.pc) != "freeze")
+      continue;
+    const std::set<std::size_t> landing = landing_pcs(*irep, insns);
+    if (landing.count(fr.pc) != 0 || landing.count(insns[set].pc) != 0) continue;
+    const std::size_t count = ar.op == mrb::OP_ARRAY ? ar.args.at(1) : ar.args.at(2);
+    g_flow.unpack_consts[c.first] = {irep, set - 2, set, std::vector<int>(count, static_cast<int>(kTyBot))};
+  }
+}
+
+// UNPACK_KINDS: the kind of what the AREF at insns[at] gives, or kTyNone. Its Array is in a register that is written, with no
+// jump landing in between, by an Array literal no instruction since has used (but other reads of its elements), that no
+// block reads or writes; or by a read of a frozen constant Array (flow_unpack_prepare). An index past the end gives nil.
+// (An element that is a site's Array has no kind: ARRAY_ELEMS does not follow this path.)
+int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
+                     const std::set<std::size_t> &landing, const std::set<std::uint32_t> &captured, const std::vector<RegFacts> &facts) {
+  if (!g_unpack_kinds) return kTyNone;
+  const mrb::Insn &aref = insns[at];
+  const std::uint32_t src = aref.args.at(1), index = aref.args.at(2);
+  if (captured.count(src) != 0 || landing.count(aref.pc) != 0) return kTyNone;
+  std::size_t j = at;
+  bool literal = false;
+  while (true) {
+    if (j == 0) return kTyNone;
+    const mrb::Insn &w = insns[--j];
+    if (is_jump_op(w.op)) return kTyNone;
+    if (ext_prefix(w)) continue;
+    const RegUse u = reg_use(w);
+    if (std::count(u.def.begin(), u.def.end(), src) != 0) {
+      if (w.args.empty() || w.args[0] != src) return kTyNone;
+      literal = w.op == mrb::OP_ARRAY || w.op == mrb::OP_ARRAY2;
+      if (!literal && w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return kTyNone;
+      break;
+    }
+    // (a call's frame starts at its register, so one at or below src may write it)
+    if ((is_send(w.op) || w.op == mrb::OP_SUPER) && w.args.at(0) <= src) return kTyNone;
+    if (std::count(u.use.begin(), u.use.end(), src) != 0 && !(w.op == mrb::OP_AREF && w.args.at(1) == src)) return kTyNone;
+    if (landing.count(w.pc) != 0) return kTyNone;
+  }
+  const mrb::Insn &from = insns[j];
+  int k = kTyNil;
+  if (literal) {
+    std::function<bool(const mrb::Irep &)> shared = [&](const mrb::Irep &ir) {
+      for (const mrb::Irep &child : ir.reps) {
+        for (const mrb::Insn &in : decode_lowered(child)) {
+          if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == src) return true;
+        }
+        if (shared(child)) return true;
+      }
+      return false;
+    };
+    if (shared(irep)) return kTyNone;
+    const std::uint32_t count = from.op == mrb::OP_ARRAY ? from.args.at(1) : from.args.at(2);
+    const std::uint32_t first = from.op == mrb::OP_ARRAY ? from.args.at(0) : from.args.at(1);
+    if (index < count) {
+      const auto it = facts[j].find(first + index);
+      k = it == facts[j].end() ? static_cast<int>(kTyNone) : it->second;
+    }
+  } else {
+    const std::string name = sym_at(irep, from.args.at(1), from.pc);
+    const auto c = g_flow.unpack_consts.find(last_name_segment(name));
+    if (c == g_flow.unpack_consts.end()) return kTyNone;
+    const CRes r = const_resolve(sh, irep, name);
+    if (from.op != mrb::OP_GETCONST || (r.kind != CKind::Lexical && r.kind != CKind::Top) || sh.def_nonclass.count(r.def) == 0)
+      return kTyNone;
+    if (index < c->second.elems.size()) k = c->second.elems[index];
+  }
+  return k != kTyBot && arrs_class(ty_strip_nil(k)) >= 0 ? static_cast<int>(kTyNone) : k;
+}
+
+// BLOCK_UPVARS, the parameters of a block a builtin runs and INIT_HELPERS: the builtins of Array, Hash, String, Integer and
+// Range that call their block before they return and keep it nowhere
+const std::set<std::string> kFlowRunsNow = {
+    "each", "each_with_index", "each_index", "reverse_each", "each_with_object", "times", "upto", "downto", "step", "each_char",
+    "each_byte", "each_key", "each_value", "each_pair", "any?", "all?", "none?", "one?", "select", "filter", "reject", "find",
+    "detect", "find_all", "partition", "count", "find_index", "index", "rindex", "take_while", "drop_while", "delete_if",
+    "keep_if", "select!", "filter!", "reject!", "map", "collect", "flat_map", "collect_concat", "sort_by", "min_by", "max_by",
+    "group_by", "sum", "inject", "reduce", "map!", "collect!", "sort", "sort!", "uniq", "fetch", "delete", "each_slice",
+    "each_cons", "transform_values", "filter_map"};
+
+// INIT_HELPERS (docs/notes/mrbbc-pathb.md, "Type flow"): which instance variables every path through a class's initialize
+// has set before any other code can read the object. The walk follows the jumps of the body (a variable counts when every path
+// to a return sets it), a self call to the one method the object can have by the name (the callee's body, with what the call
+// passes: a literal true, false, nil, Symbol or `key: literal` Hash, so that `opt.fetch(:key, default)` of such a Hash has
+// its value and a jump on it one way), and a block given at once to a builtin of kFlowRunsNow on a literal Array, Hash,
+// Range or Integer, when the block's body cannot hand self on. Anything else that holds self ends it (escaped): what is set
+// after that is not counted. A read of a variable in a body the walk covers is not nil where every path to it has set the
+// variable (g_flow.init_bad has the others); a body it does not cover reads nil-or-kind, as before.
+struct InitAv {
+  int kind = 0;  // 1 nil, 2 true, 3 false, 4 a Symbol, 5 a literal Integer, 6 Range, 7 Array, 8 String, 9 Hash
+  std::string sym;
+  std::map<std::string, int> pairs;  // a Hash of `key: nil/true/false` alone (whole: every pair is here)
+  bool whole = false;
+  bool operator==(const InitAv &o) const { return kind == o.kind && sym == o.sym && pairs == o.pairs && whole == o.whole; }
+};
+struct InitState {
+  bool esc = false;   // self may be held by other code
+  bool open = false;  // a closure of this body may set its registers
+  std::set<std::string> set, sure;  // set on every path; and before esc
+  std::map<unsigned, InitAv> regs;
+};
+void init_join(InitState &a, const InitState &b) {
+  a.esc = a.esc || b.esc;
+  a.open = a.open || b.open;
+  for (auto it = a.set.begin(); it != a.set.end();) it = b.set.count(*it) != 0 ? std::next(it) : a.set.erase(it);
+  for (auto it = a.sure.begin(); it != a.sure.end();) it = b.sure.count(*it) != 0 ? std::next(it) : a.sure.erase(it);
+  for (auto it = a.regs.begin(); it != a.regs.end();) {
+    const auto o = b.regs.find(it->first);
+    it = o != b.regs.end() && o->second == it->second ? std::next(it) : a.regs.erase(it);
+  }
+}
+bool init_same(const InitState &a, const InitState &b) {
+  return a.esc == b.esc && a.open == b.open && a.set == b.set && a.sure == b.sure && a.regs == b.regs;
+}
+// Whether a send of name with arguments to a literal of a core class (a Hash's `fetch(key, default)`) runs the builtin: the
+// program's methods of the name are all instance methods of its own classes, which no core value is an instance of. (A
+// run-time accessor takes no such call: a reader has no argument, a writer's name ends in `=`.)
+bool literal_core_send(const Shared &sh, const std::string &name) {
+  if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0 ||
+      g_binding.foreign_singletons.count(name) != 0)
+    return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return false;
+  }
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return sh.defined.count(name) == 0;
+  for (const int m : named->second) {
+    if (g_flow.owner.count(m) == 0) return false;
+  }
+  return true;
+}
+struct InitWalk {
+  explicit InitWalk(const Shared &s) : sh(s) {}
+  const Shared &sh;
+  bool failed = false;  // a recursion or too much work: nothing of this walk holds
+  long budget = 100000;
+  int id = -1;  // the class whose initialize runs
+  const char *why = nullptr;
+  std::vector<const mrb::Irep *> stack;
+  std::set<const mrb::Irep *> bodies;                     // the method bodies walked
+  std::set<const mrb::Irep *> blocks, blocks_out;         // the blocks read as run at once; and those some walk could not
+  std::map<const mrb::Irep *, std::set<std::size_t>> bad;  // the GETIVs that some path reaches before the variable is set
+  std::function<const std::set<std::string> &(int)> super_set;
+
+  void note(const mrb::Irep &irep, std::size_t pc, const char *what) const {
+    if (why == nullptr || id < 0 || g_fact_classes[static_cast<std::size_t>(id)] != why) return;
+    const auto mn = sh.method_names.find(&irep);
+    std::fprintf(stderr, "type_flow: initialize of %s: self escapes in %s pc %zu (%s)\n", why,
+                 mn == sh.method_names.end() ? "a block" : mn->second.c_str(), pc, what);
+  }
+  // Whether a block's body only reads and stores through self's variables: no self as a value, no call on self, no closure
+  // and no return of its method
+  static bool block_inert(const mrb::Irep &blk) {
+    if (!blk.catches.empty()) return false;
+    for (const mrb::Insn &in : decode_lowered(blk)) {
+      if (!plain_op(in) && in.op != mrb::OP_GETUPVAR && in.op != mrb::OP_SETUPVAR && in.op != mrb::OP_RETURN &&
+          in.op != mrb::OP_BREAK && in.op != mrb::OP_ENTER && !is_jump_op(in.op) && in.op != mrb::OP_GETIV &&
+          in.op != mrb::OP_SETIV && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETTRUE && in.op != mrb::OP_RETFALSE)
+        return false;
+    }
+    return true;
+  }
+  // The instructions that run no code with self and make no value of it (a call on another object runs code that has no
+  // self to read)
+  static bool plain_op(const mrb::Insn &in) {
+    long long v = 0;
+    switch (in.op) {
+      case mrb::OP_NOP: case mrb::OP_LOADL: case mrb::OP_LOADSYM: case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE:
+      case mrb::OP_LOADFALSE: case mrb::OP_GETGV: case mrb::OP_GETCONST: case mrb::OP_GETMCNST: case mrb::OP_GETIDX:
+      case mrb::OP_GETIDX0: case mrb::OP_SETIDX: case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV:
+      case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV: case mrb::OP_EQ: case mrb::OP_LT:
+      case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE: case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_ARYCAT:
+      case mrb::OP_ARYPUSH: case mrb::OP_ARYSPLAT: case mrb::OP_AREF: case mrb::OP_ASET: case mrb::OP_APOST:
+      case mrb::OP_INTERN: case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_STRCAT:
+      case mrb::OP_HASH: case mrb::OP_HASHADD: case mrb::OP_HASHCAT: case mrb::OP_RANGE_INC: case mrb::OP_RANGE_EXC:
+      case mrb::OP_SEND: case mrb::OP_SEND0:
+        return true;
+      case mrb::OP_MOVE: return in.args.at(1) != 0;
+      default: return loadi_value(in, v);
+    }
+  }
+  // Whether a body with optional parameters starts with their jump table: a JMP for each, and one more past the last default
+  static bool opt_table(const mrb::Irep &body, const Params &p) {
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
+    if (p.opt == 0) return true;
+    if (insns.size() < static_cast<std::size_t>(p.opt) + 2) return false;
+    for (long j = 1; j <= p.opt + 1; ++j) {
+      if (insns[static_cast<std::size_t>(j)].op != mrb::OP_JMP) return false;
+    }
+    return true;
+  }
+  // The method a self call of name runs on any object whose initialize this is, when there is one alone: a method of a
+  // class on the chain, that no subclass, module or singleton has another of
+  const mrb::Irep *helper(const std::string &name) const {
+    if (id < 0 || sh.native_names.count(name) != 0 || flow_mm_reach(sh, ty_inst(id), name)) return nullptr;
+    const std::vector<int> targets = flow_targets(sh, ty_inst(id), name);
+    if (targets.size() != 1 || sh.accessors.count(targets[0]) != 0) return nullptr;
+    const int m = targets[0];
+    const auto own = g_flow.owner.find(m);
+    const auto chain = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(id)]);
+    if (own == g_flow.owner.end() || chain == g_class_chain.end() || m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() ||
+        std::count(chain->second.begin(), chain->second.end(), g_fact_classes[static_cast<std::size_t>(own->second)]) == 0)
+      return nullptr;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    return body != nullptr && sh.instance_defs.count(body) != 0 && g_self_fact.count(body) != 0 && sh.pruned.count(body) == 0 ? body
+                                                                                                                         : nullptr;
+  }
+  // Walks body from the instructions at `starts` with state `in`; gives the join of the states at its returns (false: none)
+  bool run(const mrb::Irep &body, const InitState &entry, const std::vector<std::size_t> &starts, bool top, InitState &out) {
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < insns.size(); ++i) at[insns[i].pc] = i;
+    std::vector<InitState> state(insns.size());
+    std::vector<char> live(insns.size(), 0);
+    std::vector<std::size_t> todo;
+    auto reach = [&](std::size_t i, const InitState &s) {
+      if (i >= insns.size()) return;
+      if (!live[i]) {
+        live[i] = 1;
+        state[i] = s;
+        todo.push_back(i);
+        return;
+      }
+      InitState joined = state[i];
+      init_join(joined, s);
+      if (init_same(joined, state[i])) return;
+      state[i] = std::move(joined);
+      todo.push_back(i);
+    };
+    for (const std::size_t i : starts) reach(i, entry);
+    bool any = false;
+    auto leave = [&](const InitState &s) {
+      if (!any) out = s;
+      else init_join(out, s);
+      any = true;
+    };
+    while (!todo.empty() && !failed) {
+      const std::size_t i = todo.back();
+      todo.pop_back();
+      if (--budget < 0) {
+        failed = true;
+        break;
+      }
+      const mrb::Insn &in = insns[i];
+      InitState s = state[i];
+      auto escape = [&](const char *what) {
+        if (!s.esc) note(body, in.pc, what);
+        s.esc = true;
+      };
+      auto jump = [&](std::uint32_t off) {
+        const auto to = at.find(jump_target(in, s16(off)));
+        if (to == at.end()) failed = true;
+        else reach(to->second, s);
+      };
+      // (a Hash another instruction may change, through any register that holds it, is no literal's any more)
+      const RegUse use = reg_use(in);
+      const bool fetch = (in.op == mrb::OP_SEND) && sym_at(body, in.args.at(1), in.pc) == "fetch";
+      if (in.op != mrb::OP_MOVE && !fetch) {
+        bool touched = use.all;
+        for (const unsigned r : use.use) touched = touched || (r != 0 && s.regs.count(r) != 0 && s.regs[r].kind == 9);
+        if (touched) {
+          for (auto it = s.regs.begin(); it != s.regs.end();) it = it->second.kind == 9 ? s.regs.erase(it) : std::next(it);
+        }
+      }
+      auto drop_from = [&](unsigned lo) {
+        for (auto it = s.regs.begin(); it != s.regs.end();) it = it->first >= lo ? s.regs.erase(it) : std::next(it);
+      };
+      long long v = 0;
+      bool next = true;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (in.op == mrb::OP_ENTER) {
+      } else if (in.op == mrb::OP_SETIV) {
+        const std::string &iv = sym_at(body, in.args.at(1), in.pc);
+        s.set.insert(iv);
+        if (!s.esc) s.sure.insert(iv);
+      } else if (in.op == mrb::OP_GETIV) {
+        if (s.set.count(sym_at(body, in.args.at(1), in.pc)) == 0) bad[&body].insert(in.pc);
+        s.regs.erase(a);
+      } else if (in.op == mrb::OP_MOVE && in.args.at(1) != 0) {
+        const auto from = s.regs.find(in.args[1]);
+        if (from == s.regs.end()) {
+          s.regs.erase(a);
+        } else {
+          const InitAv av = from->second;
+          s.regs[a] = av;
+        }
+      } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE) {
+        s.regs[a] = InitAv{in.op == mrb::OP_LOADNIL ? 1 : in.op == mrb::OP_LOADTRUE ? 2 : 3, "", {}, false};
+      } else if (in.op == mrb::OP_LOADSYM) {
+        s.regs[a] = InitAv{4, sym_at(body, in.args.at(1), in.pc), {}, false};
+      } else if (loadi_value(in, v)) {
+        s.regs[a] = InitAv{5, "", {}, false};
+      } else if (in.op == mrb::OP_RANGE_INC || in.op == mrb::OP_RANGE_EXC || in.op == mrb::OP_ARRAY || in.op == mrb::OP_STRING) {
+        s.regs[a] = InitAv{in.op == mrb::OP_ARRAY ? 7 : in.op == mrb::OP_STRING ? 8 : 6, "", {}, false};
+      } else if (in.op == mrb::OP_HASH) {
+        InitAv h{9, "", {}, true};
+        for (unsigned j = 0; j < in.args.at(1); ++j) {
+          const auto key = s.regs.find(a + 2 * j), val = s.regs.find(a + 2 * j + 1);
+          if (key == s.regs.end() || key->second.kind != 4 || val == s.regs.end() || val->second.kind < 1 || val->second.kind > 3) {
+            h.whole = false;
+            h.pairs.clear();
+            break;
+          }
+          h.pairs[key->second.sym] = val->second.kind;
+        }
+        s.regs[a] = h;
+      } else if (in.op == mrb::OP_JMP) {
+        jump(in.args.at(0));
+        next = false;
+      } else if (cond_jump(in.op)) {
+        const auto t = s.regs.find(a);
+        const int k = t == s.regs.end() ? 0 : t->second.kind;
+        // (JMPIF: a true value; JMPNOT: nil or false; JMPNIL: nil)
+        const int taken = k == 0 ? -1 : in.op == mrb::OP_JMPIF ? (k != 1 && k != 3) : in.op == mrb::OP_JMPNOT ? (k == 1 || k == 3) : k == 1;
+        if (taken != 0) jump(in.args.at(1));
+        next = taken != 1;
+      } else if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE) {
+        leave(s);
+        next = false;
+      } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) {
+        // `h.fetch(:key, literal)` of a Hash of literals: the value of the key, or the literal
+        const auto h = s.regs.find(a);
+        InitAv got;
+        if (fetch && in.args.at(2) == 2 && h != s.regs.end() && h->second.kind == 9 && h->second.whole && literal_core_send(sh, "fetch")) {
+          const auto key = s.regs.find(a + 1), dflt = s.regs.find(a + 2);
+          if (key != s.regs.end() && key->second.kind == 4 && dflt != s.regs.end() && dflt->second.kind >= 1 && dflt->second.kind <= 3) {
+            const auto p = h->second.pairs.find(key->second.sym);
+            got.kind = p == h->second.pairs.end() ? dflt->second.kind : p->second;
+          }
+        }
+        drop_from(a);
+        if (got.kind != 0) s.regs[a] = got;
+      } else if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0) {
+        const std::string &name = sym_at(body, in.args.at(1), in.pc);
+        const unsigned c = in.op == mrb::OP_SSEND0 ? 0 : in.args.at(2), n = c & 0x0f, k = c >> 4;
+        const mrb::Irep *callee = nullptr;
+        Params p;
+        if (name == "eval" && n >= 1 && n <= 4 && k == 0 && sh.defined.count(name) == 0) {
+          next = false;  // (Kernel#eval of a String raises: mrbbc_eval_string)
+        } else if (!s.esc && n != 15 && k != 15 && (callee = helper(name)) != nullptr && callee->catches.empty() &&
+                   (decode_lowered(*callee).empty() || decode_lowered(*callee)[0].op != mrb::OP_ENTER || body_params(*callee, p)) &&
+                   p.rest == 0 && p.post == 0 && p.kd == 0 && !p.kdict && static_cast<long>(n + (k != 0 ? 1 : 0)) >= p.req &&
+                   static_cast<long>(n + (k != 0 ? 1 : 0)) <= p.req + p.opt) {
+          if (std::count(stack.begin(), stack.end(), callee) != 0) {
+            failed = true;
+            break;
+          }
+          InitState inner;
+          inner.set = s.set;
+          inner.sure = s.sure;
+          for (unsigned r = 1; r <= n; ++r) {
+            if (const auto av = s.regs.find(a + r); av != s.regs.end()) inner.regs[r] = av->second;
+          }
+          if (k != 0) {  // (the keywords of a call to a method that declares none: one Hash, its last argument)
+            InitAv h{9, "", {}, true};
+            for (unsigned j = 0; j < k; ++j) {
+              const auto key = s.regs.find(a + 1 + n + 2 * j), val = s.regs.find(a + 1 + n + 2 * j + 1);
+              if (key == s.regs.end() || key->second.kind != 4 || val == s.regs.end() || val->second.kind < 1 || val->second.kind > 3) {
+                h.whole = false;
+                h.pairs.clear();
+                break;
+              }
+              h.pairs[key->second.sym] = val->second.kind;
+            }
+            inner.regs[n + 1] = h;
+          }
+          const bool enter = !decode_lowered(*callee).empty() && decode_lowered(*callee)[0].op == mrb::OP_ENTER;
+          const std::size_t start = enter ? 1 + (p.opt != 0 ? static_cast<std::size_t>(n + (k != 0 ? 1 : 0) - p.req) : 0) : 0;
+          if (!opt_table(*callee, p)) {
+            failed = true;
+            break;
+          }
+          InitState done;
+          stack.push_back(callee);
+          bodies.insert(callee);
+          const bool returns = run(*callee, inner, {start}, false, done);
+          stack.pop_back();
+          if (failed) break;
+          if (!returns) {
+            next = false;
+          } else {
+            s.set = std::move(done.set);
+            s.sure = std::move(done.sure);
+            if (done.esc) escape("in the method it calls");
+          }
+        } else {
+          escape("a call on self");
+        }
+        drop_from(a);
+      } else if (in.op == mrb::OP_BLOCK && i + 1 < insns.size() && insns[i + 1].op == mrb::OP_SENDB &&
+                 in.args.at(1) < body.reps.size()) {
+        // a block for the builtin of a literal: it runs before the call returns, any number of times
+        const mrb::Insn &call = insns[i + 1];
+        const unsigned c = call.args.at(2), n = c & 0x0f, k = c >> 4;
+        const std::string &name = sym_at(body, call.args.at(1), call.pc);
+        const auto recv = s.regs.find(call.args[0]);
+        const int rk = recv == s.regs.end() ? 0 : recv->second.kind;
+        const mrb::Irep &blk = body.reps[in.args[1]];
+        const bool core = rk == 7 || rk == 9 ? arrs_core_name(sh, name, rk == 9)
+                                             : (rk == 5 || rk == 6) && sh.top.count(name) == 0 && sh.defined.count(name) == 0 &&
+                                                   sh.native_names.count(name) == 0;
+        if (n != 15 && k == 0 && block_reg(call.args[0], n, k) == a && core && kFlowRunsNow.count(name) != 0 && block_inert(blk)) {
+          blocks.insert(&blk);
+          for (const mrb::Insn &r : decode_lowered(blk)) {
+            if (r.op == mrb::OP_GETIV && s.set.count(sym_at(blk, r.args.at(1), r.pc)) == 0) bad[&blk].insert(r.pc);
+          }
+        } else {
+          blocks_out.insert(&blk);
+          escape("a block");
+        }
+        // (the block may set the registers of this body, and the call leaves nothing above its receiver)
+        s.regs.clear();
+        reach(i + 2, s);
+        next = false;
+      } else if (in.op == mrb::OP_SUPER && top) {
+        const std::set<std::string> &more = super_set(id);
+        if (!s.esc) s.sure.insert(more.begin(), more.end());
+        s.set.insert(more.begin(), more.end());
+        escape("super");  // (the superclass's initialize may have given self away)
+        s.regs.clear();
+      } else if (in.op == mrb::OP_JMPUW) {
+        failed = true;
+      } else if (in.op == mrb::OP_ARGARY || in.op == mrb::OP_KEY_P || in.op == mrb::OP_KARG || in.op == mrb::OP_KEYEND) {
+        s.regs.clear();  // (the arguments of the method: no self among them)
+      } else if (in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST || in.op == mrb::OP_GETGV || in.op == mrb::OP_LOADL ||
+                 in.op == mrb::OP_NOP) {
+        if (in.op != mrb::OP_NOP) s.regs.erase(a);
+      } else if (plain_op(in)) {
+        s.regs.clear();  // (an operator, an index, a destructuring: what it sets is not followed)
+      } else {
+        escape("an instruction that holds self");
+        s.regs.clear();
+        if (in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA || in.op == mrb::OP_METHOD) {
+          s.open = true;
+          if (in.args.at(1) < body.reps.size()) blocks_out.insert(&body.reps[in.args[1]]);
+        }
+        if (in.op == mrb::OP_RETSELF) leave(s);
+        if (ends_op(in.op)) next = false;
+      }
+      if (s.open) s.regs.clear();
+      if (next) reach(i + 1, s);
+    }
+    return any && !failed;
+  }
+};
+
 void flow_assured(const Shared &sh) {
   std::map<int, const mrb::Irep *> inits;
   std::set<int> twice;
@@ -218,45 +750,67 @@ void flow_assured(const Shared &sh) {
     if (mn == sh.method_names.end() || mn->second != "initialize" || sf == g_self_fact.end()) continue;
     if (!inits.emplace((sf->second - kTyObj) / 2, body).second) twice.insert((sf->second - kTyObj) / 2);
   }
+  // (an initialize of a module, or of a class the chains do not have, may be the one a `super` or a class without its own
+  // runs: then nothing is counted from above)
+  bool foreign_init = false;
+  if (const auto named = sh.methods_named.find("initialize"); named != sh.methods_named.end()) {
+    for (const int m : named->second) {
+      const std::string home = flow_home(sh, m);
+      foreign_init = foreign_init || (g_class_chain.count(home) == 0 && kCoreSuper.count(home) == 0);
+    }
+  }
+  InitWalk walk(sh);
+  walk.why = std::getenv("MRBBC_FLOW_INIT");
+  std::set<const mrb::Irep *> walked, undone;  // every body a walk entered; those of a walk that failed
   std::map<int, std::set<std::string>> own;
+  static const std::set<std::string> none;
   std::function<const std::set<std::string> &(int, int)> of = [&](int id, int depth) -> const std::set<std::string> & {
     if (const auto it = own.find(id); it != own.end()) return it->second;
+    // (a prepended module's initialize runs in place of the class's own)
+    if (foreign_init && !g_prepends.empty()) return none;
     std::set<std::string> set;
     const auto chain = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(id)]);
-    const int up = chain == g_class_chain.end() || chain->second.size() < 2 || kCoreSuper.count(chain->second[1]) != 0 || depth > 64
+    const int up = chain == g_class_chain.end() || chain->second.size() < 2 || kCoreSuper.count(chain->second[1]) != 0 || depth > 64 ||
+                           foreign_init
                        ? -1
                        : fact_class(chain->second[1]);
     const auto init = inits.find(id);
     if (init == inits.end()) {
       if (up >= 0) set = of(up, depth + 1);
-    } else if (twice.count(id) == 0) {
+    } else if (twice.count(id) == 0 && init->second->catches.empty()) {
+      // (a body with a rescue or an ensure may leave a store undone and go on: nothing of it is counted)
       const mrb::Irep &body = *init->second;
-      for (const mrb::Insn &in : decode_lowered(body)) {
-        long long v = 0;
-        if (in.op == mrb::OP_SETIV) {
-          set.insert(sym_at(body, in.args.at(1), in.pc));
-          continue;
-        }
-        if (in.op == mrb::OP_SUPER) {
-          if (up < 0) break;
-          const std::set<std::string> &more = of(up, depth + 1);
-          set.insert(more.begin(), more.end());
-          break;  // (the superclass's initialize may have given self away)
-        }
-        // no jump, and nothing that holds self: LOADSELF, a self call and a block end it. A call on another object runs code
-        // that has no self to read
-        if (loadi_value(in, v) || in.op == mrb::OP_NOP || (in.op == mrb::OP_ENTER && in.pc == 0) ||
-            (in.op == mrb::OP_MOVE && in.args.at(1) != 0) || in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADTRUE ||
-            in.op == mrb::OP_LOADFALSE || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_LOADL || in.op == mrb::OP_LOADI8 ||
-            in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16 || in.op == mrb::OP_LOADI32 || in.op == mrb::OP_STRING ||
-            in.op == mrb::OP_FSTRING || in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2 || in.op == mrb::OP_HASH ||
-            in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST || in.op == mrb::OP_GETIV || in.op == mrb::OP_SEND ||
-            in.op == mrb::OP_SEND0 || in.op == mrb::OP_GETIDX || arith_op(in.op) || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI)
-          continue;
-        break;
+      const bool was_failed = walk.failed;
+      const long was_budget = walk.budget;
+      const int was_id = walk.id;
+      const std::vector<const mrb::Irep *> was_stack = walk.stack;
+      const std::set<const mrb::Irep *> was_bodies = walk.bodies;
+      const std::function<const std::set<std::string> &(int)> was_super = walk.super_set;
+      walk.failed = false;
+      walk.budget = 100000;
+      walk.stack = {&body};
+      walk.bodies = {&body};
+      walk.id = id;
+      walk.super_set = [&of, up, depth](int) -> const std::set<std::string> & { return up < 0 ? none : of(up, depth + 1); };
+      const std::vector<mrb::Insn> &insns = decode_lowered(body);
+      std::vector<std::size_t> starts{0};
+      Params p;
+      if (!insns.empty() && insns[0].op == mrb::OP_ENTER && body_params(body, p)) {
+        // (an initialize with optional parameters starts with a jump table, one entry more than it has of them)
+        starts.clear();
+        for (long j = 0; j <= p.opt; ++j) starts.push_back(static_cast<std::size_t>(1 + j));
+        if (!InitWalk::opt_table(body, p)) walk.failed = true;
       }
-      // (an initialize with optional parameters starts with a jump table)
-      if (params_of(body).opt != 0) set.clear();
+      InitState out;
+      if (!walk.failed && walk.run(body, InitState{}, starts, true, out)) set = out.sure;
+      walked.insert(walk.bodies.begin(), walk.bodies.end());
+      if (walk.failed) undone.insert(walk.bodies.begin(), walk.bodies.end());
+      walk.failed = was_failed;
+      walk.budget = was_budget;
+      walk.id = was_id;
+      walk.stack = was_stack;
+      walk.bodies = was_bodies;
+      walk.super_set = was_super;
     }
     return own[id] = set;
   };
@@ -271,6 +825,16 @@ void flow_assured(const Shared &sh) {
       for (auto it = all.begin(); it != all.end();) it = sub.count(*it) != 0 ? std::next(it) : all.erase(it);
     }
     for (const std::string &iv : all) g_flow.assured.insert({static_cast<int>(id), iv});
+  }
+  // every body walked, and every block under one, reads a variable as nil-or-kind unless a whole walk saw it set before
+  for (const mrb::Irep *body : walked) {
+    for (const mrb::Irep *irep : irep_tree(*body)) g_flow.init.insert(irep);
+    if (undone.count(body) == 0) g_flow.init_read[body] = walk.bad[body];
+  }
+  for (const mrb::Irep *blk : walk.blocks) {
+    const auto home = sh.frame_owner.find(blk);
+    if (walk.blocks_out.count(blk) == 0 && home != sh.frame_owner.end() && undone.count(home->second) == 0)
+      g_flow.init_read[blk] = walk.bad[blk];
   }
 }
 
@@ -295,7 +859,7 @@ bool flow_param_value(const Shared &sh, const mrb::Irep *body, std::uint32_t reg
   if (set_by_block(*body)) return false;
   bool written = false;
   for (const mrb::Insn &w : decode_lowered(*body)) {
-    const std::vector<unsigned> def = reg_use(w).def;
+    const auto def = reg_use(w).def;
     if (w.op == mrb::OP_ENTER || std::count(def.begin(), def.end(), reg) == 0) continue;
     written = true;
     if (w.op == mrb::OP_LOADSYM) names.insert(sym_at(*body, w.args.at(1), w.pc));
@@ -332,6 +896,15 @@ bool flow_unknown_symbol(const Shared &sh, const mrb::Irep &irep, const std::vec
         w.op == mrb::OP_ARRAY2 || w.op == mrb::OP_HASH || w.op == mrb::OP_STRING || loadi_value(w, v))
       return false;
     if (w.op == mrb::OP_MOVE) return !flow_param_value(sh, &irep, w.args.at(1), seen, names);
+    // `__method__` of a program that defines none: the lowering's literal, the name of the method the body is of or is a
+    // block of, or nil (lower_irep's Kernel#__method__)
+    if ((w.op == mrb::OP_SSEND0 || (w.op == mrb::OP_SSEND && w.args.at(2) == 0)) && sh.defined.count("__method__") == 0 &&
+        sym_at(irep, w.args.at(1), w.pc) == "__method__") {
+      const auto blk = sh.block_method.find(&irep);
+      const mrb::Irep *home = sh.method_ids.count(&irep) != 0 ? &irep : blk != sh.block_method.end() ? blk->second : nullptr;
+      if (const auto mn = sh.method_names.find(home); home != nullptr && mn != sh.method_names.end()) names.insert(mn->second);
+      return false;
+    }
     if (w.op == mrb::OP_GETUPVAR) {
       const mrb::Irep *up = &irep;
       for (std::uint32_t level = 0; level <= w.args.at(2) && up != nullptr; ++level) {
@@ -349,7 +922,7 @@ bool flow_unknown_symbol(const Shared &sh, const mrb::Irep &irep, const std::vec
 std::string flow_const_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::uint32_t r) {
   std::size_t d = i;
   while (d > 0) {
-    const std::vector<unsigned> def = reg_use(insns[--d]).def;
+    const auto def = reg_use(insns[--d]).def;
     if (std::count(def.begin(), def.end(), r) == 0) continue;
     if (insns[d].op != mrb::OP_GETCONST && insns[d].op != mrb::OP_GETMCNST) return std::string();
     // nothing outside of insns[d+1..i] jumps into it
@@ -368,6 +941,151 @@ std::string flow_const_name(const mrb::Irep &irep, const std::vector<mrb::Insn> 
   return std::string();
 }
 
+// The sends flow_refusal refuses by their name: a call by a name or of a body the lowering does not see, a store of an
+// instance variable it does not see, an object no initialize made
+const std::set<std::string> kFlowComputed = {
+    "send", "__send__", "public_send", "method", "public_method", "instance_method", "public_instance_method", "unbind",
+    "singleton_method", "define_method", "define_singleton_method", "instance_variable_set", "remove_instance_variable",
+    "allocate", "each_object", "eval", "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
+    "module_exec", "binding", "callcc"};
+
+// COMPUTED_SEND_GUARD: the names a computed send may not select in a program whose facts allow for computed sends
+// (mrbbc_send_guard_init; the runtime refuses them where it looks a computed name up). They are the names the flow reads at
+// the sends that spell them, which a computed send does not:
+//  - strict, refused whatever method the receiver has of the name: flow_refusal's own names (kFlowComputed, kFlowBySymbol
+//    and to_proc, which it refuses or checks the arguments of whoever defines them), and initialize, whose parameters have
+//    the kinds the `new` sites give;
+//  - the others, refused when the receiver has no method of the program's of the name (one it has is a method as any
+//    other, flow_send_names): the builtins that load code (flow_refusal's loads), make an object (new: Class#new, and
+//    Struct's and Class's, which make classes), change a class's ancestors or define accessors at run time (the class
+//    chains and the accessors the facts read are those of the program's text), and hand out an instance variable's value
+//    under a computed name.
+std::vector<std::string> flow_guard_names(bool strict) {
+  std::set<std::string> out;
+  if (strict) {
+    out = kFlowComputed;
+    out.insert(kFlowBySymbol.begin(), kFlowBySymbol.end());
+    out.insert({"to_proc", "initialize", "alias_method"});
+  } else {
+    out = {"require", "require_relative", "load", "autoload", "new", "include", "extend", "prepend", "attr", "attr_reader",
+           "attr_writer", "attr_accessor", "instance_variable_get"};
+  }
+  return std::vector<std::string>(out.begin(), out.end());
+}
+bool flow_guarded_name(const std::string &name) {
+  for (const bool strict : {true, false}) {
+    const std::vector<std::string> names = flow_guard_names(strict);
+    if (std::binary_search(names.begin(), names.end(), name)) return true;
+  }
+  return false;
+}
+
+// COMPUTED_SEND_GUARD: the methods a computed send to a receiver of kind recv may select with argc arguments (-1: any
+// number, a splat or keywords): those the receiver may have (flow_targets) of every name, or of the names the send's name
+// is one of (names; "" alone: any), that take the count. A strict guarded name selects none: the runtime refuses it.
+std::vector<int> flow_send_names(const Shared &sh, int recv, const std::set<std::string> &names, long argc) {
+  static const std::vector<std::string> strict = flow_guard_names(true);
+  const bool any = names.count(std::string()) != 0;
+  std::vector<int> out;
+  // (a number or a boolean: a class with no subclass that has instances, and no singleton methods)
+  const int plain = ty_strip_nil(recv);
+  const bool core = plain == kTyInt || plain == kTySmall || plain == kTyFlt || plain == kTyBool;
+  auto of_name = [&](const std::string &name) {
+    if (std::binary_search(strict.begin(), strict.end(), name)) return;
+    for (const int m : flow_targets(sh, recv, name)) {
+      // (a core value has no method of the program's own classes)
+      if (const auto own = g_flow.owner.find(m);
+          core && own != g_flow.owner.end() && kCoreSuper.count(g_fact_classes[static_cast<std::size_t>(own->second)]) == 0)
+        continue;
+      bool takes = argc < 0 || m < 0 || static_cast<std::size_t>(m) >= sh.methods.size();
+      if (const auto acc = sh.accessors.find(m); !takes && acc != sh.accessors.end()) {
+        takes = argc == (acc->second.second ? 1 : 0);
+      } else if (!takes) {
+        // (a body with no ENTER takes any number; a Hash may be the keywords)
+        const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+        Params p;
+        takes = body == nullptr || !body_params(*body, p) ||
+                (argc >= p.req + p.post && (p.rest != 0 || argc <= p.req + p.opt + p.post + (p.kd != 0 || p.kdict ? 1 : 0)));
+      }
+      if (takes) out.push_back(m);
+    }
+  };
+  if (any) {
+    for (const auto &named : sh.methods_named) of_name(named.first);
+  } else {
+    for (const std::string &name : names) of_name(name);
+  }
+  return out;
+}
+
+// RUNTIME_READERS: whether the program's accessors of names known at run time are readers alone, each made in the body of a
+// class of the program's (or in a block of the body that runs with the class as self): g_flow.dyn_classes gets the classes.
+// A reader made anywhere else (a method's or a module's body, a `class <<` body, a receiver other than self, a computed
+// send of attr_reader) is on a class the lowering does not know.
+// A site in a `def self.name` of such a class's body (or a block of it with the method's self) is one too: self there is
+// the class or a subclass of it, never a singleton class.
+// RUNTIME_WRITERS: with a writer among them (attr_writer, attr_accessor), a store of no known kind to any variable of
+// those classes (g_flow.ivar_any, as an instance_variable_set of a computed name in self).
+bool flow_dyn_readers(const Shared &sh) {
+  if (sh.dyn_other_scope || sh.dyn_attr_send || sh.dyn_attr_ireps.empty()) return false;
+  std::map<const mrb::Irep *, std::string> self_defs;
+  for (const auto &entry : g_binding.singletons) {
+    for (const mrb::Irep *body : entry.second) self_defs.emplace(body, entry.first.first);
+  }
+  std::set<int> classes;
+  for (const mrb::Irep *irep : sh.dyn_attr_ireps) {
+    const auto home = sh.frame_owner.find(irep);
+    const mrb::Irep *top = home == sh.frame_owner.end() ? irep : home->second;
+    if (top != irep && (sh.block_unsafe_all || sh.block_unsafe.count(irep) != 0)) return false;
+    std::string name;
+    if (const auto def = self_defs.find(top); def != self_defs.end()) {
+      name = def->second;
+    } else {
+      if (std::count(sh.classes.begin(), sh.classes.end(), top) == 0 || sh.sclass_bodies.count(top) != 0) return false;
+      const auto lex = sh.lexical.find(top);
+      if (lex == sh.lexical.end() || lex->second.empty()) return false;
+      for (char ch : lex->second) name += ch == '|' ? ':' : ch;
+    }
+    if (g_class_chain.count(name) == 0 || kCoreSuper.count(name) != 0) return false;
+    classes.insert(fact_class(name));
+  }
+  g_flow.dyn_classes = classes;
+  g_flow.dyn_writers = sh.dyn_writer >= 0;
+  if (g_flow.dyn_writers) g_flow.ivar_any.insert(classes.begin(), classes.end());
+  return true;
+}
+
+// IVAR_SET: the classes self may be an instance of in body (a method's or a block of it that runs with the method's self), into
+// g_flow.ivar_any: the method's class, or for a method of a module every class that has the module among its ancestors
+// or a mixin the lowering could not name, in a program that extends no object. False when self is not known so.
+bool flow_ivar_set_self(const Shared &sh, const std::vector<const mrb::Irep *> &all, const mrb::Irep *body) {
+  const auto home = sh.frame_owner.find(body);
+  const mrb::Irep *top = home == sh.frame_owner.end() ? body : home->second;
+  if (top != body && (sh.block_unsafe_all || sh.block_unsafe.count(body) != 0)) return false;
+  if (const auto sf = g_self_fact.find(top); sf != g_self_fact.end() && sh.instance_defs.count(top) != 0) {
+    g_flow.ivar_any.insert((sf->second - kTyObj) / 2);
+    return true;
+  }
+  const auto id = sh.method_ids.find(top);
+  const auto in_body = sh.method_class.find(top);
+  if (id == sh.method_ids.end() || in_body == sh.method_class.end() || sh.singleton_bodies.count(top) != 0 ||
+      sh.sclass_bodies.count(in_body->second) != 0 ||
+      std::count(sh.module_bodies.begin(), sh.module_bodies.end(), in_body->second) == 0)
+    return false;
+  const std::string mod = flow_home(sh, id->second);
+  if (mod.empty() || g_class_chain.count(mod) != 0) return false;
+  for (const mrb::Irep *irep : all) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
+      if ((is_send(in.op) || in.op == mrb::OP_LOADSYM) && sym_at(*irep, in.args.at(1), in.pc) == "extend") return false;
+    }
+  }
+  for (const auto &chain : g_class_chain) {
+    bool unknown = false;
+    if (flow_ancestors(chain.first, unknown).count(mod) != 0 || unknown) g_flow.ivar_any.insert(fact_class(chain.first));
+  }
+  return true;
+}
+
 // Why the program has no type flow, or null. Facts need every call and every store of an instance variable to be code the
 // lowering sees: no method called by a computed name (send, a Symbol made at run time given as a block or to inject), no
 // reflection on instance variables, and for a program with natives the names their sources spell (--native-names).
@@ -377,16 +1095,30 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
   if (!g_type_flow || g_module_mode || !g_direct_static_sends) return "off";
   if (sh.direct_disabled || g_self_fact.empty()) return "a rebinding of methods";
   if (g_subclass_unknown || g_chain_unknown_global) return "a class not known";
-  if (sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return "methods defined at run time";
+  if (sh.dm_id >= 0 || ((sh.dyn_reader >= 0 || sh.dyn_writer >= 0) && !flow_dyn_readers(sh))) return "methods defined at run time";
+  // ALIAS_BY_NAME: an alias of a name the flow reads at the sends that spell it (the guarded names, and the loads) is that
+  // call under a name the flow does not read; so is an alias of such an alias. An alias_method the lowering does not read
+  // the two names of (computed names, another receiver's) may be one, and gives a body a name no send of it was read under.
+  auto by_name = [&](const std::string &old) {
+    return flow_guarded_name(old) || old == "require" || old == "require_relative" || old == "load" || old == "autoload" ||
+           old == "alias_method";
+  };
+  {
+    std::set<std::string> bad;
+    for (bool more = true; more;) {
+      more = false;
+      for (const auto &al : sh.aliases) {
+        if ((by_name(al.second) || bad.count(al.second) != 0) && bad.insert(al.first).second) more = true;
+      }
+    }
+    if (!bad.empty()) return "an alias of a call by name";
+  }
   if ((sh.defined.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) && !flow_mm_local(sh))
     return "method_missing";
   const bool named = options.native_names_given && !sh.native_owners.empty() && !options.type_flow_in.empty();
   if (!sh.native_names.empty() && !named) return "natives of unknown calls";
-  static const std::set<std::string> computed = {
-      "send", "__send__", "public_send", "method", "public_method", "instance_method", "public_instance_method", "unbind",
-      "singleton_method", "define_method", "define_singleton_method", "instance_variable_set", "remove_instance_variable",
-      "allocate", "each_object", "eval", "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
-      "module_exec", "binding", "callcc"};
+  const std::set<std::string> &computed = kFlowComputed;
+  const bool guard = g_send_guard && g_static_dyn_sends;
   static const std::set<std::string> sends = {"send", "__send__", "public_send"};
   std::set<std::string> computed_names;
   // (a self call: x.load is Marshal's or the program's own. With MRBBC_CLOSED_REQUIRES every file a require names is compiled in, as
@@ -396,17 +1128,67 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
                                                                                        : std::set<std::string>{"load"})
                                                       : std::set<std::string>{"require", "require_relative", "load", "autoload"};
   for (const mrb::Irep *irep : all) {
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
           loads.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
         return "code loaded at run time";
+      if (in.op == mrb::OP_ALIAS && by_name(sym_at(*irep, in.args.at(1), in.pc))) return "an alias of a call by name";
       if (is_send(in.op)) {
         const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "alias_method") {
+          std::string fresh, old;
+          const bool read = in.op == mrb::OP_SSEND && (in.args.at(2) & 0x0f) == 2 && ((in.args[2] >> 4) & 0x0f) == 0 &&
+                            alias_method_names(*irep, insns, i, fresh, old);
+          if (!read) return "an alias of a computed name";
+          if (by_name(old)) return "an alias of a call by name";
+        }
         // (type_class_prepare's blockless_raising_eval: an eval with no block runs no Ruby)
         const bool raises = in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB &&
                             (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval");
+        // IVAR_SET: instance_variable_set of a literal name leaves the variables of that name with no kind, in every
+        // class; of a computed name in self, every variable of the classes self may be of. Any other receiver's class
+        // is the fixpoint's to find (g_flow.ivar_sites).
+        if (name == "instance_variable_set" && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args.at(2) == 2) {
+          std::string lit;
+          if (literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
+            if (lit.size() > 1 && lit[0] == '@' && lit[1] != '@') {
+              g_flow.ivar_none.insert(lit);
+              continue;
+            }
+          } else {
+            if (in.op != mrb::OP_SSEND || !flow_ivar_set_self(sh, all, irep)) g_flow.ivar_sites.insert({irep, in.pc});
+            continue;
+          }
+        }
+        // METHOD_LITERAL: `method(:name)` of a literal name that only methods of the program have. The Method object runs
+        // one of them, on a receiver and with arguments the facts do not follow, as a `&:name` does: the name is open.
+        if ((name == "method" || name == "public_method") && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) &&
+            in.args.at(2) == 1) {
+          std::string lit;
+          // (METHOD_BUILTIN: or a builtin's that reads or stores an element, compares or counts: the Method runs it
+          // on the receiver, whose Array the fixpoint gives up as for any call it does not know, or a method of the
+          // program's of the name)
+          static const std::set<std::string> plain = {"[]", "[]=", "<<", "push", "fetch", "key?", "include?", "size", "length",
+                                                      "+", "-", "*", "/", "%", "==", "<", ">", "<=", ">=", "<=>", "to_s",
+                                                      "to_i", "inspect"};
+          if (literal_name(*irep, insns, i, in.args[0] + 1, lit) &&
+              ((sh.methods_named.count(lit) != 0 && !mruby_builtin_name(lit)) || plain.count(lit) != 0) &&
+              sh.native_names.count(lit) == 0 && computed.count(lit) == 0 && kFlowBySymbol.count(lit) == 0 && lit != "to_proc" &&
+              lit != "new" && lit != "initialize") {
+            names.insert(lit);
+            continue;
+          }
+          // METHOD_COMPUTED: `method(name)` of a name no literal gives is a computed send made later, by the Method's
+          // callers: the methods the name may select take anything (the fixpoint's send_sites) and the runtime refuses
+          // a guarded name where it makes the Method (mrbbc_method_new).
+          if (guard && name == "method" && !literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
+            g_flow.send_sites[{irep, in.pc}] = {std::string()};
+            g_flow.method_sites.insert({irep, in.pc});
+            continue;
+          }
+        }
         if (const auto at = computed.find(name); at != computed.end() && !raises) {
           // (the prelude's own inject sends the Symbol it was given, which its calls have tested)
           const auto home = sh.frame_owner.find(irep);
@@ -415,7 +1197,28 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
           const auto lex = sh.lexical.find(body);
           const bool given = sends.count(name) != 0 && mn != sh.method_names.end() && kFlowBySymbol.count(mn->second) != 0 &&
                              lex != sh.lexical.end() && (lex->second == "Enumerable" || lex->second == "Array");
-          if (!given) return at->c_str();
+          if (!given) {
+            // COMPUTED_SEND_GUARD: a send of a name no literal gives. The methods it may select take anything
+            // (flow_send_names) and the runtime refuses the guarded names. A name that is one of a few literals
+            // (reaching_names, which the lowering may bind without the runtime's lookup) is none of the guarded ones.
+            std::string lit;
+            std::set<std::string> reach;
+            const bool family = guard && sends.count(name) != 0 && (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND ||
+                                                                    in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB);
+            if (!family || (in.args.at(2) & 0x0f) == 0) return at->c_str();
+            if ((in.args[2] & 0x0f) != 15 && literal_name(*irep, insns, i, in.args[0] + 1, lit)) {
+              // LITERAL_SEND: the one name the send selects (type_class_prepare's static_literal_send)
+              if (flow_guarded_name(lit)) return at->c_str();
+              reach = {lit};
+            } else if ((in.args[2] & 0x0f) != 15 && reaching_names(*irep, insns, i, in.args[0] + 1, reach)) {
+              for (const std::string &s : reach) {
+                if (flow_guarded_name(s)) return at->c_str();
+              }
+            } else {
+              reach = {std::string()};
+            }
+            g_flow.send_sites[{irep, in.pc}] = reach;
+          }
         }
         const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
         const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : (in.args.at(2) >> 4) & 0x0f;
@@ -462,6 +1265,7 @@ const char *flow_refusal(const Shared &sh, const std::vector<const mrb::Irep *> 
 void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &options) {
   g_flow = TypeFlow{};
   g_arrs = ArraySites{};
+  g_sflow = StructFlow{};
   g_flow_sh = &sh;
   g_flow_off = nullptr;
   const std::vector<const mrb::Irep *> all = irep_tree(root);
@@ -673,6 +1477,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (sh.pruned.count(irep) == 0 && sh.pruned.count(top) == 0) bodies.push_back(std::move(b));
   }
   flow_assured(sh);
+  // (RUNTIME_READERS: a reader made at run time may be the method a call in an initialize runs, a helper's or initialize itself)
+  for (auto it = fl.assured.begin(); it != fl.assured.end();)
+    it = flow_dyn_reach(ty_inst(it->first)) ? fl.assured.erase(it) : std::next(it);
   for (const auto &m : sh.method_ids) {
     const mrb::Irep *body = m.first;
     if (body == nullptr || sh.pruned.count(body) != 0) continue;
@@ -682,6 +1489,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   for (const auto &w : open_writes) {
     if (fl.ivar_none.count(w.first) == 0) fl.writes[w.first][w.second] = kTyNone;
   }
+  flow_unpack_prepare(sh, all);
   fl.on = true;
   // ARRAY_ELEMS: not in a program that finds objects by their class (ObjectSpace.each_object)
   g_arrs.on = g_array_elems;
@@ -690,7 +1498,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     // (an alias in a class's or a module's own body is that class's; anywhere else it is of whatever self's class is)
     const bool own = irep == &root || std::count(sh.classes.begin(), sh.classes.end(), irep) != 0;
     const std::string scope = irep == &root ? std::string("Object") : own ? body_cref(sh, irep) : std::string("*");
-    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
+    const std::vector<mrb::Insn> &insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       std::string fresh, old;
@@ -710,6 +1518,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       if (g_arrs.on && is_send(in.op) && sym_at(*irep, in.args.at(1), in.pc) == "each_object") g_arrs.on = false;
     }
   }
+  struct_flow_prepare(sh, all);
   bool changed = true;
   std::size_t edits = 0;  // (the changes of a round, counted: epoch)
   auto add = [&](int &to, int k) {
@@ -818,13 +1627,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       "keep_if", "select!", "filter!", "reject!"};
   // BLOCK_UPVARS and the parameters of a block a builtin runs: the builtins of Array, Hash, String, Integer and Range that
   // call their block before they return and keep it nowhere
-  static const std::set<std::string> runs_now = {
-      "each", "each_with_index", "each_index", "reverse_each", "each_with_object", "times", "upto", "downto", "step", "each_char",
-      "each_byte", "each_key", "each_value", "each_pair", "any?", "all?", "none?", "one?", "select", "filter", "reject", "find",
-      "detect", "find_all", "partition", "count", "find_index", "index", "rindex", "take_while", "drop_while", "delete_if",
-      "keep_if", "select!", "filter!", "reject!", "map", "collect", "flat_map", "collect_concat", "sort_by", "min_by", "max_by",
-      "group_by", "sum", "inject", "reduce", "map!", "collect!", "sort", "sort!", "uniq", "fetch", "delete", "each_slice",
-      "each_cons", "transform_values", "filter_map"};
+  static const std::set<std::string> &runs_now = kFlowRunsNow;
   // (an Array's builtins that give the block one element; a Hash's that give it a key and a value)
   static const std::set<std::string> yields_elem = {
       "each", "reverse_each", "map", "collect", "select", "filter", "reject", "find", "detect", "find_all", "any?", "all?", "none?",
@@ -892,7 +1695,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
   std::map<int, bool> yields_only;
   std::function<bool(int)> runs_block_now;
   auto passes_block_on = [&](const mrb::Irep &body, std::uint32_t slot) {
-    const std::vector<mrb::Insn> insns = decode_lowered(body);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
     // the registers that hold the block: its slot, and the locals it is copied to (which nothing else is stored in)
     std::set<std::uint32_t> held = {slot};
     for (bool grew = true; grew;) {
@@ -959,7 +1762,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (ok) ok = body_params(*sh.methods[static_cast<std::size_t>(m)], p);
     if (ok && p.blk) ok = passes_block_on(*sh.methods[static_cast<std::size_t>(m)], static_cast<std::uint32_t>(p.block_slot()));
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
-      const std::vector<mrb::Insn> insns = decode_lowered(ir);
+      const std::vector<mrb::Insn> &insns = decode_lowered(ir);
       for (std::size_t i = 0; ok && i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
         if (in.op == mrb::OP_SUPER || in.op == mrb::OP_ARGARY) ok = false;
@@ -1005,7 +1808,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (ok) ok = body_params(*sh.methods[static_cast<std::size_t>(m)], p);
     std::function<void(const mrb::Irep &, bool)> scan = [&](const mrb::Irep &ir, bool top) {
       if (!ok) return;
-      const std::vector<mrb::Insn> insns = decode_lowered(ir);
+      const std::vector<mrb::Insn> &insns = decode_lowered(ir);
       const std::vector<std::vector<bool>> &live = arrs_liveness(ir, insns);
       std::set<std::uint32_t> held;
       if (top && p.blk) {
@@ -1061,6 +1864,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (g_flow_rounds > 200) {
       g_flow = TypeFlow{};
       g_arrs = ArraySites{};
+      g_sflow = StructFlow{};
       g_flow_off = "no fixpoint";
       std::fprintf(stderr, "type_flow: off (%s)\n", g_flow_off);
       return;
@@ -1086,7 +1890,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           // (ARRAY_ELEMS: a method anyone may call hands its Array to code the flow does not follow)
           const auto home = sh.frame_owner.find(&irep);
           const auto nm = sh.method_names.find(home == sh.frame_owner.end() ? &irep : home->second);
-          if (mine == method_of.end() || nm == sh.method_names.end() || is_open(nm->second)) arrs_lose(k);
+          if (mine == method_of.end() || nm == sh.method_names.end() || is_open(nm->second) || fl.sent.count(mine->second) != 0)
+            arrs_lose(k);
           if (mine == method_of.end()) return;
           // (ARRAY_ELEMS: a site's Array among results of other kinds is kept apart, in ret_arrs: a call whose result nothing
           // reads does not lose it, and one whose result is read finds no such fact and does: arrives)
@@ -1131,7 +1936,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             const RegUse uu = reg_use(use);
             if (!uu.all && std::count(uu.use.begin(), uu.use.end(), r) == 0 && std::count(uu.def.begin(), uu.def.end(), r) == 0) continue;
             const bool send = use.op == mrb::OP_SEND || use.op == mrb::OP_SEND0 || use.op == mrb::OP_SENDB;
-            if (!(send || use.op == mrb::OP_GETIDX) || use.args.at(0) != r) break;
+            if (!(send || use.op == mrb::OP_GETIDX) || use.args.at(0) != r || struct_of(k) >= 0) break;
             const std::uint32_t cc = use.op == mrb::OP_GETIDX ? 1 : use.op == mrb::OP_SEND0 ? 0 : use.args.at(2);
             // (the arguments are not the Array itself)
             bool again = false;
@@ -1155,7 +1960,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               mine != method_of.end()) {
             const auto home = sh.frame_owner.find(&irep);
             const auto nm = sh.method_names.find(home == sh.frame_owner.end() ? &irep : home->second);
-            if (nm != sh.method_names.end() && !is_open(nm->second)) {
+            if (nm != sh.method_names.end() && !is_open(nm->second) && fl.sent.count(mine->second) == 0) {
               if (ret_arrs[mine->second].insert(kTyArrS + arrs_class(k)).second) {
                 changed = true;
                 ++edits;
@@ -1164,6 +1969,31 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
           }
           arrs_lose(k);
+        };
+        // STRUCT_FLOW: an instance of a followed class as the receiver of GETIDX, SETIDX or a send it keeps in view
+        auto struct_step = [&](int recv, const StructSend &how) {
+          const int ci = struct_of(recv);
+          StructClass &sc = g_sflow.classes[static_cast<std::size_t>(ci)];
+          const std::uint32_t a = in.args.at(0);
+          switch (how.use) {
+            case kStRead:
+              if (how.member >= 0) arrives(a, struct_member_kind(ci, static_cast<std::size_t>(how.member)));
+              else struct_spill_members(ci);
+              break;
+            case kStWrite: {
+              const int v = kind(how.value);
+              for (std::size_t m = 0; m < sc.members.size(); ++m) {
+                if (how.member < 0 || static_cast<int>(m) == how.member) struct_store(ci, m, v);
+              }
+              // (the value of `s[k] = v` is in no register the facts follow)
+              if (in.op == mrb::OP_SETIDX) arrs_lose(v);
+              else arrives(a, v);
+              break;
+            }
+            case kStSelf: arrives(a, ty_strip_nil(recv)); break;
+            case kStValues: struct_spill_members(ci); break;
+            default: break;
+          }
         };
         if (g_arrs.on) {
           g_arrs.pc = static_cast<long>(in.pc);
@@ -1176,6 +2006,8 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           const std::uint32_t a = in.args.empty() ? 0 : in.args[0];
           switch (in.op) {
             case mrb::OP_AREF:
+              struct_spill_elems(kind(in.args.at(1)));
+              if (struct_of(kind(in.args.at(1))) >= 0) arrs_lose(kind(in.args.at(1)));
               arrs_show(kind(in.args.at(1)));  // (one element, read)
               break;
             case mrb::OP_EXCEPT: case mrb::OP_RESCUE: case mrb::OP_RAISEIF:  // (an exception and a class: no site's)
@@ -1187,6 +2019,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             case mrb::OP_SUPER: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
               break;  // (a copy, a test, a comparison of the builtin's, a number's sum; the others below)
             case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV:
+              struct_spill_elems(kind(a));
+              struct_spill_elems(kind(a + 1));
+              if (struct_of(kind(a)) >= 0) arrs_lose(kind(a));
               arrs_show(kind(a));  // (the elements go into a new Array)
               arrs_show(kind(a + 1));
               if (!arrs_core_name(sh, in.op == mrb::OP_ADD ? "+" : in.op == mrb::OP_SUB ? "-" : in.op == mrb::OP_MUL ? "*" : "/"))
@@ -1270,7 +2105,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               // the block's parameters: an element of the Array, a value of the Hash (the element may be nil)
               Params bp;
               if (!body_params(block, bp) || bp.req == 0 || bp.opt != 0 || bp.rest != 0 || bp.post != 0) break;
-              if (verdict == 1 || iter_params.count(&block) != 0) {
+              if (verdict == 1 || iter_params.count(&block) != 0 || (verdict == -1 && !g_sflow.classes.empty())) {
                 const auto rk = verdict == 1 ? tf[at].find(b.insns[at].args[0]) : tf[at].end();
                 const int recv = verdict == 1 && rk != tf[at].end() ? rk->second : static_cast<int>(kTyNone);
                 const std::string name = verdict == 1 ? sym_at(irep, b.insns[at].args.at(1), b.insns[at].pc) : std::string();
@@ -1286,6 +2121,14 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                 }
                 bool any = iter_params.count(&block) != 0;
                 for (const int kd : kinds) any = any || kd != kTyNone;
+                // (STRUCT_FLOW: a call not known yet leaves the parameters not known yet, not unknown: a method given one of
+                // them would lose the kind for good)
+                any = any || (verdict == -1 && !g_sflow.classes.empty());
+                // (STRUCT_FLOW: the call whose block takes the element in a parameter with a kind)
+                if (verdict == 1 && struct_elems(recv) &&
+                    ((bp.req == 1 && (yields_elem.count(name) != 0 || name == "each_with_index" || name == "each_with_object")) ||
+                     (bp.req == 2 && (name == "each_with_index" || name == "each_with_object"))))
+                  g_sflow.typed_blocks.insert({&irep, b.insns[at].pc});
                 if (any) {
                   iter_params.insert(&block);
                   std::vector<int> &to = fl.params[&block];
@@ -1320,6 +2163,15 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             case mrb::OP_GETIDX: case mrb::OP_GETIDX0: {
               // (the element or a copy; an Array as the index is kept by nothing. A `[]` of the program's may hand one back)
               const int recv = kind(in.op == mrb::OP_GETIDX ? a : in.args.at(1));
+              if (struct_of(recv) >= 0) {
+                const StructSend how = struct_send(sh, irep, b.insns, i, recv);
+                struct_step(recv, how);
+                break;
+              }
+              if (struct_elems(recv)) {
+                if (in.op == mrb::OP_GETIDX0 || ty_num(ty_strip_nil(kind(a + 1)))) arrives(a, arrs_read(recv));
+                else if (kind(a + 1) != kTyBot) struct_spill_elems(recv);
+              }
               const bool core = arrs_class(recv) >= 0 && arrs_core_name(sh, "[]", arrs_is_hash(recv));
               arrs_show(recv);
               if (arrs_class(recv) >= 0 ? !core : !ty_exact_core(ty_strip_nil(recv))) {
@@ -1330,7 +2182,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               break;
             }
             case mrb::OP_SETIDX:
-              if (arrs_class(kind(a)) >= 0 && arrs_core_name(sh, "[]=", arrs_is_hash(kind(a)))) {
+              if (struct_of(kind(a)) >= 0) {
+                struct_step(kind(a), struct_send(sh, irep, b.insns, i, kind(a)));
+              } else if (arrs_class(kind(a)) >= 0 && arrs_core_name(sh, "[]=", arrs_is_hash(kind(a)))) {
                 if (arrs_is_hash(kind(a)) || ty_num(kind(a + 1))) arrs_store(kind(a), kind(a + 2));
                 else arrs_lose(kind(a));  // (an Array's Range: its elements come out of the value)
                 arrs_lose(kind(a + 1));
@@ -1351,7 +2205,9 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
           if (in.op == mrb::OP_RETURN && !method_body && value_dropped.count(&irep) == 0 && value_dropped_now.count(&irep) == 0 &&
               epoch() == facts_epoch)
             arrs_lose(kind(a));
-          if (in.op == mrb::OP_SETIV && (b.self == kTyNone || fl.ivar_none.count(sym_at(irep, in.args.at(1), in.pc)) != 0))
+          // (RUNTIME_READERS: a reader made at run time hands the variable's Array out)
+          if (in.op == mrb::OP_SETIV && (b.self == kTyNone || fl.ivar_none.count(sym_at(irep, in.args.at(1), in.pc)) != 0 ||
+                                         flow_dyn_reach(b.self)))
             arrs_lose(kind(a));
           if (in.op == mrb::OP_GETIV) {
             // every store the read may see: of the class's family, or of every class when self is not known
@@ -1364,6 +2220,17 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                   else if (!b.no_instance) arrs_lose(c.second);
                 }
               }
+            }
+          }
+        }
+        if (in.op == mrb::OP_SETCONST) {  // (UNPACK_KINDS: the elements of a frozen constant Array's literal)
+          for (auto &c : fl.unpack_consts) {
+            if (c.second.irep != &irep || c.second.set != i) continue;
+            const mrb::Insn &ar = b.insns[c.second.array];
+            const std::uint32_t first = ar.op == mrb::OP_ARRAY ? ar.args.at(0) : ar.args.at(1);
+            for (std::size_t e = 0; e < c.second.elems.size(); ++e) {
+              const auto it = tf[c.second.array].find(first + static_cast<std::uint32_t>(e));
+              add(c.second.elems[e], it == tf[c.second.array].end() ? static_cast<int>(kTyNone) : it->second);
             }
           }
         }
@@ -1428,6 +2295,71 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             }
             continue;
           }
+          if (!g_sflow.classes.empty() && !sup && !self_send) {
+            // STRUCT_FLOW: a followed class's `new` fills its members from the arguments
+            if (const auto at = g_sflow.new_sites.find({&irep, in.pc}); at != g_sflow.new_sites.end()) {
+              if (const int made = struct_kind(at->second); made != kTyNone) {
+                StructClass &sc = g_sflow.classes[static_cast<std::size_t>(at->second)];
+                const bool plain = positional && !kw;
+                for (std::size_t m = 0; m < sc.members.size(); ++m)
+                  struct_store(at->second, m, !plain ? static_cast<int>(kTyNone) : m < args.size() ? args[m] : static_cast<int>(kTyNil));
+                for (const unsigned r : reg_use(in).use) {
+                  if (r > in.args[0] && (!plain || r - in.args[0] > sc.members.size())) arrs_lose(kind(r));
+                }
+                arrives(in.args[0], made);
+                continue;
+              }
+            }
+            if (struct_of(recv) >= 0) {
+              const StructSend how = struct_send(sh, irep, b.insns, i, recv);
+              if (how.handled) {
+                struct_step(recv, how);
+                continue;
+              }
+              if (!how.own) arrs_lose(recv);
+              recv = kTyNone;
+            }
+          }
+          // IVAR_SET: instance_variable_set of a computed name in a receiver that is not a method's self: the variables of
+          // the receiver's class (and by flow_ivar of the classes above and below it) have no kind; of a receiver of no
+          // known class, or a class or module itself, no variable has one.
+          if (!sup && recv != kTyBot && fl.ivar_sites.count({&irep, in.pc}) != 0) {
+            const int rk = ty_strip_nil(recv);
+            const int id = ty_is_cls(rk) || ty_is_cls_sub(rk) || ty_is_mod(rk) ? -1 : flow_class(recv);
+            if (id >= 0 && static_cast<std::size_t>(id) < fl.related.size() ? fl.ivar_any.insert(id).second
+                                                                           : !std::exchange(fl.ivar_all, true)) {
+              changed = true;
+              ++edits;
+            }
+            if (g_arrs.on) arrs_lose(kind(in.args[0] + 2));
+          }
+          // COMPUTED_SEND_GUARD: the methods the send may select get arguments the flow does not follow, and their results
+          // go to this send, which has no kind. (The send itself is the builtin's, or the program's own send: below.)
+          if (const auto site = sup ? fl.send_sites.end() : fl.send_sites.find({&irep, in.pc}); site != fl.send_sites.end()) {
+            if (g_arrs.on) {
+              for (const unsigned r : reg_use(in).use) {
+                if (r >= in.args[0]) arrs_lose(kind(r));
+              }
+            }
+            const long argc = positional && !kw && fl.method_sites.count({&irep, in.pc}) == 0 ? static_cast<long>(n) - 1 : -1;
+            const std::vector<std::pair<std::string, int>> held = kws;
+            const bool held_splat = kw_splat;
+            kws.clear();
+            kw_splat = true;
+            for (const int m : flow_send_names(sh, recv, site->second, argc)) {
+              if (fl.sent.insert(m).second) {
+                changed = true;
+                ++edits;
+              }
+              pass(m, {}, false, true);
+            }
+            kws = held;
+            kw_splat = held_splat;
+          }
+          // (RUNTIME_WRITERS: a writer made at run time keeps its argument in a variable the flow gives no kind)
+          if (g_arrs.on && fl.dyn_writers && !sup && positional && !kw && n == 1 && !name.empty() && name.back() == '=' &&
+              flow_dyn_reach(recv))
+            arrs_lose(kind(in.args[0] + 1));
           const std::size_t passed = passes;
           bool arrs_args_kept = false;  // (the arguments are in parameters with kinds, or the builtin keeps none)
           if (g_arrs.on) {
@@ -1462,6 +2394,23 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
                                                           "kind_of?", "instance_of?", "respond_to?", "!", "key?", "has_key?",
                                                           "equal?", "clear", "freeze"};
               if (use != kArrPush && use != kArrInsert && use != kHshStore && blind.count(name) == 0) arrs_show(recv);
+              // STRUCT_FLOW: struct elements stay in view through one element read, a store, a block whose parameter got the
+              // element's kind, and what reads no element out
+              {
+                static const std::set<std::string> walks = {"each", "each_with_index", "reverse_each", "map", "collect", "flat_map",
+                                                            "any?", "all?", "none?", "count", "find_index", "index", "sum",
+                                                            "filter_map", "each_with_object"};
+                static const std::set<std::string> compare = {"include?", "index", "rindex", "==", "!=", "count"};
+                const bool kept = use == kArrElem || use == kArrPush || use == kArrInsert || use == kArrConcat ||
+                                  blind.count(name) != 0 ||
+                                  (has_blk ? walks.count(name) != 0 && g_sflow.typed_blocks.count({&irep, in.pc}) != 0
+                                           : use == kArrSelf || compare.count(name) != 0);
+                if (!kept) struct_spill_elems(recv);
+                if (use == kArrElem && struct_elems(recv)) arrives(a, arrs_read(recv));
+                if (use != kArrConcat && compare.count(name) == 0) {
+                  for (const int v : args) struct_spill_elems(v);
+                }
+              }
               arrs_args_kept = true;
               switch (use) {
                 case kArrLose:
@@ -1555,7 +2504,7 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     if (g_arrs.on) {
       for (const auto &acc : sh.accessors) {
         const auto nm = name_of.find(acc.first);
-        if (acc.second.second || (nm != name_of.end() && !is_open(nm->second))) continue;
+        if (acc.second.second || (nm != name_of.end() && !is_open(nm->second) && fl.sent.count(acc.first) == 0)) continue;
         const auto w = fl.writes.find(acc.second.first);
         if (w == fl.writes.end()) continue;
         for (const auto &c : w->second) arrs_lose(c.second);
@@ -1566,8 +2515,15 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
       const std::string &iv = sh.accessors.at(m).first;
       if (own != fl.owner.end() && fl.ivar_none.count(iv) == 0)
         add(fl.writes[iv].emplace(own->second, static_cast<int>(kTyBot)).first->second, kinds[0]);
+      if (g_arrs.on && own != fl.owner.end() && flow_dyn_reach(ty_inst(own->second))) arrs_lose(kinds[0]);
     }
     if (changed || g_arrs.changed != 0) continue;
+    // (UNPACK_KINDS: a constant the flow never saw assigned has no kinds)
+    for (auto &c : fl.unpack_consts) {
+      for (int &k : c.second.elems) {
+        if (k == kTyBot) add(k, kTyNone);
+      }
+    }
     // a parameter no call gives a value: a method nothing calls, or one the rules above missed; its body proves nothing
     for (auto &p : fl.params) {
       for (int &k : p.second) {
@@ -1587,6 +2543,55 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
     std::size_t kept = 0;
     for (std::size_t q = 0; q < g_arrs.parent.size(); ++q) kept += g_arrs.elem[static_cast<std::size_t>(arrs_find(static_cast<int>(q)))] != kTyNone;
     std::fprintf(stderr, "type_flow: %d rounds; array sites %zu, with elements known %zu\n", g_flow_rounds, g_arrs.parent.size(), kept);
+    for (std::size_t q = 0; q < g_sflow.classes.size(); ++q) {
+      const StructClass &sc = g_sflow.classes[q];
+      std::string line;
+      std::size_t known = 0;
+      for (std::size_t m = 0; sc.off == nullptr && m < sc.members.size(); ++m) {
+        const int k = struct_member_kind(static_cast<int>(q), m);
+        known += k != kTyNone && k != kTyBot;
+        const int plain = ty_strip_nil(k);
+        line += " " + sc.members[m] + "=" + (ty_has_nil(k) && k != kTyNil ? "maybe:" : "") +
+                (k == kTyNone ? std::string("?") : k == kTyNil ? std::string("nil") : arrs_class(plain) >= 0 ? std::string("site")
+                                                                                                           : std::to_string(plain));
+      }
+      std::fprintf(stderr, "type_flow: struct %s: %zu members, %zu with a kind%s:%s\n", sc.full.c_str(), sc.members.size(), known,
+                   sc.off != nullptr ? (std::string(" (not followed: ") + sc.off + ")").c_str()
+                   : sc.site < 0     ? " (never made)"
+                   : g_arrs.escaped[static_cast<std::size_t>(sc.site)] ? " (escaped)" : "",
+                   line.c_str());
+      if (sc.site >= 0) {
+        if (const auto y = g_arrs.why_escaped.find(sc.site); y != g_arrs.why_escaped.end()) {
+          const mrb::Irep *at = std::get<0>(y->second);
+          const auto home = sh.frame_owner.find(at);
+          const auto mn = sh.method_names.find(home == sh.frame_owner.end() ? at : home->second);
+          std::fprintf(stderr, "type_flow:   out of view at %s pc %ld %s\n", mn == sh.method_names.end() ? "?" : mn->second.c_str(),
+                       std::get<1>(y->second), std::get<2>(y->second).c_str());
+        }
+      }
+    }
+    for (const int c : g_flow.ivar_any)
+      std::fprintf(stderr, "type_flow: %s: stores of computed names (instance_variable_set, writers made at run time)\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
+    if (g_flow.ivar_all) std::fprintf(stderr, "type_flow: an instance_variable_set of a computed name in a receiver of no known class\n");
+    for (const int c : g_flow.dyn_classes)
+      std::fprintf(stderr, "type_flow: %s: readers made at run time\n", g_fact_classes[static_cast<std::size_t>(c)].c_str());
+    // the instance variables of each class: how many have a kind, and how many of those may be nil
+    {
+      std::map<int, std::set<std::string>> vars;
+      for (const auto &w : g_flow.writes) {
+        for (const auto &c : w.second) vars[c.first].insert(w.first);
+      }
+      for (const auto &c : vars) {
+        std::size_t kinds = 0, maybe = 0;
+        for (const std::string &iv : c.second) {
+          const int k = flow_ivar(c.first, iv);
+          kinds += k != kTyNone;
+          maybe += k != kTyNone && ty_has_nil(k);
+        }
+        std::fprintf(stderr, "type_flow: %s: %zu instance variables, %zu with a kind (%zu of them nil or it)\n",
+                     g_fact_classes[static_cast<std::size_t>(c.first)].c_str(), c.second.size(), kinds, maybe);
+      }
+    }
     // MRBBC_FLOW_BODY=NAME: the facts before each instruction of the methods of that name (and of their blocks)
     if (const char *want = std::getenv("MRBBC_FLOW_BODY"); want != nullptr) {
       std::function<std::string(int)> show = [&](int k) -> std::string {

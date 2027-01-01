@@ -813,3 +813,418 @@ EOF
 
 out_bp=$("$BIN" '--checks=-*,cert-ctr56-cpp' "$TMP/bp_g.cpp" -- -std=c++17 2>&1 || true)
 assert_contains "cert-ctr56-cpp" "$out_bp" "pointer arithmetic on polymorphic object of type 'Base'"
+
+# cert-flp30-c: the variable the condition tests and the increment sets is a
+# floating one; an assembler label is reported at a variable's name only.
+{
+  cat >"$TMP/flp.cpp" <<'X'
+void f(double fp, float a, int n) {
+  for (float x = 0; x < 1; x += 0.1f) {}
+  for (int i = 0; i < 52 && fp > 0; i++) {}
+  for (; fp < 1; fp = fp + 1) {}
+  for (; n < 3; a++) {}
+  for (; a < 3; n++) {}
+  for (; a < 3; a++, n++) {}
+}
+void g() __asm__("g_sym");
+extern const char c __asm__("c_sym");
+void (*p)(int) __asm__("p_sym");
+void h() { __asm__ volatile("nop"); }
+X
+  out=$("$BIN" --semantic --checks='-*,cert-flp30-c,portability-no-assembler' "$TMP/flp.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "flp30 and assembler labels" "$out" "2:28 4:18 7:17 10:19 11:8 12:12 "
+}
+
+# Each declaration directly in namespace std or posix, as clang-tidy 23 places it.
+{
+  cat >"$TMP/stdns.cpp" <<'X'
+namespace std {
+void a() {}
+void b(int);
+inline void c() {}
+int v;
+extern int w;
+struct S {};
+struct D;
+template <class T> struct hash;
+template <class T> void g(T) {}
+using U = int;
+typedef int V;
+enum E { X };
+namespace y { int q; }
+static_assert(true);
+using ::printf;
+}
+struct M {};
+namespace std { template <> struct hash<M> {}; void swap(M &, M &); }
+namespace std __attribute__((visibility("default"))) { int vv; }
+int std_like;
+namespace posix { int p; }
+namespace std::inner { int r; }
+X
+  out=$("$BIN" --semantic --checks='-*,cert-dcl58-cpp' "$TMP/stdns.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "std namespace modifications" "$out" "2:6 3:6 4:13 5:5 6:12 7:8 8:8 9:27 10:25 11:7 12:13 13:6 14:11 15:1 16:9 19:53 20:60 22:23 23:16 "
+}
+
+# What clang-tidy leaves alone: calls and casts as statements, floating self-comparisons,
+# constant arrays, declarations of macros, stores through a pointer, chained returns.
+{
+  cat >"$TMP/quiet.cpp" <<'X'
+#include <cstddef>
+#include <vector>
+#include <cstring>
+struct L { L(int); ~L(); };
+struct A { int a; ~A(); };
+L mk(int); std::vector<int> dims(int);
+void f(int n, std::size_t *size) {
+  (void)dims(n);
+  dims(n);
+  mk(n);
+  (void)L(n);
+  L(1);
+  L{2};
+  A{1};
+  A();
+
+  *size = 0;
+#define X(K, T) case K: { T v; std::memcpy(&v, size, sizeof v); break; }
+  switch (n) {
+    X(1, int)
+    X(2, char)
+  }
+  int z;
+#define Y int w;
+  Y
+
+}
+static const char *const kD[] = {"a", "b"};
+const char *const kE[] = {"a"};
+static const char *kF[] = {"a"};
+const int kG[2] = {1, 2};
+struct V { static V number(double); V(); };
+V g() { return V::number(0); }
+bool h(const int *p, const int *q);
+bool i(int a) {
+  for (int k = 0; k < a; ++k)
+    if (k == 3) return true;
+  return false;
+}
+bool j(int a) {
+  if (a == 1) return true;
+  if (a == 2) return true;
+  return false;
+}
+bool j2(int a) {
+  if (a == 1) return true;
+  return false;
+}
+bool k() {
+  auto hit = [](int p) {
+#if 1
+    for (int x = 0; x < p; ++x)
+      if (x == 2) return true;
+#endif
+    return false;
+  };
+  return hit(1);
+}
+int l(double t) { if (t != t || t > 1) return 1; return t == t; }
+X
+  out=$("$BIN" --semantic --checks='-*,bugprone-unused-raii,misc-redundant-expression,cppcoreguidelines-init-variables,cppcoreguidelines-avoid-non-const-global-variables,modernize-use-nullptr,readability-simplify-boolean-expr' "$TMP/quiet.cpp" -- -std=c++17 2>&1 |
+    grep -o '[0-9]*:[0-9]*: warning:' | sed 's/: warning://' | tr '\n' ' ')
+  assert_eq "what stays quiet" "$out" "12:3 13:3 15:3 23:7 30:20 46:22 "
+}
+
+# Lambdas: only one converted to a function pointer (as __invoke) or an operator() of other than two parameters.
+# Expected lines are clang-tidy 23's.
+echo "=== swappable: bugprone-easily-swappable-parameters ==="
+mkdir -p "$TMP/swappable"
+cat > "$TMP/swappable/swappable_a.cpp" <<'END'
+#include <cmath>
+int take(float (*f)(float, float));
+int g(int a) {
+  auto add = [&](int x, int y) { int c = x; c += y; return c; };
+  take([](float y, float x) { return std::atan2(y, x); });
+  take([](float y, float x) { return y + x; });
+  take([](float y, float x) { float r = y; return r; });
+  auto two = [](int x, int y) { return x + y; };
+  auto three = [](int x, int y) { int q = 0; q += x; q -= y; return q; };
+  auto gen = [](auto x, int y, int z) { int q = y; return q; };
+  [a](int x, int y) { int q = x; return q + a; }(1, 2);
+  return add(1, 2);
+}
+void h() { auto f = [](int x, int y) { int q = x; return q; }; }
+auto glob = [](int x, int y) { int q = x; return q; };
+END
+out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "swappable: lines of swappable_a.cpp" "$got" "5:11 6:11 7:11 10:25 "
+cat > "$TMP/swappable/swappable_c.cpp" <<'END'
+void s(int);
+void plain(int from, int to) {}
+void g(int a) {
+  auto f1 = [&](int from, int to) { s(from); if (to) return; };
+  auto f2 = [](int from, int to) {};
+  for (int b = 0; b < a; ++b) { auto use = [&](int from, int to, int at) { if (from) s(to); else s(at + 1); }; use(1,2,3); }
+}
+struct S { void m() { auto f3 = [this](int from, int to) { if (from) return; }; } };
+END
+out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "swappable: lines of swappable_c.cpp" "$got" "2:12 6:48 "
+cat > "$TMP/swappable/swappable_e.cpp" <<'END'
+struct P {};
+void g(int a) {
+  auto f1 = [](int from, int to, P at) {};
+  auto f2 = [](P at, int from, int to) {};
+  auto f3 = [](int from, int to, P at, P b2) {};
+  auto f4 = [](P at, P b2) {};
+  struct F { void operator()(int from, int to) const {} };
+  auto f5 = [](int from, int to, int x, int y) {};
+}
+END
+out=$("$BIN" --semantic --checks='-*,bugprone-easily-swappable-parameters' "$TMP/swappable/swappable_e.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "swappable: lines of swappable_e.cpp" "$got" "3:16 4:22 5:16 5:34 8:16 "
+
+# A constant-like macro of the file's own header is not a system macro.
+# Expected lines are clang-tidy 23's.
+echo "=== bitwise: header macros ==="
+mkdir -p "$TMP/bitwise"
+printf '#define NFC_IO_BYTES (64u << 10)\n' > "$TMP/bitwise/proto.h"
+printf '#include "proto.h"\nbool f(unsigned long n) { return n > NFC_IO_BYTES; }\n' > "$TMP/bitwise/m.cpp"
+out=$("$BIN" --semantic --checks='-*,bugprone-signed-bitwise' "$TMP/bitwise/m.cpp" -- -std=c++17 2>&1) || true
+assert_contains "bitwise: header macro" "$out" "m.cpp:2:38: warning"
+
+# Copies from unmodified sources, one per declaration.
+# Expected lines are clang-tidy 23's.
+echo "=== copyinit: performance-unnecessary-copy-initialization ==="
+mkdir -p "$TMP/copyinit"
+cat > "$TMP/copyinit/copyinit_a.cpp" <<'END'
+#include <string>
+#include <vector>
+using Args = std::vector<std::string>;
+struct B { std::string s; std::string &get(); const std::string &cget() const; std::string &operator[](int); Args v; };
+void use(const std::string &);
+void f1(Args &a) { const std::string url = a[1]; use(url); }
+void f2(Args &a) { std::string u2 = a[1]; use(u2); }
+void f3(Args &a) { std::string u3 = a[1]; use(u3); a[0] = "x"; }
+void f4(Args &a) { std::string u4 = a[1]; use(u4); a.clear(); }
+void f5(B &b) { std::string u5 = b.get(); use(u5); }
+void f6(B &b) { std::string u6 = b[1]; use(u6); }
+void f7(B &b) { std::string u7 = b.v[1]; use(u7); }
+void f8(Args a) { std::string u8 = a[1]; use(u8); }
+void f9() { Args a{"x"}; std::string u9 = a[0]; use(u9); }
+void f10(Args &a) { std::string x1 = a.front(); use(x1); }
+void f11(Args &a) { std::string x2 = a.at(1); use(x2); }
+void f12(Args &a) { std::string x3 = a[1]; std::string x4 = a[2]; use(x3); use(x4); }
+void f13(Args &a, int k) { std::string x5 = a[++k]; use(x5); }
+void f14(std::vector<Args> &a) { std::string x6 = a[1][0]; use(x6); }
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_a.cpp" "$got" "6:38 7:32 13:31 14:38 15:33 16:33 17:33 17:56 18:40 "
+cat > "$TMP/copyinit/copyinit_c.cpp" <<'END'
+#include <string>
+#include <vector>
+using Args = std::vector<std::string>;
+using Shape = std::vector<long>;
+struct U { Shape shape; };
+struct T { U *u_; const Shape &shape() const { return u_->shape; } };
+void use(const std::string &); void use2(const Shape &);
+void f1(Args &a) { std::string action = a[2]; std::size_t k = 3; int n = action == "A" ? 1 : 2; use(a[k]); }
+void f2(const T &a) { const Shape s = a.shape(); use2(s); }
+void f3(T a) { const Shape s = a.shape(); use2(s); }
+void f4(const T &x, const T &i) { const Shape xs = x.shape(), is = i.shape(); use2(xs); use2(is); }
+void f5(const std::string &path) { std::string p = path; use(p); }
+void f6() { std::string now = "x"; std::string arg = now; use(arg); }
+void f7(std::string now) { std::string arg = now; use(arg); now = "y"; }
+void f8(std::string now) { std::string arg = now; arg += "1"; use(arg); }
+std::string g9; void f9() { std::string arg = g9; use(arg); }
+void f10(const std::vector<std::string> &toks, int p) { std::string tk = toks[p]; use(tk); }
+void f11(std::string &r) { std::string c = r; use(c); }
+void f12(std::string *r) { std::string c = *r; use(c); }
+struct M { std::string m; void f() { std::string c = m; use(c); } };
+void f13() { static std::string now; std::string arg = now; use(arg); }
+void f14(Args &a) { std::string x = a[0], y = a[1]; use(x); use(y); }
+void f15(int k) { std::string now = "x"; std::string arg = now; use(arg); std::string arg2 = arg; use(arg2); }
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_c.cpp" "$got" "8:32 9:35 10:28 11:47 12:48 13:48 17:69 18:40 22:33 23:54 23:87 "
+cat > "$TMP/copyinit/copyinit_d.cpp" <<'END'
+#include <string>
+#include <vector>
+struct N { const std::string &str(const char *key) const; const std::string &at(int) const; };
+void use(const std::string &);
+void f1(const N &p) { std::string name = p.str("name"); use(name); }
+void f2(const N *p) { std::string name = p->str("name"); use(name); }
+void f3(const N &p) { std::string name = p.at(1); use(name); }
+void f4(const N *p) { std::string name = p->at(1); use(name); }
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_d.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_d.cpp" "$got" "5:35 6:35 7:35 8:35 "
+cat > "$TMP/copyinit/copyinit_e.cpp" <<'END'
+#include <string>
+#include <vector>
+#include <set>
+#include <map>
+#include <memory>
+struct N { const std::string &str(const char *key) const; std::string kind; };
+std::shared_ptr<N> get(int); const N *Np(int);
+void use(const std::string &);
+void f1(std::set<std::string> &s) { const N &p = *Np(1); std::string name = p.str("name"); s.insert(name); }
+void f2(std::set<std::string> &s) { const N &p = *Np(1); std::string name = p.str("name"); if (p.kind == "a") { s.insert(name); } }
+void f3(std::set<std::string> &s) { for (int i = 0; i < 3; i++) { const N &p = *Np(i); std::string name = p.str("name"); use(name); } }
+void f4() { const N *cn = Np(1); if (cn) { std::string name = cn->str("name"); use(name); } }
+void f5() { const N *cn = Np(1); std::string name = cn->str("name"); use(name); }
+struct L { std::set<std::string> ub; void f(const N &p) { std::string name = p.str("name"); ub.insert(name); } };
+END
+out=$("$BIN" --semantic --checks='-*,performance-unnecessary-copy-initialization' "$TMP/copyinit/copyinit_e.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "copyinit: lines of copyinit_e.cpp" "$got" "14:71 "
+
+# Braced lists that make a temporary are reported at their brace.
+# Expected lines are clang-tidy 23's.
+echo "=== defargs: fuchsia-default-arguments-calls ==="
+mkdir -p "$TMP/defargs"
+cat > "$TMP/defargs/defargs_a.cpp" <<'END'
+#include <string>
+#include <vector>
+#include <string_view>
+#include <utility>
+struct Err { Err(const char *m, int c = 0); };
+struct V { std::vector<int> a; int b; };
+struct W { V x; V y; };
+void take(const std::vector<int> &); void takev(V); void take2(std::vector<int>, std::vector<int>);
+struct Val { std::string s; int k; };
+std::string fc(const char *, const std::vector<std::string> &);
+Val f() { return Val{fc("x", {"a", "1.0"}), 1}; }
+void g() {
+  std::vector<int> indents{0};
+  Err err{""};
+  Err err2("");
+  std::vector<std::pair<std::string_view, int>> h{64};
+  take({1, 2});
+  takev({{1}, 2});
+  take2({1}, {2});
+  W w = {{{1}, 2}, {{3}, 4}};
+  w = {{{1}, 2}, {{3}, 4}};
+  std::vector<V> vs; vs.push_back({{0, 1}, 2});
+  std::string s = std::string(1, '\0');
+  auto def = [](int x, int y = 1) {}; def(1);
+  takev(V{{1}, 2});
+}
+struct Launch { std::vector<int> d; std::string s; };
+END
+out=$("$BIN" --semantic --checks='-*,fuchsia-default-arguments-calls' "$TMP/defargs/defargs_a.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "defargs: lines of defargs_a.cpp" "$got" "11:30 11:31 11:36 13:20 14:7 15:7 16:49 17:8 18:10 19:9 19:14 20:11 20:21 21:9 21:19 22:36 23:19 24:42 25:11 "
+cat > "$TMP/defargs/defargs_b.cpp" <<'END'
+#include <string>
+#include <vector>
+struct F { void operator()(int a, int b = 1) const; };
+void g(F f) { f(1); auto d = [](int x, int y = 1) {}; d(1); }
+struct Err { Err(const char *m, int c = 0); };
+void h() {
+  Err err{""};
+  std::vector<int> indents{0};
+  std::string s = std::string(1, '\0');
+  std::string t = "x";
+}
+struct R { std::vector<int> own; };
+void run(const std::vector<int> &, const std::vector<int> &);
+void i(R &I, int mid) { run({I.own.begin(), I.own.begin() + mid}, {I.own.end() - mid, I.own.end()}); }
+struct FI { std::string n; unsigned long s; };
+void j(std::vector<FI> &files, const char *n) { files.push_back({std::string(n), 1ul}); }
+
+void k() { std::string s2; s2 = std::string(1, 'a'); }
+END
+out=$("$BIN" --semantic --checks='-*,fuchsia-default-arguments-calls' "$TMP/defargs/defargs_b.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "defargs: lines of defargs_b.cpp" "$got" "4:16 4:56 7:7 8:20 9:19 10:19 14:29 14:67 16:66 18:33 "
+
+# Returns and stream operators in template prototypes.
+# Expected lines are clang-tidy 23's.
+echo "=== constproto: misc-const-correctness ==="
+mkdir -p "$TMP/constproto"
+cat > "$TMP/constproto/constproto_h.cpp" <<'END'
+#include <string>
+#include <sstream>
+template <typename F> void e(F reg, std::ostringstream &out) {
+std::string r = reg();
+out << r;
+}
+template <typename F> void f(F reg, std::ostringstream &out) {
+long c = reg(); long d = 3;
+out << c << d;
+}
+int main() { std::ostringstream o; e([]{ return std::string(); }, o); f([]{return 1;}, o); }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_h.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_h.cpp" "$got" "4:1 8:1 8:17 "
+cat > "$TMP/constproto/constproto_l.cpp" <<'END'
+#include <sstream>
+#include <string>
+template <typename F> auto e1(F reg, std::ostringstream &out) { long d = 3; reg(); out << d; }
+template <typename F> auto e2(F reg, std::ostringstream &out) { long d = reg(); out << d; }
+template <typename F> auto e3(F reg, std::ostringstream &out) { std::string r = "a"; out << r; }
+template <typename F> auto e4(F reg, std::ostringstream &out) { long c = 1; long d = 3; out << c << d; }
+template <typename F> auto e5(F reg, std::ostringstream &out) { long d = 3; out << d << reg(); }
+template <typename F> auto e6(F reg, std::ostringstream &out) { long d = 3; out << d; return reg(); }
+int main() { std::ostringstream o; auto f = []{return 1;}; e1(f,o); e2(f,o); e3(f,o); e4(f,o); e5(f,o); e6(f,o); }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_l.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_l.cpp" "$got" "3:65 4:65 5:65 6:65 6:77 7:65 8:65 9:36 "
+cat > "$TMP/constproto/constproto_d.cpp" <<'END'
+long g();
+template <typename F> int e1(F &&reg) { long c = 1; return c; }
+template <typename F> int e2(F reg) { long c = 1; return c; }
+template <typename F> long e3(F &&reg) { long c = 1; return c; }
+template <typename F> void e4(F &&reg) { long c = 1; }
+template <typename F> void e5(F &&reg) { long c = 1; reg(); }
+template <typename F> int e6(long av) { long c = av; return c; }
+int f7(long av) { long c = av; return c; }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_d.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_d.cpp" "$got" "2:41 3:39 4:42 5:42 6:42 7:41 8:19 "
+cat > "$TMP/constproto/constproto_e.cpp" <<'END'
+void v(long); long g(); struct S { long m; S(long); };
+template <typename F> void e1(F reg, long av) { long c = av; long y = c; (void)y; }
+template <typename F> void e2(F reg, long av) { long c = av; long x; x = c; }
+template <typename F> void e3(F reg, long av) { long c = av; v(c); }
+template <typename F> void e4(F reg, long av) { long c = av; if (c) v(1); }
+template <typename F> void e5(F reg, long av) { long c = av; v(c + 1); }
+template <typename F> void e6(F reg, long av) { long c = av; long a[2] = {c, 1}; }
+template <typename F> void e9(F reg, long av) { long c = av; while (c > 0) break; }
+template <typename F> void e10(F reg, long av) { long c = av; switch (c) { default: break; } }
+template <typename F> void e11(F reg, long av) { long c = av; for (long i = c; i < 2; ++i) {} }
+template <typename F> void e12(F reg, long av) { long c = av; long y = c ? c : 1; }
+template <typename F> void e13(F reg, long av) { long c = av; auto y = c; }
+template <typename F> void e14(F reg, long av) { long c = av; v(static_cast<int>(c)); }
+template <typename F> void e15(F reg, long av) { long c = av; int *p = new int[c]; delete[] p; }
+template <typename F> void e16(F reg, long av) { long c = av; throw c; }
+template <typename F> void e17(F reg, long av) { long c = av; int a[4]; a[c] = 1; }
+template <typename F> void e18(F reg, long av) { long c = av; long y = -c; y = c, v(y); }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_e.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_e.cpp" "$got" "2:49 2:62 3:49 4:49 5:49 6:49 7:49 7:62 8:49 9:50 10:50 11:50 11:63 12:50 12:63 13:50 14:50 14:63 15:50 16:50 17:50 "
+cat > "$TMP/constproto/constproto_c.cpp" <<'END'
+long g();
+template <typename F> void e1(F reg, long av) { long c = av; }
+template <typename F> void e2(F reg) { long c = g(); }
+template <typename F> void e3(F reg) { long c = 1; }
+template <typename F> void e4(F reg) { long c = g(); reg(c); }
+template <typename F> void e5(F reg) { int c = 1; reg(); (void)c; }
+void e6(long av) { long c = av; }
+END
+out=$("$BIN" --semantic --checks='-*,misc-const-correctness' "$TMP/constproto/constproto_c.cpp" -- -std=c++17 2>&1) || true
+got=$(sed -n 's/^.*\.cpp:\([0-9]*:[0-9]*\): warning:.*$/\1/p' <<<"$out" | sort -u -t: -k1,1n -k2,2n | tr '\n' ' ')
+assert_eq "constproto: lines of constproto_c.cpp" "$got" "2:49 3:40 4:40 6:40 7:20 "

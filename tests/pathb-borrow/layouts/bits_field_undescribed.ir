@@ -1,0 +1,6 @@
+(ir-module "semantic" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Few") 4 4 (field "a" 0 (bits 0 3)) (field "b" 0 (bits 5 6)))
+(function "test" (ret int) (params)
+(slot "s" (struct "Few") 4 4)
+(decl $"s" val) (bfstore unsigned_int 4 $"s" 3 2 (const unsigned_int 1)) (return (const int 0))
+)

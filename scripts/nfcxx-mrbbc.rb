@@ -40,13 +40,22 @@ module NfcxxMrbbc
   # bytes were allocated instead of 300; gc_first: N, none before N MiB were allocated instead of 16 (for a helper that mostly
   # ends before it would need one: the memory goes with the process); gc_max: N, one after N MiB at the latest; small_values: true, values of 4 bytes where the runtime has them;
   # map_reads: true, a large file read whole is mapped into memory (for a helper whose inputs do not change while it runs).
+  # threads: true, a runtime with worker threads (ThreadRactor, docs/notes/mrbbc-thread-ractor.md), which has 8-byte values on x86-64 Linux
+  # (small_values then says nothing there); elsewhere the helper is built without them and its ThreadRactor.new raises.
+  # natives: NAME, the module functions that C does: NAME.c, linked in, and NAME.natives, its --module-natives table.
+  # float_inline: false, no Float fast paths and no Floats held unboxed (--no-flt-inline): for a helper that computes with
+  # Integers, whose code then tests for no Float; a Float it does meet goes the runtime's way.
+  # type_flow: SCOPE, mrbbc's whole-program type flow for the classes under SCOPE (--type-flow-in). With natives, their C
+  # functions must only read their arguments and write their result: they call no method and touch no instance variable.
+  # threads: true, the runtime with worker threads and the lowering's --thread-state (docs/notes/mrbbc-thread-ractor.md), where
+  # the build allows it (NfcxxMrbbcBuild.threads?): the helper has ThreadRactor.
   # (a class, not a keyword_init Struct: the compiled helpers that choose another helper load this file, and mrbbc lowers the
   # class)
   class Helper
-    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads
+    attr_reader :name, :var, :build, :stale, :status, :script, :gc_growth, :gc_first, :gc_max, :small_values, :map_reads, :natives, :type_flow, :float_inline, :threads
 
     def initialize(name:, var:, build:, stale:, status:, script: nil, gc_growth: nil, gc_first: nil, gc_max: nil, small_values: false,
-                   map_reads: false)
+                   map_reads: false, natives: nil, type_flow: nil, float_inline: true, threads: false)
       @name = name
       @var = var
       @build = build
@@ -58,6 +67,10 @@ module NfcxxMrbbc
       @gc_max = gc_max
       @small_values = small_values
       @map_reads = map_reads
+      @natives = natives
+      @type_flow = type_flow
+      @float_inline = float_inline
+      @threads = threads
     end
   end
 
@@ -107,7 +120,7 @@ module NfcxxMrbbc
     # scripts/pathb-ir-flat.rb, the IR passes scripts/pathb-cc.rb runs on every Path B unit, whatever its size
     # (docs/notes/pathb-ir-flat.md); what it does not take (status 3) goes to pathb-ir-opt
     Helper.new(name: "pathb-ir-flat", var: "NFCXX_PATHB_IR_FLAT_BACKEND", build: %w[scripts/pathb-ir-flat.rb], stale: [],
-               status: false, script: "pathb-ir-flat.rb", gc_growth: 50, small_values: true),
+               status: false, script: "pathb-ir-flat.rb", gc_growth: 50, small_values: true, threads: true),
     # scripts/pathb-ir-opt.rb, the same passes and more on nested Arrays: pathb-cc.rb runs the executable for an IR of up to NFCXX_IR_OPT_MRBBC_MAX bytes (default 2.5 MiB; docs/notes/mrbbc-pathb-speed.md: faster than CRuby there,
     # startup included, and slower, with a much larger heap, on a real library's units)
     Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
@@ -125,14 +138,14 @@ module NfcxxMrbbc
                          scripts/nfcxx-depmode.rb scripts/nfcxx-mrbbc.rb scripts/pathb-options.rb scripts/nfcxx-gcc-plan.rb scripts/nfcxx-gcc-plan-main.rb],
                stale: [], status: true, script: "nfcxx-gcc-plan.rb"),
     Helper.new(name: "nfcxx-pathb", var: "NFCXX_PATHB_PLAN_BACKEND",
-               build: %w[scripts/driver-state.rb scripts/nfcxx-objname.rb scripts/nfcxx-isa-macros.rb scripts/nfcxx-mrbbc.rb
+               build: %w[scripts/driver-state.rb scripts/host-sys.rb scripts/nfcxx-objname.rb scripts/nfcxx-isa-macros.rb scripts/nfcxx-mrbbc.rb
                          scripts/pathb-static.rb scripts/pathb-options.rb scripts/nfcxx-pathb.rb scripts/nfcxx-pathb-main.rb], stale: [], status: true, script: "nfcxx-pathb.rb"),
     Helper.new(name: "nfcxx-run", var: "NFCXX_RUN_BACKEND", build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-run.rb],
                stale: [], status: false, script: "nfcxx-run.rb"),
     Helper.new(name: "pathb-cc", var: "NFCXX_PATHB_CC_BACKEND",
-               build: %w[scripts/host-sys.rb scripts/nfcxx-mrbbc.rb scripts/pathb-vec-helpers.rb scripts/pathb-cc.rb], stale: [],
+               build: %w[scripts/host-sys.rb scripts/nfcxx-mrbbc.rb scripts/pathb-vec-helpers.rb scripts/pathb-rv32.rb scripts/pathb-cc.rb], stale: [],
                status: false, script: "pathb-cc.rb"),
-    Helper.new(name: "pathb-dump", var: "NFCXX_PATHB_DUMP_BACKEND", build: %w[scripts/host-sys.rb scripts/pathb-dump.rb],
+    Helper.new(name: "pathb-dump", var: "NFCXX_PATHB_DUMP_BACKEND", build: %w[scripts/host-sys.rb scripts/pathb-rv32.rb scripts/pathb-dump.rb],
                stale: [], status: false, script: "pathb-dump.rb"),
     Helper.new(name: "gcc-cc", var: "NFCXX_GCC_CC_BACKEND", build: %w[scripts/gcc-cc.rb], stale: [], status: false,
                script: "gcc-cc.rb"),
@@ -168,7 +181,9 @@ module NfcxxMrbbc
                         pathb-ssa-structurize llvm-to-pathb sycl-rewrite cpp-feature-checklist cpp-feature-report
                         driver-options response-file pathb-c-emit].map do |name|
     Helper.new(name: name, var: "NFCXX_#{name.upcase.tr('-', '_')}_BACKEND", build: ["scripts/#{name}.rb"], stale: [],
-               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 384 : nil)
+               status: false, script: "#{name}.rb", gc_max: name == "pathb-borrowck" ? 384 : nil,
+               # a kernel of a few MB of IR is emitted before a collection would be needed
+               gc_first: name == "pathb-spirv-emit" ? 384 : nil)
   end + [
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),
@@ -177,7 +192,11 @@ module NfcxxMrbbc
   # Those of them that the driver runs through scripts/mrb.rb, which --all builds with its helpers: -fborrowck's checker.
   DRIVER_SCRIPTS = %w[pathb-borrowck].freeze
 
-  # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all or MRB_SCRIPT_LIST
+  # The linker of a link that names none (scripts/nfcxx-default-ld.rb), which --all builds too: it is one of
+  # OPT_IN_SCRIPT_LIST, and without its native build such a link is the system linker's.
+  DEFAULT_LINKER = "nfld"
+
+  # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all (but DEFAULT_LINKER) or MRB_SCRIPT_LIST
   # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
   OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
@@ -187,9 +206,10 @@ module NfcxxMrbbc
                          scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb scripts/monomir-asm.rb
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb", gc_first: 128),
-    # the linker (docs/notes/nfld.md), which scripts/nfld-bin/ld runs when the build is fresh
-    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-main.rb], stale: [], status: true,
-               script: "nfld.rb", gc_first: 256, map_reads: true),
+    # the linker (docs/notes/nfld.md), which scripts/nfld-launch.sh runs when the build is fresh (--all builds it: DEFAULT_LINKER)
+    Helper.new(name: "nfld", var: "NFCXX_NFLD_BACKEND", build: %w[scripts/parallel_map.rb scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-gdb-index.rb scripts/nfld-elf32.rb scripts/nfld-main.rb], stale: [], status: true,
+               script: "nfld.rb", gc_first: 256, map_reads: true,
+               natives: "scripts/nfld-codec", type_flow: "Nfld", float_inline: false, threads: true),
   ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze

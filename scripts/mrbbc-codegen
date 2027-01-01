@@ -13,7 +13,7 @@ exe=${QBE:-$root/build/pathb-cg/pathb-cg}
 # whether the executable is there and no source is newer
 fresh() {
   [ -f "$exe" ] || return 1
-  for src in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h; do
+  for src in "$root"/tools/pathb-cg/*.cpp "$root"/tools/pathb-cg/*.h "$root"/tools/qbe-as/*.cpp "$root"/tools/qbe-as/*.h; do
     [ "$src" -nt "$exe" ] && return 1
   done
   return 0
@@ -24,4 +24,14 @@ elif ! fresh; then
   CXX=c++ "${RUBY:-ruby}" "$root/scripts/pathb-cg.rb" --quiet >&2 || exit 1
 fi
 [ "${1:-}" = --check ] && exit 0
-exec "$exe" "$@"
+# MRBBC_CODEGEN_FLAGS: the options of the code generator that come before the caller's. Unset, they are -V -Yd: loops
+# are vectorized (docs/notes/pathb-cg.md), which is what the chunks of mrbbc's VEC_LOOPS are written for, with SSE2 or,
+# where a loop gains from vectors of 32 bytes, with AVX2 behind a test of what the runtime found the processor to have
+# (__pathb_avx2 in mrbrt.c; x86-64 ELF. With -t rv64: the V extension where __pathb_rvv says so. With -t arm64, -V is Advanced SIMD and -Yd nothing). Set to nothing for none, to -V for SSE2 alone, or to
+# "-V -Y" for AVX2 without the test. (The caches of the native builds do not key on it.) Another code generator (QBE=)
+# gets none.
+if [ -n "${QBE:-}" ]; then
+  exec "$exe" "$@"
+fi
+# shellcheck disable=SC2086
+exec "$exe" ${MRBBC_CODEGEN_FLAGS--V -Yd} "$@"

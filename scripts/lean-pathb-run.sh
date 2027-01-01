@@ -62,7 +62,7 @@ fi
 if [ "${LEANPATHB_SKIP_LAKE:-0}" != 1 ]; then
   (cd "$root/lean" && lake build LeanPathB >/dev/null)
 fi
-lean_path="$root/lean/.lake/build/lib"
+lean_path="$root/lean/.lake/build/lib/lean"
 
 # Typecheck the source (including all proofs/theorems) and export ENTRY_DECL.
 cat "$src_file" > "$work/Run.lean"
@@ -74,37 +74,60 @@ if ! grep -q '^import LeanPathB' "$work/Run.lean"; then
   sed -i '1i import LeanPathB' "$work/Run.lean"
 fi
 
+# The exporter's shared library needs those of the modules it imports (the proved lowering, lean/PathBProved), which
+# are beside it: the dynamic linker finds them by name.
+# (Lake builds one library per precompiled module, in lib/lean, and one for PathBProved, in lib: in import order.)
 dynlib_flag=()
-if [ -f "$lean_path/libLeanPathB-Export-1.so" ]; then
-  dynlib_flag=(--load-dynlib="$lean_path/libLeanPathB-Export-1.so")
-fi
+lake_lib="$root/lean/.lake/build/lib"
+for lib in "$lake_lib/libnfcxx__lean_PathBProved.so" "$lean_path/nfcxx__lean_LeanPathB_Compat.so" \
+    "$lean_path/nfcxx__lean_LeanPathB_Proved.so" "$lean_path/nfcxx__lean_LeanPathB_Export.so"; do
+  if [ -f "$lib" ]; then dynlib_flag+=(--load-dynlib="$lib"); fi
+done
 # Lean reports its errors on stdout (a refusal of the exporter among them): show them when it fails.
-if ! LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
+if ! LD_LIBRARY_PATH="$lake_lib:$lean_path${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
   cat "$work/lean.log" >&2
   exit 1
 fi
 
+# The built tools are kept between runs, each under a name that carries a hash of what it was built from (the
+# sources, the headers they include, and the flags): two checkouts with different sources, or one checkout switched
+# to another branch, never pick up each other's objects. (They used to be keyed by modification time alone, so a
+# runtime built from another worktree was used whenever it was the newer file.)
 cache="${TMPDIR:-/tmp}/lean-pathb-cache-$(id -u)"
 mkdir -p "$cache"
-lower_bin="$cache/lean_lower"
-if [ ! -x "$lower_bin" ] || [ "$root/tools/lean/lean_lower.cpp" -nt "$lower_bin" ] || [ "$root/tools/lean/lean_lower_main.cpp" -nt "$lower_bin" ]; then
-  c++ -std=c++17 -O2 -o "$lower_bin.tmp.$$" "$root/tools/lean/lean_lower.cpp" "$root/tools/lean/lean_lower_main.cpp"
+# cache_key FLAGS FILE...: a hash of the flags and of the files' contents.
+cache_key() {
+  local flags=$1; shift
+  if command -v sha256sum >/dev/null 2>&1; then { printf '%s\n' "$flags"; cat "$@"; } | sha256sum | cut -c1-16
+  elif command -v shasum >/dev/null 2>&1; then { printf '%s\n' "$flags"; cat "$@"; } | shasum -a 256 | cut -c1-16
+  else { printf '%s\n' "$flags"; cat "$@"; } | cksum | tr ' ' '-'
+  fi
+}
+rt="$root/tests/lean-pathb/runtime"
+cc_id=$(cc --version 2>/dev/null | head -n 1 || true)
+cxx_id=$(c++ --version 2>/dev/null | head -n 1 || true)
+lower_flags="-std=c++17 -O2"
+lower_bin="$cache/lean_lower.$(cache_key "$cxx_id $lower_flags" "$root"/tools/lean/lean_lower*.cpp "$root"/tools/lean/*.hpp)"
+if [ ! -x "$lower_bin" ]; then
+  c++ $lower_flags -o "$lower_bin.tmp.$$" "$root/tools/lean/lean_lower.cpp" "$root/tools/lean/lean_lower_main.cpp"
   mv -f "$lower_bin.tmp.$$" "$lower_bin"
 fi
 gmp_cflags=""; gmp_ld=""
-gmp_tag="nogmp"
 if [ "${LEANPATHB_GMP:-1}" != 0 ] && echo '#include <gmp.h>
 int main(void){return 0;}' | cc -E - -o /dev/null 2>/dev/null; then
-  gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"; gmp_tag="gmp"
+  gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"
 fi
-leanrt_obj="$cache/leanrt.$gmp_tag.o"
-driver_obj="$cache/driver.$gmp_tag.o"
-if [ ! -f "$leanrt_obj" ] || [ "$root/tests/lean-pathb/runtime/leanrt.c" -nt "$leanrt_obj" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$leanrt_obj" ]; then
-  cc -std=c99 -O2 $gmp_cflags -c -o "$leanrt_obj.tmp.$$" "$root/tests/lean-pathb/runtime/leanrt.c"
+leanrt_flags="-std=c99 -O2 $gmp_cflags"
+leanrt_key=$(cache_key "$cc_id $leanrt_flags" "$rt/leanrt.c" "$rt/leanrt.h" "$root/tools/common/nfc_rc.h")
+leanrt_obj="$cache/leanrt.$leanrt_key.o"
+driver_flags="-std=c99 -O2 -pthread $gmp_cflags"
+driver_obj="$cache/driver.$(cache_key "$cc_id $driver_flags" "$rt/driver.c" "$rt/leanrt.h").o"
+if [ ! -f "$leanrt_obj" ]; then
+  cc $leanrt_flags -c -o "$leanrt_obj.tmp.$$" "$rt/leanrt.c"
   mv -f "$leanrt_obj.tmp.$$" "$leanrt_obj"
 fi
-if [ ! -f "$driver_obj" ] || [ "$root/tests/lean-pathb/runtime/driver.c" -nt "$driver_obj" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$driver_obj" ]; then
-  cc -std=c99 -O2 -pthread $gmp_cflags -c -o "$driver_obj.tmp.$$" "$root/tests/lean-pathb/runtime/driver.c"
+if [ ! -f "$driver_obj" ]; then
+  cc $driver_flags -c -o "$driver_obj.tmp.$$" "$rt/driver.c"
   mv -f "$driver_obj.tmp.$$" "$driver_obj"
 fi
 
@@ -195,9 +218,9 @@ fi
 if [ -n "$out_lib" ]; then
   # The runtime as position-independent code; -Bsymbolic binds the module's calls to its own runtime, which the
   # QBE assembly (direct calls and RIP-relative data) needs in a shared object.
-  leanrt_pic="$cache/leanrt.$gmp_tag.pic.o"
-  if [ ! -f "$leanrt_pic" ] || [ "$root/tests/lean-pathb/runtime/leanrt.c" -nt "$leanrt_pic" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$leanrt_pic" ]; then
-    cc -std=c99 -O2 -fPIC $gmp_cflags -c -o "$leanrt_pic.tmp.$$" "$root/tests/lean-pathb/runtime/leanrt.c"
+  leanrt_pic="$cache/leanrt.$leanrt_key.pic.o"
+  if [ ! -f "$leanrt_pic" ]; then
+    cc $leanrt_flags -fPIC -c -o "$leanrt_pic.tmp.$$" "$rt/leanrt.c"
     mv -f "$leanrt_pic.tmp.$$" "$leanrt_pic"
   fi
   cc -shared -fPIC -Wl,-Bsymbolic -o "$work/out.so" "$work/out.s" "$leanrt_pic" $gmp_ld -ldl -pthread -lm

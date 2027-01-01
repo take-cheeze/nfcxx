@@ -7,6 +7,7 @@
 #   bundle exec ruby tests/bc2cpp/mrbbc_prelude.rb [NAME...]
 #
 # With names, only those programs. MRBBC_PRELUDE_JOBS: how many run at a time (the processors' number by default).
+# MRBBC_PRELUDE_SHARD=I/N: only every Nth program, from the Ith (CI runs the shards on machines of their own).
 # The programs are emitted by the native build of scripts/pathb-qbe-emit.rb where there is a fresh one
 # (scripts/setup-mrbbc-scripts.rb): under Ruby that step is most of the time of the test's hundreds of builds.
 # MRBBC_PRELUDE_NATIVE=1: it is an error when there is none.
@@ -31,9 +32,15 @@ def check(program, dir)
 
   # `# with: FILE`: another source of the runtime's directory after the prelude
   with = File.read(program).scan(/^# with: (\S+)$/).flatten.map { |file| File.join(File.dirname(PRELUDE), file) }
+  # `# no-const-final`: a program that reassigns or removes a constant (mrbbc_lower's --no-const-final)
+  const_final = !File.read(program).include?("\n# no-const-final\n")
+  # `# allow-core-redef`: a program that defines a core class's method again, which the closed world otherwise refuses
+  # (mrbbc_lower's --allow-core-redef)
+  allow_core_redef = File.read(program).include?("\n# allow-core-redef\n")
   %w[8 4].product([nil, '1']).each do |value, threshold|
     exe = File.join(dir, "#{name}-#{value}")
-    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER) unless File.exist?(exe)
+    ScriptWorldMrbbcBuild.build(sources: [PRELUDE, *with, program], output: exe, value: value, emitter: EMITTER, const_final: const_final,
+                               allow_core_redef: allow_core_redef) unless File.exist?(exe)
     out, err, st = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold, 'MRBBC_TEST_RUBY' => RbConfig.ruby }, exe)
     raise "layout=#{value} GC=#{threshold.inspect}:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected
   end.size
@@ -43,6 +50,12 @@ programs = Dir[File.join(ROOT, 'tests/mrbbc/prelude/*.rb')].sort
 programs.select! { |f| ARGV.include?(File.basename(f, '.rb')) } unless ARGV.empty?
 missing = ARGV - programs.map { |f| File.basename(f, '.rb') }
 abort "no such program: #{missing.join(', ')}" unless missing.empty?
+if (shard = ENV['MRBBC_PRELUDE_SHARD'])
+  index, count = shard.match(%r{\A(\d+)/(\d+)\z})&.captures&.map(&:to_i)
+  abort "MRBBC_PRELUDE_SHARD=#{shard}: want I/N with 1 <= I <= N" unless index && index.between?(1, count)
+  programs = programs.each_slice(count).filter_map { |slice| slice[index - 1] }
+  abort "MRBBC_PRELUDE_SHARD=#{shard}: no program" if programs.empty?
+end
 checks = 0
 failed = []
 Dir.mktmpdir('mrbbc-prelude') do |dir|

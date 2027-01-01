@@ -117,19 +117,6 @@ std::vector<std::string> callees_in(const Node *form, const std::function<bool(c
   return out;
 }
 
-// Raises Refused when a call cycle is reachable from name (PTX has no recursion in our lowering).
-void check_recursion(const std::string &name, const OrderedMap<std::vector<std::string>> &callees,
-                     std::map<std::string, int> &state) {
-  constexpr int kOpen = 1, kDone = 2;
-  auto it = state.find(name);
-  if (it != state.end() && it->second == kDone) return;
-  if (it != state.end() && it->second == kOpen) throw Refused("recursive call of " + name);
-  state[name] = kOpen;
-  if (const std::vector<std::string> *cs = callees.find(name)) {
-    for (const std::string &c : *cs) check_recursion(c, callees, state);
-  }
-  state[name] = kDone;
-}
 
 struct GlobalRec {
   i128 size = 0;
@@ -142,6 +129,11 @@ struct ConstRec {
   std::string lit;
   i128 align = 0;
   std::optional<i128> count;   // an array's element count; a scalar has none
+};
+
+struct PtrInitRec {
+  PtrInit init;
+  i128 align = 0, size = 0;
 };
 
 struct ByteInitRec {
@@ -170,6 +162,7 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
   OrderedMap<bool> externs;
   OrderedMap<std::string> strings;            // name => bytes
   OrderedMap<ByteInitRec> byte_inits;
+  OrderedMap<PtrInitRec> ptr_inits;
 
   for (const Node &f : forms) {
     std::optional<std::string> h = head_of(&f);
@@ -252,6 +245,10 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
       // (a zero static is block-shared memory, and shared memory has no initializer), so its bytes are a read-only .const:
       // a store to it is rejected by ptxas rather than corrupting other blocks. A global one is a writable .global with
       // its bytes as the initializer, so each program sees one object with the initial values.
+      if (auto pt = ptr_table_init(init, name, size)) {   // addresses of data: see module_decls.cpp
+        ptr_inits[name] = PtrInitRec{std::move(*pt), align, size};
+        continue;
+      }
       std::optional<ByteInit> binit = byte_const_init(init, name, size);
       if (binit && linkage && *linkage == "static") {
         consts[name] = ConstRec{"b8", binit->body, align, binit->size};
@@ -263,11 +260,18 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
       }
       // a zero initializer: the zero form, or explicit zero scalars covering the object (all zero data is zero)
       bool zero_form = init && len(init) == 2 && head_is(at(init, 1), "zero");
-      if (!(zero_form || all_zero_init(init, size))) {
+      // (an object with no data member, an operator's function object, has an initializer with nothing in it)
+      const bool empty_init = init && len(init) == 1;
+      if (!(zero_form || all_zero_init(init, size) || empty_init)) {
         throw Refused("global " + name + ": only zero initializers are lowered");
       }
       if (zero_form && !(as_int(at(at(init, 1), 1)) == 0 && as_int(at(at(init, 1), 2)) == size)) {
         throw Refused("global " + name + ": partial zero initializer");
+      }
+      // (explicit zero initializers: a constant, not __shared__; see module_decls.cpp)
+      if (!zero_form && ((linkage && *linkage == "static") || ((linkage && *linkage == "weak") && name.rfind("_ZZ", 0) == 0))) {
+        consts[name] = ConstRec{"b8", std::string(), align, size};
+        continue;
       }
       if ((linkage && *linkage == "static") || ((linkage && *linkage == "weak") && name.rfind("_ZZ", 0) == 0)) {
         shared[name] = {size, align};
@@ -353,8 +357,6 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
       }
     }
   }
-  std::map<std::string, int> state;
-  for (const FnRec &fn : live_fns) check_recursion(fn.name, callees, state);
 
   for (const auto &entry : byte_inits.items()) {
     const ByteInitRec &bi = entry.second;
@@ -367,6 +369,16 @@ std::string plan_module(const std::string &src, const std::string &sm, const std
                     " bytes, the global is " + i128_text(bi.size));
     }
     consts[entry.first] = ConstRec{"u8", "{" + join_ints(bytes) + "}", bi.align, bi.size};
+  }
+
+  for (const auto &entry : ptr_inits.items()) {
+    const std::string &name = entry.first;
+    const std::string body = ptr_table_body(entry.second.init, [&](const std::string &sym) {
+      if (strings.has(sym)) return ptx_sym(kStringPrefix + sym);
+      if (consts.has(sym) || globals.has(sym)) return ptx_sym(sym);
+      throw Refused("global " + name + ": it holds the address of " + sym + ", which is not a constant or a global of this module");
+    });
+    consts[name] = ConstRec{"u64", body, 8, entry.second.size / 8};
   }
 
   // The module text. The dynamic shared extern and the vprintf extern depend on what the functions use, which is known

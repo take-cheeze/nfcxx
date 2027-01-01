@@ -1,0 +1,1 @@
+- nfcast-cmake: installed programs and libraries have `INSTALL_RPATH`, not the build tree's library directories.

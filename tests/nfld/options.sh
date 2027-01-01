@@ -73,6 +73,22 @@ for first in sys new; do
   gcc -o veruse2 veruse.o -Lv -lv -Wl,-rpath,'$ORIGIN/v' && says "a new program" "1001 1001" ./veruse2
 done
 says "the versions' names" "calc@@LIB_2 calc@LIB_1 helper_a@@LIB_1" sh -c "nm -D --defined-only --with-symbol-versions v/libv.so | grep -v ' A ' | sed 's/.* //' | sort | tr '\n' ' ' | sed 's/ \$//'"
+# A library's names are looked up in its own table by the native build and listed by Ruby (SharedFile#find): the same
+# bytes for a name with its version, which is not the default one, and with a library that has no such table (--hash-style=sysv)
+cat > verold.c <<'END'
+#include <stdio.h>
+__asm__(".symver calc_first, calc@LIB_1");
+int calc_first(int), calc(int), helper_a(int); int main(void) { printf("%d %d %d\n", calc_first(1), calc(1), helper_a(1)); return 0; }
+END
+gcc -c verold.c || bad "compile verold.c"
+gcc "${nfld[@]}" -o verold verold.o -Lv -lv -Wl,-rpath,'$ORIGIN/v' && says "a name with a version that is not the default" "2 1001 1001" ./verold
+same_bytes verold.o -Lv -lv
+says "--trace-symbol, a library's" "1" sh -c "gcc ${nfld[*]} -o verold verold.o -Lv -lv -Wl,-y,calc | grep -c 'libv.so: symbol calc'"
+[ -z "$native" ] || says "--trace-symbol, a library's, by the native build" "1" sh -c "NFCXX_NFLD_BACKEND=mrbbc gcc ${nfld[*]} -o verold verold.o -Lv -lv -Wl,-y,calc | grep -c 'libv.so: symbol calc'"
+gcc -shared -Wl,--hash-style=sysv -Wl,-soname,libsysv.so -Wl,--version-script=ver2.map -o v/libsysv.so ver2.o || bad "libsysv.so"
+says "a library without .gnu.hash" "" sh -c "readelf -SW v/libsysv.so | grep -o '\.gnu\.hash'"
+gcc "${nfld[@]}" -o versysv verold.o v/libsysv.so -Wl,-rpath,'$ORIGIN/v' && says "a library without .gnu.hash: run" "2 1001 1001" ./versysv
+same_bytes verold.o v/libsysv.so
 says "readelf's warnings about versions" "" sh -c 'readelf -aW v/libv.so 2>&1 > /dev/null'
 echo '{ calc; local: *; };' > anon.map
 gcc "${nfld[@]}" -shared -Wl,--version-script=anon.map -o anon.so ver1.o && says "a version script with no version" "calc" sh -c "nm -D --defined-only anon.so | sed 's/.* //'"
@@ -128,6 +144,12 @@ gcc "${nfld[@]}" -o id1 t-id.c -Wl,--build-id=sha1; gcc "${nfld[@]}" -o id2 t-id
 # (an old readelf warns of a build ID as short as the 4 bytes below)
 id() { readelf -nW "$1" 2> /dev/null | sed -n 's/.*Build ID: //p'; }
 if [ "$(id id1 | wc -c)" = 41 ] && [ "$(id id1)" = "$(id id2)" ] && [ "$(id id1)" != "$(id id3)" ]; then ok; else bad "--build-id: $(id id1) $(id id2) $(id id3)"; fi
+# no hash named: checksums of the slices, as many bytes, another ID than the named hash's; one byte of the output changes it
+gcc "${nfld[@]}" -o id6 t-id.c -Wl,--build-id; gcc "${nfld[@]}" -o id7 t-id.c -Wl,--build-id; gcc "${nfld[@]}" -DX -g -o id8 t-id.c -Wl,--build-id
+gcc "${nfld[@]}" -o id9 t-id.c -Wl,--build-id=fast
+if [ "$(id id6 | wc -c)" = 41 ] && [ "$(id id6)" = "$(id id7)" ] && [ "$(id id6)" != "$(id id8)" ] && [ "$(id id6)" != "$(id id1)" ] &&
+   [ "$(id id9 | wc -c)" = 17 ]; then ok
+else bad "--build-id with no hash named: $(id id6) $(id id7) $(id id8) $(id id1) $(id id9)"; fi
 gcc "${nfld[@]}" -o id4 t-id.c -Wl,--build-id=0xdeadbeef && says "--build-id=0x" "deadbeef" id id4
 gcc "${nfld[@]}" -o id5 t-id.c -Wl,--build-id=none && says "--build-id=none" "" id id5
 for style in sysv gnu both; do
@@ -191,6 +213,19 @@ for o in many mixed; do
     "$repo/build/mrbbc-scripts/nfld" -o four $o.o --build-id --threads=4; if cmp one four; then ok; else bad "$o: the native build's processes write other bytes"; fi
   fi
 done
+# Sections that the native build copies, relocates and sums a run at a time (write_mapped): the build ID is CRuby's, whose
+# sums are of the slice at once, with one process and with several
+printf '.globl _start\n.text\n_start: ret\n' | as -o run0.o
+for i in 1 2 3 4 5 6 7 8 9; do
+  printf '.section .debug_runs,"",@progbits\n.rept %d\n.quad _start + %d\n.byte %d\n.endr\n' $((9000 * i)) $i $i | as -o run$i.o
+done
+ruby "$repo/scripts/nfld.rb" -o runs1 run?.o --build-id --threads=1
+if [ -n "$native" ]; then
+  for t in 1 4; do
+    "$repo/build/mrbbc-scripts/nfld" -o runs2 run?.o --build-id --threads=$t; if cmp runs1 runs2; then ok; else bad "runs: the native build's sums ($t)"; fi
+  done
+  "$repo/build/mrbbc-scripts/nfld" -o runs2 run?.o --build-id --no-mmap-output-file; if cmp runs1 runs2; then ok; else bad "runs: the native build's sums (not mapped)"; fi
+fi
 says "the relocations of a split section" "same" ruby -e 'at = ->(f) { `nm #{f}`[/^(\h+) T _start/, 1].hex }
 want = [at.("four") + 1, at.("four") + 2].pack("Q<V") * 200000
 s = File.binread("four"); puts s.include?(want) ? "same" : "other"'
@@ -371,6 +406,9 @@ says "an object of more than 65279 sections" 42 sh -c "ruby '$repo/scripts/nfld.
 says "... with --gc-sections" 42 sh -c "ruby '$repo/scripts/nfld.rb' --gc-sections -u _start -o new many.o && ./new; echo \$?"
 leaves "-r: more than 65279 sections" -r many.o
 
+# an interrupted deflate of CRuby's zlib is made again, also where closing its stream is an error (zlib before 1.3)
+says "an interrupted deflate" "codec retry: ok" ruby "$here/codec_retry.rb"
+
 # debug sections compressed with zstd (when the compiler and assembler make them)
 if command -v zstd > /dev/null; then
   says "the zstd decompressor" "zstd: 119 round trips, 0 bad" ruby "$here/zstd.rb"
@@ -411,6 +449,129 @@ gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -o new relr.o
 says "pack-relative-relocs: .relr.dyn when the C library knows it" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
 gcc "${nfld[@]}" -pie -Wl,-z,nopack-relative-relocs -o new relr.o
 says "nopack-relative-relocs" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,--pack-dyn-relocs=relr -o new relr.o
+says "--pack-dyn-relocs=relr" "$((knows_relr != 0))" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+gcc "${nfld[@]}" -pie -Wl,-z,pack-relative-relocs -Wl,--pack-dyn-relocs=none -o new relr.o
+says "--pack-dyn-relocs=none" "0" sh -c "readelf -W -S new | grep -c '\.relr\.dyn '"
+
+# --dependency-file: every file that was read, as GNU ld writes them
+echo 'int dep_a(void) { return 3; }' > dep_a.c; echo 'int dep_a(void); void _start(void) { dep_a(); }' > dep_m.c
+gcc -c -fno-pic dep_a.c dep_m.c && ar rcs libdep.a dep_a.o
+ruby "$repo/scripts/nfld.rb" -static dep_m.o libdep.a -o dep_out --dependency-file=dep.new && ld -static dep_m.o libdep.a -o dep_out --dependency-file=dep.ref
+if cmp -s dep.ref dep.new; then ok; else bad "--dependency-file differs from GNU ld's"; diff dep.ref dep.new | head; fi
+echo '{ dep_a; };' > dep.list; echo 'INPUT(libdep.a)' > dep.ld
+ruby "$repo/scripts/nfld.rb" -static dep_m.o dep.ld -o dep_out --dynamic-list=dep.list -dependency-file dep.new
+says "--dependency-file: scripts and option files" "4" sh -c "grep -c -E '^(dep_m\.o|dep\.ld|libdep\.a|dep\.list):$' dep.new"
+
+# --icf: equal functions become one; with safe, not those whose addresses are used (by another file, or by their own code)
+cat > icf.cc <<'END'
+#include <cstdio>
+#include <stdexcept>
+#define F __attribute__((noinline))
+extern "C" {
+F int add1(int x) { return x * 7 + 3; }
+F int add2(int x) { return x * 7 + 3; }
+F int taken1(int x) { return x * 9 + 1; }
+F int taken2(int x) { return x * 9 + 1; }
+F int ra(int x) { return x <= 0 ? 0 : ra(x - 1) + 2; }
+F int rb(int x) { return x <= 0 ? 0 : rb(x - 1) + 2; }
+F int d1(int x) { return x + 100; }
+F int d2(int x) { return x + 200; }
+F int e1(int x) { return d1(x) + 1; }
+F int e2(int x) { return d2(x) + 1; }
+}
+F void boom(int x) { if (x > 0) throw std::runtime_error("x"); }
+F int catch1(int x) { try { boom(x); } catch (std::exception &) { return 1; } return 0; }
+F int catch2(int x) { try { boom(x); } catch (std::exception &) { return 2; } return 0; }
+int (*volatile p1)(int) = taken1;
+int (*volatile p2)(int) = taken2;
+void *get1(), *get2();
+int main(int argc, char **) {
+  printf("%d %d %d %d %d %d %d %d %d\n", add1(argc), add2(argc), ra(argc + 3), rb(argc + 3), e1(argc), e2(argc), catch1(argc),
+         catch2(argc), get1() != get2());
+  printf("%d\n", p1 != p2);
+}
+END
+echo 'static __attribute__((noinline)) void *self() { return (void *)&self; } void *get1() { return self(); }' > self1.cc
+sed 's/get1/get2/' self1.cc > self2.cc
+icf_flags="-O2 -ffunction-sections -fno-optimize-sibling-calls -fno-ipa-icf -fno-inline"
+g++ $icf_flags -c icf.cc self1.cc self2.cc || bad "compile icf.cc"
+for mode in -pie -static; do
+  for icf in safe all; do
+    distinct=1; [ $icf = all ] && distinct=0
+    if g++ "${nfld[@]}" $mode -o new icf.o self1.o self2.o -Wl,--icf=$icf,--print-icf-sections 2> icf.said; then
+      says "--icf=$icf $mode" "10 10 8 8 102 202 1 2 $distinct
+$distinct" ./new
+      says "--icf=$icf $mode folds equal functions" "2" sh -c "grep -c -E 'section \.text\.(add2|rb) ' icf.said"
+      says "--icf=$icf $mode keeps unequal ones" "0" sh -c "grep -c -E 'section \.text\.(d2|e2|_Z6catch2i) ' icf.said"
+    else
+      bad "link with --icf=$icf $mode"; head -5 icf.said
+    fi
+  done
+done
+
+# ---- smaller options that builds pass ----
+cat > small.c <<'END'
+#include <stdio.h>
+int kept_data = 3;
+void myinit(void) { puts("init"); }
+void myfini(void) { puts("fini"); }
+int visible(void) { return 1; }
+__attribute__((weak)) int soft(void) { return 2; }
+int caller(void) { return visible() + soft(); }
+int main(void) { printf("%d\n", caller() + kept_data); return 0; }
+END
+gcc -O2 -fPIC -fno-inline -c small.c || bad "compile small.c"
+same "--init and --fini" gcc -no-pie small.o -Wl,--init=myinit,--fini=myfini
+says "--require-defined, present" "" gcc "${nfld[@]}" -o small small.o -Wl,--require-defined=visible
+says "--require-defined, missing" "" sh -c "! gcc ${nfld[*]} -o small small.o -Wl,--require-defined=nowhere 2> said && grep -q 'nfld: .*nowhere' said"
+says "--trace-symbol" "1" sh -c "gcc ${nfld[*]} -o small small.o -Wl,-y,caller | grep -c 'small.o: definition of caller'"
+printf 'main\n' > keep.txt
+says "--retain-symbols-file" "main" sh -c "gcc ${nfld[*]} -o small small.o -Wl,--retain-symbols-file=keep.txt && nm small | awk '{print \$3}'"
+gcc "${nfld[@]}" -shared -o small.so small.o -Wl,-f,aux.so,--audit=a.so,-P,d.so,--spare-dynamic-tags=3 || bad "link with auxiliary and audit entries"
+says "auxiliary, audit and depaudit entries" "3" sh -c "readelf -dW small.so | grep -c -E '(AUXILIARY|AUDIT|DEPAUDIT).*(aux|a|d)\.so'"
+dynamic_size() { echo $((16#$(readelf -SW "$1" | grep ' \.dynamic ' | sed 's/.*DYNAMIC *//' | awk '{print $3}'))); }
+gcc "${nfld[@]}" -shared -o plain.so small.o -Wl,-f,aux.so,--audit=a.so,-P,d.so || bad "link without spare tags"
+says "--spare-dynamic-tags" "48" echo $(($(dynamic_size small.so) - $(dynamic_size plain.so)))
+gcc "${nfld[@]}" -shared -o filter.so small.o -Wl,-F,real.so || bad "link with -F"
+says "-F" "1" sh -c "readelf -dW filter.so | grep -c 'FILTER.*real.so'"
+gcc "${nfld[@]}" -o small small.o "-Wl,--package-metadata=%7B%22type%22:%22deb%22%7D" || bad "link with --package-metadata"
+says "--package-metadata" "1" sh -c "readelf -nW small | grep -c -E 'FDO|7b2274797065223a2264656222'"
+says "--package-metadata's text" "1" sh -c "grep -a -c '{\"type\":\"deb\"}' small"
+for flag in -Bsymbolic-non-weak -Bsymbolic-non-weak-functions; do
+  gcc "${nfld[@]}" -shared -o small.so small.o "-Wl,$flag" || bad "link with $flag"
+  says "$flag keeps only the weak name interposable" "soft" sh -c "readelf -rW small.so | grep -o -E ' (visible|soft) ' | tr -d ' '"
+done
+gcc "${nfld[@]}" -o small small.o -Wl,--dynamic-list-data || bad "link with --dynamic-list-data"
+says "--dynamic-list-data exports data" "1" sh -c "nm -D small | grep -c ' kept_data'"
+gcc "${nfld[@]}" -no-pie -o small small.o -Wl,-w,--no-icf,--stats,--perf,--no-color-diagnostics,--no-warn-common,--warn-once,--sort-section,-z,nodump,-z,norewrite-endbr || bad "options that ask for nothing else"
+says "the program linked with them" "6" ./small
+
+# ---- --start-lib, --undefined-glob, the order of sections, --unique, -z nocopyreloc ----
+echo 'int used(void) { return 4; }' > lib_used.c
+echo 'int unused(void) { return 5; }' > lib_unused.c
+echo 'int plugin_a(void) { return 1; }' > lib_plug.c
+echo 'int used(void); int main(void) { return used() - 4; }' > lib_main.c
+gcc -c lib_used.c lib_unused.c lib_plug.c lib_main.c && ar rcs libplug.a lib_plug.o || bad "compile the --start-lib objects"
+gcc "${nfld[@]}" -o lazy lib_main.o -Wl,--start-lib lib_used.o lib_unused.o -Wl,--end-lib || bad "link with --start-lib"
+says "--start-lib reads what is needed only" "used" sh -c "./lazy && nm lazy | grep -o -w -E 'used|unused'"
+gcc "${nfld[@]}" -o glob lib_main.o lib_used.o -L. -lplug '-Wl,--undefined-glob=plugin_*,--gc-sections' || bad "link with --undefined-glob"
+says "--undefined-glob reads and keeps the members" "plugin_a" sh -c "nm glob | grep -o -w plugin_a"
+printf 'int f%s(void) { return %s; }\n' 1 1 2 2 3 3 4 4 > order.c
+echo 'int main(void) { return 0; }' >> order.c
+gcc -O2 -ffunction-sections -c order.c || bad "compile order.c"
+order() { gcc "${nfld[@]}" -o order order.o "$@" && nm -n order | awk '$3 ~ /^f[1-4]$/ { printf "%s", $3 }'; }
+says "the order as it is" "f1f2f3f4" order
+says "--reverse-sections" "f4f3f2f1" order -Wl,--reverse-sections
+first=$(order -Wl,--shuffle-sections=7)
+says "--shuffle-sections with a seed is the same each time" "$first" order -Wl,--shuffle-sections=7
+says "--shuffle-sections keeps them all" "4" sh -c "echo $first | grep -o 'f[1-4]' | sort -u | wc -l"
+gcc "${nfld[@]}" -o order order.o '-Wl,--unique=.text.f*' || bad "link with --unique"
+says "--unique" "4" sh -c "readelf -SW order | grep -c ' \.text\.f[1-4] '"
+says "the program with them runs" "" ./order
+printf '#include <stdio.h>\nint main(void) { fputs("x", stdout); return 0; }\n' > copy.c
+gcc -fno-pie -c copy.c || bad "compile copy.c"
+says "-z nocopyreloc" "" sh -c "! gcc ${nfld[*]} -no-pie -o copy copy.o -Wl,-z,nocopyreloc 2> said && grep -q 'copy relocation' said"
 
 echo "nfld options: $pass passed, $fail failed"
 [ "$fail" = 0 ]

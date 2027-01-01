@@ -1,0 +1,26 @@
+const semver = require(process.env.NFCAST_NM + '/semver');
+const out = (label, v) => console.log(label + ' ' + JSON.stringify(v));
+out('valid', [semver.valid('1.2.3'), semver.valid('v1.2.3-beta.1+build.5'), semver.valid('1.2'), semver.valid('x')]);
+out('clean', semver.clean('  =v1.2.3  '));
+out('coerce', semver.coerce('v2.4').version + ' ' + semver.coerce('foo 10.11 bar').version);
+out('compare', [semver.compare('1.0.0', '2.0.0'), semver.compare('1.0.0-alpha', '1.0.0'), semver.compare('1.0.0+a', '1.0.0+b'), semver.rcompare('1.2.0', '1.10.0')]);
+out('sort', semver.sort(['1.10.0', '1.2.0', '1.2.0-rc.1', '0.9.9']));
+out('rsort', semver.rsort(['1.10.0', '1.2.0', '1.2.0-rc.1', '0.9.9']));
+out('satisfies', [semver.satisfies('1.4.2', '^1.2.0'), semver.satisfies('2.0.0', '^1.2.0'), semver.satisfies('1.3.0', '~1.2.0'), semver.satisfies('1.2.5', '1.2.x || >=3')]);
+out('maxSatisfying', semver.maxSatisfying(['1.2.0','1.5.1','2.0.0','1.9.0'], '^1.2.0'));
+out('minSatisfying', semver.minSatisfying(['1.2.0','1.5.1','2.0.0'], '>=1.3.0'));
+out('minVersion', semver.minVersion('>=1.2.3 <2').version);
+out('inc', [semver.inc('1.2.3', 'major'), semver.inc('1.2.3', 'minor'), semver.inc('1.2.3', 'patch'), semver.inc('1.2.3-beta.0', 'prerelease', 'beta'), semver.inc('1.2.3', 'premajor')]);
+out('diff', [semver.diff('1.2.3', '2.0.0'), semver.diff('1.2.3', '1.2.4'), semver.diff('1.0.0', '1.0.0-rc.1')]);
+out('parts', [semver.major('3.4.5'), semver.minor('3.4.5'), semver.patch('3.4.5'), semver.prerelease('1.2.3-alpha.1')]);
+out('gt/lt/eq/neq', [semver.gt('2.0.0','1.9.9'), semver.lt('1.0.0-a','1.0.0'), semver.eq('1.0.0','v1.0.0'), semver.neq('1.0.0','1.0.1')]);
+out('intersects', semver.intersects('>=1.2.3', '<1.5.0'));
+out('subset', semver.subset('^1.2.0', '>=1.0.0 <2.0.0'));
+out('simplify', semver.simplifyRange ? 'n/a' : 'none');
+const r = new semver.Range('>=1.2.3 <2.0.0 || 3.x');
+out('range', [r.range, r.test('1.5.0'), r.test('3.1.0'), r.test('2.5.0')]);
+const v = new semver.SemVer('1.2.3-alpha.7+meta');
+out('SemVer', [v.major, v.minor, v.patch, v.prerelease, v.build, v.version, String(v)]);
+try { new semver.SemVer('not.a.version'); out('throw', 'no'); } catch (e) { out('throw', e.name + ': ' + e.message); }
+out('toComparators', semver.toComparators('>=1.0.0 <2.0.0'));
+out('ltr/gtr/outside', [semver.gtr('3.0.0', '^1.0.0'), semver.ltr('0.1.0', '^1.0.0'), semver.outside('3.0.0', '^1.0.0', '>')]);

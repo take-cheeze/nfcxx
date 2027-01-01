@@ -1,0 +1,1 @@
+- mrbbc: instance variable reads through a call on `self` cost less in two places (`ATTR_SELF_SITE`, `FE_SELF_SITE`).

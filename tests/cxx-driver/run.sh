@@ -93,7 +93,7 @@ EOC
   cp "$tmp/src/st.cpp" "$tmp/src/st2.cpp"
   if out=$("$nfcxx" -static "$tmp/src/st.cpp" "$tmp/src/st2.cpp" -o "$tmp/st_dup" 2>&1); then
     bad "-static: two definitions of main are an error" "the link succeeded"
-  elif grep -q "multiple definition" <<<"$out"; then ok "-static: two definitions of main are an error"
+  elif grep -q "multiple definition\|duplicate symbol" <<<"$out"; then ok "-static: two definitions of main are an error"   # (GNU ld's words, nfld's)
   else bad "-static: two definitions of main are an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
   # The other link options eccp does not know: the ELF type and which of the two C++ runtime libraries stay shared.
   linkopt() { # NAME WANT OPTION...: WANT is "TYPE LIBRARY..." of the linked program, which must also run
@@ -120,7 +120,9 @@ EOC
   # -nostdlib: no C library, so a call to puts is an undefined reference
   printf '#include <stdio.h>\nint main() { return puts("x"); }\n' > "$tmp/src/nostdlib.cpp"
   if out=$("$nfcxx" -nostdlib "$tmp/src/nostdlib.cpp" -o "$tmp/nostdlib" 2>&1); then bad "-nostdlib drops the C library" "the link succeeded"
-  elif grep -q "undefined reference.*puts" <<<"$out"; then ok "-nostdlib drops the C library"
+  # (GNU ld's words; nfld's, which names puts only where main is kept: the gcc backend's link has --gc-sections and no entry,
+  # and then it is the C library's names that the driver's own objects use)
+  elif grep -q "undefined reference.*puts\|undefined symbol \(puts\|malloc\)" <<<"$out"; then ok "-nostdlib drops the C library"
   else bad "-nostdlib drops the C library" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
 fi
 # find_package(Torch)'s form: -Wl,--no-as-needed,LIB -Wl,--as-needed keeps LIB in DT_NEEDED although the program does
@@ -696,9 +698,20 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
   check "flags: -fuse-ld=nfld, NFCXX_LD=nfld" sh -c "export NFLD_FALLBACK_LOG='$f16/nfld.log'
     '$nfcxx' -fuse-ld=nfld '$f16/m.cpp' -o '$f16/m4' && '$f16/m4' && NFCXX_LD=nfld '$nfcxx' --backend=gcc '$f16/m.cpp' -o '$f16/m5' && '$f16/m5' &&
     NFCXX_LD=nfld '$nfcxx' --backend=gcc -shared -fPIC '$f16/m.cpp' -o '$f16/m.so' && test ! -s '$f16/nfld.log'"
-  check "flags: NFCXX_LD=nfld falls back" sh -c "NFLD_FALLBACK_LOG='$f16/nfld.log' NFCXX_LD=nfld '$nfcxx' '$f16/m.cpp' -Wl,--emit-relocs -o '$f16/m6' && '$f16/m6' &&
-    grep -q 'emit-relocs' '$f16/nfld.log'"
+  check "flags: NFCXX_LD=nfld falls back" sh -c "NFLD_FALLBACK_LOG='$f16/nfld.log' NFCXX_LD=nfld '$nfcxx' '$f16/m.cpp' -Wl,--accept-unknown-input-arch -o '$f16/m6' && '$f16/m6' &&
+    grep -q 'accept-unknown-input-arch' '$f16/nfld.log'"
 fi
+# no linker named: nfld's native build, and the system's linker when that build is not fresh and for what nfld leaves (the log
+# says which of the two reasons); system is the host compiler's own, which the log never sees
+if [ "$(uname -s)" = Linux ]; then   # the option is GNU ld's; nfld is no linker for macOS programs
+: > "$f16/default.log"
+check "flags: no linker named, an option that nfld leaves" sh -c "NFLD_FALLBACK_LOG='$f16/default.log' '$nfcxx' '$f16/m.cpp' -Wl,--accept-unknown-input-arch -o '$f16/m7' && '$f16/m7' &&
+  grep -q 'accept-unknown-input-arch\|the native build of nfld is missing or stale' '$f16/default.log'"
+fi
+: > "$f16/system.log"
+check "flags: -fuse-ld=system, NFCXX_LD=system" sh -c "export NFLD_FALLBACK_LOG='$f16/system.log'
+  '$nfcxx' -fuse-ld=system '$f16/m.cpp' -o '$f16/m8' && '$f16/m8' && NFCXX_LD=system '$nfcxx' --backend=gcc '$f16/m.cpp' -o '$f16/m9' && '$f16/m9' &&
+  '$nfcxx' -fuse-ld=nfld -fuse-ld=system -shared -fPIC '$f16/m.cpp' -o '$f16/m2.so' && test ! -s '$f16/system.log'"
 
 # 17. An option that ends like a source is an option: a directory named NAME.c, the output NAME.cpp.
 f17=$tmp/f17; mkdir -p "$f17/inc.c"; printf '#define VALUE 0\n' > "$f17/inc.c/value.h"

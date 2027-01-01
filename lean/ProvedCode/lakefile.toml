@@ -1,0 +1,28 @@
+# Machine-code contracts for functions the nfcxx Lean route emits: a feasibility pilot (README.md).
+name = "provedcode"
+version = "0.1.0"
+defaultTargets = ["ProvedCode"]
+# The proofs have no `module` line but import Doppio's and Kraken's files, which have one.
+allowNonModules = true
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+# Doppio (Apache-2.0): the reader `asm_text` (AsmRead), the rules and tactics for x86-64 (X86WP). Only those libraries
+# are built. Its own lakefile brings Kraken (MIT; the instruction semantics, vendored in Doppio under
+# kraken/f354d1e3) and names con-leche, which Lake fetches but nothing here builds.
+[[require]]
+name = "doppio"
+git = "https://github.com/leanprover/doppio"
+rev = "83734e6c1ea9fd9afcfa489e7d4fb64cebf7ac47"
+
+[[lean_lib]]
+name = "ProvedCode"
+globs = ["ProvedCode.+"]
+needs = ["asmText"]
+
+# The assembly the proofs are about: a change there rebuilds ProvedCode.Text.
+[[input_dir]]
+name = "asmText"
+path = "asm"

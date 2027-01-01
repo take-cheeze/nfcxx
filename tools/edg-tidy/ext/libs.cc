@@ -4,8 +4,13 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <regex>
+#include <sstream>
 
+#include "config.h"
 #include "ext.h"
+#include "tier1_checks.h"
 
 namespace edgtidy {
 namespace {
@@ -115,6 +120,7 @@ bool is_header_file(const std::string &path) {
 
 /* The value `name` is #defined to in this file, or "". */
 std::string macro_value(const std::string &text, const char *name) {
+  if (text.find(name) == std::string::npos) return std::string();
   std::smatch m;
   const std::regex re(std::string("(^|\\n)[ \\t]*#[ \\t]*define[ \\t]+") + name + "[ \\t]+([^\\r\\n]*)");
   return std::regex_search(text, m, re) ? m[2].str() : std::string();
@@ -213,10 +219,84 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     return word == "npos" || (word.size() > 6 && word.compare(word.size() - 6, 6, "::npos") == 0);
   }
   if (c == "fuchsia-default-arguments-calls") {
+    if (e.compare(0, 5, "list;") == 0) {
+      const std::vector<std::string> p = split(e);
+      /* The `{` or `(` before `i`, else `i` itself. */
+      auto open_before = [&](size_t i) {
+        size_t q = i;
+        while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        return q > 0 && (buf.text[q - 1] == '{' || buf.text[q - 1] == '(') ? q - 1 : i;
+      };
+      bool explicit_cast = false, temporary = false, braced = false;
+      for (size_t k = 2; k < p.size(); ++k) {
+        explicit_cast |= p[k] == "x";
+        temporary |= p[k] == "t";
+        braced |= p[k] == "b";
+      }
+      const int lists = atoi(p[1].c_str());
+      size_t i = at;
+      for (int k = 0; k < lists; ++k) {
+        size_t q = i;
+        /* `{Arg{1}}`: past the element's written type. */
+        while (k > 0 && q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        while (k > 0 && q > 0 && (ident_char(buf.text[q - 1]) || buf.text[q - 1] == ':')) --q;
+        i = open_before(q);
+      }
+      const bool named = explicit_cast || !temporary;
+      if (lists == 0 && (named || braced)) i = open_before(i);
+      if (named && (buf.text[i] == '{' || buf.text[i] == '(')) {
+        size_t q = i;
+        while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+        const size_t name_end = q;
+        int angle = 0;
+        while (q > 0) {
+          const char ch = buf.text[q - 1];
+          if (ch == '>') ++angle;
+          else if (ch == '<' && angle > 0) --angle;
+          else if (!ident_char(ch) && ch != ':' && angle == 0) break;
+          --q;
+        }
+        if (q < name_end && buf.text.compare(q, name_end - q, "return") != 0) i = q;
+      }
+      if (i != at) move_to(buf, i, d);
+      return true;
+    }
     if (buf.text.compare(at, 4, "new ") == 0) {
       size_t i = at + 4;
       while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
       move_to(buf, i, d);
+      return true;
+    }
+    if (buf.text.compare(at, 6, "return") == 0 && !ident_char(buf.text[at + 6])) {
+      size_t i = at + 6;
+      while (i < buf.text.size() && isspace((unsigned char)buf.text[i])) ++i;
+      move_to(buf, i, d);
+      return true;
+    }
+    /* `T(x)` in a braced list is reported at T, not at its `(`. */
+    if (buf.text[at] == '(' || buf.text[at] == '{') {
+      size_t i = at;
+      const size_t open = i;
+      int angle = 0;
+      while (i > 0) {
+        const char p = buf.text[i - 1];
+        if (p == '>') ++angle;
+        else if (p == '<' && angle > 0) --angle;
+        else if (!ident_char(p) && p != ':' && angle == 0) break;
+        --i;
+      }
+      if (i < open) {
+        size_t b = i;
+        while (b > 0 && isspace((unsigned char)buf.text[b - 1])) --b;
+        bool element = b > 0 && buf.text[b - 1] == ',';
+        if (b > 0 && buf.text[b - 1] == '{') {
+          /* The first element: `= {T(x)`, not a block's first statement. */
+          size_t q = b - 1;
+          while (q > 0 && isspace((unsigned char)buf.text[q - 1])) --q;
+          element = q > 0 && buf.text[q - 1] == '=';
+        }
+        if (element) move_to(buf, i, d);
+      }
       return true;
     }
     /* `T v = x;` converts at x, not at v. */
@@ -252,7 +332,80 @@ bool post(const SourceBuffer &buf, size_t at, const char *entity, Diagnostic &d)
     }
     return true;
   }
+  if (c == "llvmlibc-callee-namespace" && e == "rangefor") {
+    for (size_t i = at; i > 0;) {
+      --i;
+      if (buf.text[i] != ':') continue;
+      if (i > 0 && buf.text[i - 1] == ':') {
+        --i; /* `::` in the range */
+        continue;
+      }
+      move_to(buf, i, d);
+      return true;
+    }
+    return true;
+  }
+  if (c == "llvmlibc-callee-namespace" && e.compare(0, 8, "funcref ") == 0) {
+    /* From the variable's name to the function's, after its `=` or `{`. */
+    const size_t quote = d.message.find('\'', 1);
+    const std::string name = d.message.substr(1, quote - 1);
+    int skip = atoi(e.c_str() + 8);
+    /* Only within this declaration: its `;` outside any bracket. */
+    size_t end = at;
+    for (int depth = 0; end < buf.text.size(); ++end) {
+      const char ch = buf.text[end];
+      if (ch == '(' || ch == '{' || ch == '[') ++depth;
+      else if (ch == ')' || ch == '}' || ch == ']') --depth;
+      else if (ch == ';' && depth <= 0) break;
+    }
+    for (size_t i = buf.text.find_first_of("={", at - skip); i < end;
+         i = buf.text.find(name, i + 1)) {
+      if (buf.text.compare(i, name.size(), name) == 0 && !ident_char(buf.text[i - 1]) &&
+          (i + name.size() >= buf.text.size() || !ident_char(buf.text[i + name.size()])) && skip-- == 0) {
+        /* A qualified name starts at its first part. */
+        while (i > 0 && (ident_char(buf.text[i - 1]) || buf.text[i - 1] == ':')) --i;
+        move_to(buf, i, d);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "constref") {
+    /* A constant holds the function: only when its name is written here. */
+    const std::string name = d.message.substr(1, d.message.find('\'', 1) - 1);
+    size_t i = at;
+    while (i < buf.text.size() && (buf.text[i] == '&' || buf.text[i] == '(' || isspace((unsigned char)buf.text[i]))) ++i;
+    size_t q = i;
+    while (q < buf.text.size() && (ident_char(buf.text[q]) || buf.text[q] == ':')) ++q;
+    const std::string written = buf.text.substr(i, q - i);
+    if (written.size() < name.size() || written.compare(written.size() - name.size(), name.size(), name) != 0 ||
+        (written.size() > name.size() && written[written.size() - name.size() - 1] != ':')) return false;
+    move_to(buf, i, d);
+    return true;
+  }
+  if (c == "llvmlibc-callee-namespace" && e == "udl") {
+    /* From the literal to its suffix, where clang has the call. */
+    size_t i = at;
+    const size_t quote = buf.text.find_first_of("\"'", i);
+    if (i < buf.text.size() && !isdigit((unsigned char)buf.text[i]) && quote != std::string::npos) {
+      const char q = buf.text[quote];
+      for (i = quote + 1; i < buf.text.size() && buf.text[i] != q; ++i) {
+        if (buf.text[i] == '\\') ++i;
+      }
+      ++i;
+    } else {
+      while (i < buf.text.size() && buf.text[i] != '_') ++i;
+    }
+    if (i < buf.text.size()) move_to(buf, i, d);
+    return true;
+  }
   if (c == "llvmlibc-callee-namespace" && e == "callee") {
+    /* `errno` and the like: a system macro's own call, which clang leaves. */
+    if (d.message.compare(1, 2, "__") == 0 && d.message.compare(1, 9, "__invoke'") != 0) {
+      size_t q = at; /* `abi::__cxa_get_globals` writes it */
+      while (q < buf.text.size() && (ident_char(buf.text[q]) || buf.text[q] == ':')) ++q;
+      if (buf.text.substr(at, q - at).find("__") == std::string::npos) return false;
+    }
     /* A namespace the file itself names as LIBC_NAMESPACE is fine. */
     /* Cached: this runs once per call in the file. */
     static std::string seen, ns;
@@ -473,8 +626,14 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
   std::unordered_set<size_t> do_tails; /* the `while` closing a do */
   struct Loop { size_t at, end; };
   std::vector<Loop> loops;
+  const auto macros = macro_shapes(pass.buf.text);
   for (size_t i = 0; i < k.size(); ++i) {
     const std::string &w = k[i].text;
+    const auto m = macros.find(w);
+    if (m != macros.end() && m->second.loop) { /* a use of a macro that loops */
+      loops.push_back({i, i});
+      continue;
+    }
     if (w != "for" && w != "while" && w != "do") continue;
     if (w == "while" && do_tails.count(i)) continue;
     const size_t end = find_statement_end(k, i);
@@ -502,11 +661,57 @@ void check_loops(const TokenPass &pass, const std::vector<Directive> &dirs) {
     if (count < 0) {
       pass.report(t, "altera-unroll-loops",
                   "full unrolling requested, but loop bounds are not known; to partially unroll this loop, use the '#pragma unroll <num>' directive");
-    } else if (count > 100) {
+    } else if (count > option_int("altera-unroll-loops", "MaxLoopIterations", 100)) {
       pass.report(t, "altera-unroll-loops",
                   "loop likely has a large number of iterations and thus cannot be fully unrolled; to partially unroll this loop, use the '#pragma unroll <num>' directive");
     }
   }
+}
+
+/* The name of the qualified declarator that starts a top-level declaration at
+   `i` (`int A::f(...)`, `int T<U>::v = 0`), or npos. */
+size_t out_of_line_name(const std::vector<Tok> &k, size_t i) {
+  static const std::unordered_set<std::string> not_declarators = {
+      "using", "typedef", "friend", "class", "struct", "union", "enum", "namespace", "static_assert", "asm"};
+  if (not_declarators.count(k[i].text)) return std::string::npos;
+  if (k[i].text == "template") { /* past the header; `template struct X<int>;` is not one */
+    if (i + 1 >= k.size() || k[i + 1].text != "<") return std::string::npos;
+    while (i + 1 < k.size() && k[i].text == "template" && k[i + 1].text == "<") {
+      int depth = 0;
+      for (++i; i < k.size(); ++i) {
+        if (k[i].text == "<") ++depth;
+        else if (k[i].text == ">") --depth;
+        else if (k[i].text == ">>") depth -= 2;
+        if (depth <= 0) break;
+      }
+      ++i;
+    }
+    if (i >= k.size() || not_declarators.count(k[i].text)) return std::string::npos;
+  }
+  int angles = 0;
+  for (size_t j = i; j < k.size(); ++j) {
+    const std::string &w = k[j].text;
+    if (w == "__attribute__" || w == "decltype" || w == "alignas" || w == "__declspec" || w == "noexcept") {
+      if (j + 1 < k.size() && k[j + 1].kind == EDG_TOK_LPAREN) {
+        const size_t m = find_matching(k, j + 1);
+        if (m == std::string::npos) break;
+        j = m;
+      }
+      continue;
+    }
+    if (w == "operator") return j > i && k[j - 1].text == "::" ? j : std::string::npos;
+    if (w == "<") ++angles;
+    else if (w == ">") --angles;
+    else if (w == ">>") angles -= 2;
+    if (angles > 0 && w != ";" && w != "{") continue;
+    if (w == ";" || w == "{" || w == "=" || w == "(" || w == "[") {
+      if (j < i + 2) break;
+      size_t n = j - 1;
+      const size_t q = k[n - 1].text == "~" ? n - 1 : n;
+      return q > i && k[q - 1].text == "::" && k[n].kind == EDG_TOK_IDENTIFIER ? q : std::string::npos;
+    }
+  }
+  return std::string::npos;
 }
 
 /* ---- token checks ---- */
@@ -530,6 +735,26 @@ void check_scopes(const TokenPass &pass) {
   auto in_code = [&] { return !stack.empty() && stack.back() == Brace::Code; };
   for (size_t i = 0; i < k.size(); ++i) {
     const Tok &t = k[i];
+    if (impl && stack.empty()) {
+      /* Declarations the front end's lists do not carry. */
+      const bool start = i == 0 || k[i - 1].kind == EDG_TOK_SEMI || k[i - 1].kind == EDG_TOK_RBRACE;
+      size_t at = std::string::npos;
+      if (start && parens.empty()) {
+        at = t.text == "static_assert" || t.text == "_Static_assert" || t.text == "asm" ? i
+                                                                                     : out_of_line_name(k, i);
+      }
+      if (at != std::string::npos) {
+        pass.report(k[at], "llvmlibc-implementation-in-namespace",
+                    "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
+      }
+    }
+    if (impl && stack.empty() && t.text == "using" && i + 2 < k.size() && k[i + 1].text == "namespace") {
+      /* At the last name of `a::b`. */
+      size_t name = i + 2;
+      while (name + 1 < k.size() && k[name + 1].kind != EDG_TOK_SEMI) ++name;
+      pass.report(k[name], "llvmlibc-implementation-in-namespace",
+                  "declaration must be enclosed within the 'LIBC_NAMESPACE_DECL' namespace");
+    }
     if (t.text == "namespace" && !(i > 0 && k[i - 1].text == "using")) {
       size_t j = i + 1;
       while (j < k.size() && k[j].text == "[") {
@@ -651,6 +876,22 @@ void check_tokens(const TokenPass &pass) {
   const bool internal = f.is_enabled("abseil-no-internal-dependencies");
   const bool ctad = f.is_enabled("abseil-cleanup-ctad");
   const bool retry = f.is_enabled("android-comparison-in-temp-failure-retry");
+  /* The macros that retry, and the ones this file defines in terms of them. */
+  std::map<std::string, std::string> retriers;
+  if (retry) {
+    for (const std::string &m : option_list("android-comparison-in-temp-failure-retry", "RetryMacros",
+                                            "TEMP_FAILURE_RETRY")) {
+      retriers[m] = m;
+    }
+    static const std::regex define("^[ \t]*#[ \t]*define[ \t]+(\\w+)\\([^)]*\\)[ \t]*(\\w+)[ \t]*\\(");
+    std::istringstream lines(pass.buf.text);
+    std::smatch m;
+    for (std::string line; std::getline(lines, line);) {
+      if (!std::regex_search(line, m, define)) continue;
+      const auto to = retriers.find(m[2]);
+      if (to != retriers.end()) retriers.emplace(m[1], to->second);
+    }
+  }
   for (size_t i = 0; i < k.size(); ++i) {
     const std::string &w = k[i].text;
     if (trailing && w == "auto") {
@@ -696,7 +937,7 @@ void check_tokens(const TokenPass &pass) {
         pass.report(k[i], "abseil-cleanup-ctad",
                     "prefer absl::Cleanup's class template argument deduction pattern in C++17 and higher");
       }
-    } else if (retry && w == "TEMP_FAILURE_RETRY" && i + 1 < k.size() && k[i + 1].kind == EDG_TOK_LPAREN) {
+    } else if (retry && retriers.count(w) && i + 1 < k.size() && k[i + 1].kind == EDG_TOK_LPAREN) {
       size_t a = i + 1, b = find_matching(k, a);
       if (b == std::string::npos) continue;
       /* through redundant parentheses */
@@ -712,7 +953,7 @@ void check_tokens(const TokenPass &pass) {
         if (depth == 0 && (t == EDG_TOK_EQ_EQ || t == EDG_TOK_EXCLAIM_EQ || t == EDG_TOK_LE ||
                            t == EDG_TOK_GE || t == EDG_TOK_LT || t == EDG_TOK_GT)) {
           pass.report(k[j], "android-comparison-in-temp-failure-retry",
-                      "top-level comparison in TEMP_FAILURE_RETRY");
+                      "top-level comparison in " + retriers.at(w));
           break;
         }
       }
@@ -725,7 +966,7 @@ void tokens(const TokenPass &pass) {
   const std::vector<Directive> dirs = directives(pass.buf);
   const bool kernel = f.is_enabled("altera-kernel-name-restriction");
   const bool libc = f.is_enabled("llvmlibc-restrict-system-libc-headers");
-  const bool omp = f.is_enabled("openmp-use-default-none");
+  const bool omp = edg_tidy_openmp && f.is_enabled("openmp-use-default-none");
   const std::string dir = pass.buf.path.substr(0, pass.buf.path.find_last_of('/') + 1);
   for (const Directive &d : dirs) {
     std::string name;

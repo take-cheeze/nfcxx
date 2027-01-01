@@ -216,9 +216,7 @@ static const std::string &source_text() {
   static bool loaded = false;
   if (!loaded) {
     loaded = true;
-    const char *path = il_header.primary_source_file != NULL
-                           ? il_header.primary_source_file->full_name
-                           : NULL;
+    const char *path = tidy_target_path();
     FILE *f = path != NULL ? fopen(path, "rb") : NULL;
     if (f != NULL) {
       char buf[65536];
@@ -306,6 +304,10 @@ static void walk_lambda(a_lambda_ptr lm, Visit &v);
 static void walk_cb_expr(an_expr_node_ptr e, an_expr_or_stmt_traversal_block_ptr tb) {
   Visit &v = *g_visit;
   if (v.expr) v.expr(e);
+  if (e->kind == enk_condition && e->variant.condition != NULL &&
+      e->variant.condition->initialization != NULL) {
+    walk_stmt(e->variant.condition->initialization, v);
+  }
   if (e->kind == enk_lambda && e->variant.init.source.lambda != NULL) {
     walk_lambda(e->variant.init.source.lambda, v);
   }
@@ -616,7 +618,30 @@ static bool declared_extern_c(a_source_position *pos) {
   const std::string &t = source_text();
   if (!scanned) {
     scanned = true;
-    for (size_t p = t.find("extern \"C\""); p != std::string::npos; p = t.find("extern \"C\"", p + 10)) {
+    /* The same words in a comment or a literal open no block. */
+    for (size_t p = 0; p < t.size(); ++p) {
+      if (t.compare(p, 2, "//") == 0) {
+        p = std::min(t.find('\n', p), t.size());
+        continue;
+      }
+      if (t.compare(p, 2, "/*") == 0) {
+        p = std::min(t.find("*/", p + 2), t.size()) + 1;
+        continue;
+      }
+      if (t[p] == 'R' && p + 1 < t.size() && t[p + 1] == '"') {
+        const size_t open = t.find('(', p + 2);
+        if (open == std::string::npos) break;
+        p = std::min(t.find(")" + t.substr(p + 2, open - p - 2) + "\"", open), t.size());
+        continue;
+      }
+      if (t[p] == '"' || (t[p] == '\'' && (p == 0 || !word_char(t[p - 1])))) {
+        const char quote = t[p];
+        for (++p; p < t.size() && t[p] != quote && t[p] != '\n'; ++p) {
+          if (t[p] == '\\') ++p;
+        }
+        continue;
+      }
+      if (t.compare(p, 10, "extern \"C\"") != 0) continue;
       size_t q = p + 10;
       while (q < t.size() && isspace((unsigned char)t[q])) ++q;
       if (q >= t.size() || t[q] != '{') continue;
@@ -643,7 +668,11 @@ static void use_internal_linkage(Unit &u) {
   const std::string tail = C_mode() ? " can be made static to enforce internal linkage"
                                     : " can be made static or moved into an anonymous namespace to enforce "
                                       "internal linkage";
+  auto analyze = [](const char *what) {
+    return edg_tidy_option_bool("misc-use-internal-linkage", what, TRUE);
+  };
   for (const Fn &f : u.fns) {
+    if (!analyze("AnalyzeFunctions")) break;
     a_routine_ptr r = f.r;
     a_source_correspondence *sc = &r->source_corresp;
     if (f.owner != NULL || f.body == NULL || !linkage_candidate(sc)) continue;
@@ -666,6 +695,7 @@ static void use_internal_linkage(Unit &u) {
     tidy_report(&at, "misc-use-internal-linkage", ("function '" + shown + "'" + tail).c_str());
   }
   for (const Var &vv : u.vars) {
+    if (!analyze("AnalyzeVariables")) break;
     a_variable_ptr v = vv.v;
     a_source_correspondence *sc = &v->source_corresp;
     if (vv.owner != NULL || !linkage_candidate(sc) || v->compiler_generated) continue;
@@ -684,7 +714,7 @@ static void use_internal_linkage(Unit &u) {
     }
     tidy_report(&sc->decl_position, "misc-use-internal-linkage", ("variable '" + n + "'" + tail).c_str());
   }
-  if (C_mode()) return;
+  if (C_mode() || !analyze("AnalyzeTypes")) return;
   for (a_type_ptr t : u.types) {
     a_source_correspondence *sc = &t->source_corresp;
     if (!linkage_candidate(sc) || !here(&sc->decl_position)) continue;
@@ -1190,15 +1220,17 @@ static void std_bit_expr(an_expr_node_ptr e) {
 
 static void std_format_expr(an_expr_node_ptr e) {
   Call c;
-  if (!as_call(e, c) || c.callee == NULL || c.args.empty() ||
-      name_of(&c.callee->source_corresp) != "StrFormat") {
-    return;
+  if (!as_call(e, c) || c.callee == NULL || c.args.empty()) return;
+  const std::string name = name_of(&c.callee->source_corresp);
+  const std::string qualified = tidy_qualified_name(&c.callee->source_corresp);
+  bool listed = false;
+  for (const std::string &p :
+       tidy_option_items("modernize-use-std-format", "StrFormatLikeFunctions", "absl::StrFormat")) {
+    listed = listed || qualified == (p.compare(0, 2, "::") == 0 ? p : "::" + p);
   }
-  a_namespace_ptr ns = namespace_of(&c.callee->source_corresp);
-  while (ns != NULL && ns->is_inline) ns = namespace_of(&ns->source_corresp);
-  if (ns == NULL || name_of(&ns->source_corresp) != "absl" || namespace_of(&ns->source_corresp) != NULL) {
-    return;
-  }
+  if (!listed) return;
+  const char *replacement = edg_tidy_option("modernize-use-std-format", "ReplacementFormatFunction");
+  const std::string with = replacement != NULL ? replacement : "std::format";
   /* the format must be a literal */
   size_t at = offset_of(&e->expr_range.start);
   if (at == std::string::npos) return;
@@ -1216,14 +1248,15 @@ static void std_format_expr(an_expr_node_ptr e) {
     /* positional and written-count conversions cannot be rewritten */
     if (r < t.size() && t[r] == 'n') {
       tidy_report(&e->expr_range.start, "modernize-use-std-format",
-                  "unable to use 'std::format' instead of 'StrFormat' because '%n' is not supported in format "
-                  "string");
+                  ("unable to use '" + with + "' instead of '" + name +
+                   "' because '%n' is not supported in format string").c_str());
       return;
     }
     if (r < t.size() && (t[r] == 'm' || t[r] == '$')) return;
     q = r;
   }
-  tidy_report(&e->expr_range.start, "modernize-use-std-format", "use 'std::format' instead of 'StrFormat'");
+  tidy_report(&e->expr_range.start, "modernize-use-std-format",
+              ("use '" + with + "' instead of '" + name + "'").c_str());
 }
 
 /* ---- performance-string-view-conversions -------------------------------- */
@@ -1681,6 +1714,50 @@ static void coroutine_block(a_statement_ptr body) {
     bool lockable;
   };
   std::vector<Hostile> open;
+  /* RAIITypesList: the types that persist across a suspension. */
+  const std::vector<std::string> raii =
+      tidy_option_items("misc-coroutine-hostile-raii", "RAIITypesList", "std::lock_guard;std::scoped_lock");
+  auto names = [](const std::vector<std::string> &list, const std::string &qualified) {
+    for (const std::string &p : list) {
+      const std::string tail = p.compare(0, 2, "::") == 0 ? p : "::" + p;
+      if (qualified.size() >= tail.size() &&
+          qualified.compare(qualified.size() - tail.size(), tail.size(), tail) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto listed = [&](a_type_ptr t) {
+    t = bare(t);
+    return is_class(t) && names(raii, tidy_qualified_name(&t->source_corresp));
+  };
+  /* AllowedAwaitablesList and AllowedCallees: awaiting these is safe. */
+  const std::vector<std::string> awaitables =
+      tidy_option_items("misc-coroutine-hostile-raii", "AllowedAwaitablesList", "");
+  const std::vector<std::string> callees = tidy_option_items("misc-coroutine-hostile-raii", "AllowedCallees", "");
+  auto allowed = [&](an_expr_node_ptr e) {
+    an_expr_node_ptr o = e->variant.await_info.operand;
+    if (o == NULL) return false;
+    a_type_ptr t = o->type != NULL ? bare(o->type) : NULL;
+    if (t != NULL && is_class(t) && names(awaitables, tidy_qualified_name(&t->source_corresp))) return true;
+    /* The call, behind the temporaries and conversions around it. */
+    for (int depth = 0; depth < 8 && o != NULL; ++depth) {
+      if (o->kind == enk_temp_init && o->variant.init.dynamic_init != NULL &&
+          o->variant.init.dynamic_init->kind == dik_expression) {
+        o = o->variant.init.dynamic_init->variant.expression;
+        continue;
+      }
+      if (o->kind != enk_operation) return false;
+      const an_expr_operator_kind k = o->variant.operation.kind;
+      an_expr_node_ptr f = o->variant.operation.operands;
+      if ((k == eok_call || k == eok_dot_member_call || k == eok_points_to_member_call) && f != NULL &&
+          f->kind == enk_routine) {
+        return names(callees, tidy_qualified_name(&f->variant.routine.ptr->source_corresp));
+      }
+      o = f;
+    }
+    return false;
+  };
   std::function<void(a_statement_ptr)> visit = [&](a_statement_ptr s) {
     if (s == NULL) return;
     auto suspends = [&](a_statement_ptr in) {
@@ -1689,7 +1766,10 @@ static void coroutine_block(a_statement_ptr body) {
         Visit v;
         v.into_lambdas = false;
         v.expr = [&](an_expr_node_ptr e) {
-          if ((e->kind == enk_await || e->kind == enk_yield) && !e->compiler_generated) found = true;
+          if ((e->kind == enk_await || e->kind == enk_yield) && !e->compiler_generated &&
+              !(e->kind == enk_await && allowed(e))) {
+            found = true;
+          }
         };
         walk_stmt(in, v);
       }
@@ -1714,7 +1794,7 @@ static void coroutine_block(a_statement_ptr body) {
               if (a->name != NULL && strcmp(a->name, "scoped_lockable") == 0) lockable = true;
             }
           }
-          if (lockable || std_record(t, "lock_guard") || std_record(t, "scoped_lock")) {
+          if (lockable || listed(t)) {
             open.push_back({lv, lockable});
           }
         }
@@ -1918,28 +1998,51 @@ static std::string lower(const std::string &s) {
   return o;
 }
 
+enum Heuristic { hEquality, hAbbreviation, hPrefix, hSuffix, hSubstring, hLevenshtein, hJaroWinkler, hDice };
+
+/* The check's options: which heuristics run and their bounds. */
+struct Likeness {
+  bool on[8];
+  int bounds[8][2] = {{-1, -1}, {-1, -1}, {25, 30}, {25, 30}, {40, 50}, {50, 66}, {75, 85}, {60, 70}};
+  size_t shortest;
+  std::vector<std::string> abbreviations; /* `short=long` */
+  Likeness() {
+    static const char *const kName[8] = {"Equality", "Abbreviation", "Prefix", "Suffix",
+                                         "Substring", "Levenshtein", "JaroWinkler", "Dice"};
+    const char *check = "readability-suspicious-call-argument";
+    for (int h = 0; h < 8; ++h) {
+      on[h] = edg_tidy_option_bool(check, kName[h], TRUE) != 0;
+      if (h < hPrefix) continue;
+      const std::string name = kName[h];
+      bounds[h][0] = (int)edg_tidy_option_int(check, (name + "DissimilarBelow").c_str(), bounds[h][0]);
+      bounds[h][1] = (int)edg_tidy_option_int(check, (name + "SimilarAbove").c_str(), bounds[h][1]);
+    }
+    shortest = (size_t)edg_tidy_option_int(check, "MinimumIdentifierNameLength", 3);
+    abbreviations = tidy_option_items(check, "Abbreviations",
+        "addr=address;arr=array;attr=attribute;buf=buffer;cl=client;cnt=count;col=column;cpy=copy;"
+        "dest=destination;dist=distancedst=distance;elem=element;hght=height;i=index;idx=index;len=length;"
+        "ln=line;lst=list;nr=number;num=number;pos=position;ptr=pointer;ref=reference;src=source;srv=server;"
+        "stmt=statement;str=string;val=value;var=variable;vec=vector;wdth=width");
+  }
+};
+
+static const Likeness &likeness() {
+  static const Likeness l;
+  return l;
+}
+
 static bool abbreviated(const std::string &a, const std::string &b) {
-  static const char *const kTable[][2] = {
-      {"addr", "address"},   {"arr", "array"},      {"attr", "attribute"}, {"buf", "buffer"},
-      {"cl", "client"},      {"cnt", "count"},      {"col", "column"},     {"cpy", "copy"},
-      {"dest", "destination"}, {"dist", "distancedst=distance"}, {"elem", "element"},
-      {"hght", "height"},    {"i", "index"},        {"idx", "index"},      {"len", "length"},
-      {"ln", "line"},        {"lst", "list"},       {"nr", "number"},      {"num", "number"},
-      {"pos", "position"},   {"ptr", "pointer"},    {"ref", "reference"},  {"src", "source"},
-      {"srv", "server"},     {"stmt", "statement"}, {"str", "string"},     {"val", "value"},
-      {"var", "variable"},   {"vec", "vector"},     {"wdth", "width"}};
-  for (const auto &row : kTable) {
-    if ((a == row[0] && b == row[1]) || (b == row[0] && a == row[1])) return true;
+  for (const std::string &row : likeness().abbreviations) {
+    const size_t eq = row.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = row.substr(0, eq), value = row.substr(eq + 1);
+    if ((a == key && b == value) || (b == key && a == value)) return true;
   }
   return false;
 }
 
-enum Heuristic { hEquality, hAbbreviation, hPrefix, hSuffix, hSubstring, hLevenshtein, hJaroWinkler, hDice };
-
 static bool similar(const std::string &arg, const std::string &param, int h, bool above) {
-  static const int kBounds[8][2] = {{-1, -1}, {-1, -1}, {25, 30}, {25, 30},
-                                    {40, 50}, {50, 66}, {75, 85}, {60, 70}};
-  const int threshold = kBounds[h][above ? 1 : 0];
+  const int threshold = likeness().bounds[h][above ? 1 : 0];
   auto percentage = [](double x, double y) { return x / y * 100.0; };
   const std::string la = lower(arg), lp = lower(param);
   switch (h) {
@@ -2136,10 +2239,16 @@ static void suspicious_call(const Fn &f, an_expr_node_ptr e) {
   for (size_t i = 0; i < ptypes.size(); ++i) {
     for (size_t j = i + 1; j < ptypes.size(); ++j) {
       if (j >= anames.size()) continue;
-      if (anames[i].size() < 3 || anames[j].size() < 3 || pnames[i].size() < 3 || pnames[j].size() < 3) continue;
+      const size_t shortest = likeness().shortest;
+      if (anames[i].size() < shortest || anames[j].size() < shortest || pnames[i].size() < shortest ||
+          pnames[j].size() < shortest) {
+        continue;
+      }
+      if (anames[i].empty() || anames[j].empty() || pnames[i].empty() || pnames[j].empty()) continue;
       if (!types_compatible(atypes[i], ptypes[j]) || !types_compatible(atypes[j], ptypes[i])) continue;
       bool swapped = false;
       for (int h = 0; h < 8 && !swapped; ++h) {
+        if (!likeness().on[h]) continue;
         const bool a1p2 = similar(anames[j], pnames[i], h, true);
         const bool a2p1 = similar(anames[i], pnames[j], h, true);
         swapped = (a1p2 || a2p1) && !similar(anames[i], pnames[i], h, false) &&
@@ -2274,9 +2383,12 @@ static int count_uses(a_statement_ptr s, a_variable_ptr var) {
   return n;
 }
 
-static void binding_report(a_source_position *pos) {
-  tidy_report(pos, "modernize-use-structured-binding", "use a structured binding to decompose a pair");
+/* The hint is the declaration the fix writes, by transfer(). */
+static void binding_report(a_source_position *pos, const char *how) {
+  tidy_report(pos, "modernize-use-structured-binding", "use a structured binding to decompose a pair", how);
 }
+
+static const char *const binding_hints[] = {"auto", "const auto", "auto&", "const auto&"};
 
 static void structured_binding(a_statement_ptr block) {
   if (!cpp17_mode) return;
@@ -2310,7 +2422,7 @@ static void structured_binding(a_statement_ptr block) {
     }
     const size_t ls = t.rfind('\n', p);
     push_sem_diag(EDG_SEM_PLAIN, "modernize-use-structured-binding", line, 1,
-                  "use a structured binding to decompose a pair", NULL);
+                  "use a structured binding to decompose a pair", binding_hints[c1]);
     g_diags[g_diag_count - 1].col = (uint32_t)(p - (ls == std::string::npos ? 0 : ls + 1) + 1);
     return;
   }
@@ -2341,7 +2453,8 @@ static void structured_binding(a_statement_ptr block) {
       if (c1 < 0 || c1 != c2 || c != c1 || count_uses(block, pair) != 2) continue;
       a_decl_position_supplement_ptr d = pair->source_corresp.decl_pos_info;
       binding_report(d != NULL && d->specifiers_range.start.seq != 0 ? &d->specifiers_range.start
-                                                                     : &pair->source_corresp.decl_position);
+                                                                     : &pair->source_corresp.decl_position,
+                     binding_hints[c1]);
       continue;
     }
     /* X x; Y y; std::tie(x, y) = pair; */
@@ -2378,7 +2491,7 @@ static void structured_binding(a_statement_ptr block) {
     }
     if (before.size() != 2) continue;
     if (variable_of(tie.args[0]) != before[0] || variable_of(tie.args[1]) != before[1]) continue;
-    binding_report(&e->expr_range.start);
+    binding_report(&e->expr_range.start, "tie");
   }
 }
 
@@ -2581,6 +2694,10 @@ static void qualified_alias(a_type_ptr alias) {
     return;
   }
   if (tc->is_local_to_function) return;
+  if ((sc->is_class_member || sc->is_local_to_function) &&
+      edg_tidy_option_bool("readability-redundant-qualified-alias", "OnlyNamespaceScope", FALSE)) {
+    return;
+  }
   tidy_report(&sc->decl_position, "readability-redundant-qualified-alias",
               "type alias is redundant; use a using-declaration instead");
 }
@@ -2590,7 +2707,7 @@ static void qualified_alias(a_type_ptr alias) {
 static void redundant_typename() {
   unsigned line = 0, col = 0;
   int needs20 = 0;
-  const char *path = il_header.primary_source_file != NULL ? il_header.primary_source_file->full_name : NULL;
+  const char *path = tidy_target_path();
   for (int i = 0; path != NULL && edgtidy_modern_typename_candidate(path, i, &line, &col, &needs20); ++i) {
     if (needs20 && std_version < 202002) continue;
     push_sem_diag(EDG_SEM_PLAIN, "readability-redundant-typename", line, 1, "redundant 'typename'", NULL);
@@ -2652,6 +2769,83 @@ static void run(a_scope_ptr file) {
   }
 }
 
+/* ---- modernize-use-auto: initializers clang's matcher does not see ---- */
+
+static bool leaves_temporaries(an_expr_node_ptr e, int depth) {
+  if (e == NULL || depth > 32) return false;
+  if (e->kind == enk_temp_init || e->kind == enk_object_lifetime) return true;
+  if (e->kind != enk_operation) return false;
+  for (an_expr_node_ptr o = e->variant.operation.operands; o != NULL; o = o->next) {
+    if (leaves_temporaries(o, depth + 1)) return true;
+  }
+  return false;
+}
+
+/* `std::string s = static_cast<std::string>("x")` and casts of what binds a
+   temporary to a reference need cleanups, which hides the cast from clang. */
+static void use_auto_hidden(a_statement_ptr s) {
+  if (s->kind != stmk_init) return;
+  a_dynamic_init_ptr d = s->variant.dynamic_init;
+  a_variable_ptr v = d != NULL ? d->variable : NULL;
+  if (v == NULL || v->compiler_generated || v->type == NULL) return;
+  if (d->destructor == NULL && !(d->kind == dik_expression && leaves_temporaries(d->variant.expression, 0))) return;
+  tidy_report(&v->source_corresp.decl_position, "modernize-use-auto", "withdrawn");
+}
+
+/* ---- modernize-replace-auto-ptr: a copy moves the pointer away ---- */
+
+static bool is_auto_ptr(a_type_ptr t) {
+  if (t == NULL) return false;
+  t = skip_typerefs(t);
+  if (t->kind != tk_class && t->kind != tk_struct) return false;
+  const char *n = tidy_name(&t->source_corresp);
+  return n != NULL && strcmp(n, "auto_ptr") == 0 && tidy_in_std(&t->source_corresp);
+}
+
+/* The variable or member copied from, if `a` is one. */
+static void moved_from(an_expr_node_ptr a) {
+  an_expr_node_ptr e = a;
+  while (e != NULL && e->kind == enk_operation &&
+         (e->variant.operation.kind == eok_reference_to || e->variant.operation.kind == eok_lvalue_adjust ||
+          e->variant.operation.kind == eok_cast || e->variant.operation.kind == eok_base_class_cast ||
+          e->variant.operation.kind == eok_ref_indirect)) {
+    e = e->variant.operation.operands;
+  }
+  if (e == NULL) return;
+  const bool named = e->kind == enk_variable ||
+                     (e->kind == enk_operation && (e->variant.operation.kind == eok_dot_field ||
+                                                   e->variant.operation.kind == eok_points_to_field));
+  if (!named || !is_auto_ptr(e->type)) return;
+  tidy_report(&e->expr_range.start, "modernize-replace-auto-ptr", "use std::move to transfer ownership");
+}
+
+static void auto_ptr_construct(a_dynamic_init_ptr d) {
+  if (d == NULL || d->kind != dik_constructor) return;
+  a_routine_ptr c = d->variant.constructor.ptr;
+  if (c == NULL || !c->source_corresp.is_class_member || !is_auto_ptr((a_type_ptr)parent_class_of(c))) return;
+  an_expr_node_ptr a = d->variant.constructor.args;
+  if (a != NULL && a->next == NULL) moved_from(a);
+}
+
+static void auto_ptr_assign(an_expr_node_ptr e) {
+  if (e->kind == enk_temp_init) auto_ptr_construct(e->variant.init.dynamic_init);
+  if (e->kind != enk_operation) return;
+  an_expr_node_ptr o = e->variant.operation.operands;
+  if (o == NULL || o->kind != enk_routine || o->next == NULL || o->next->next == NULL) return;
+  a_routine_ptr f = o->variant.routine.ptr;
+  if (f == NULL || f->special_kind != sfk_operator || f->variant.opname_kind != onk_assign ||
+      !f->source_corresp.is_class_member || !is_auto_ptr((a_type_ptr)parent_class_of(f))) return;
+  moved_from(o->next->next);
+}
+
+static RegisterSem cleanup_reg([] {
+  SemExtension e;
+  e.statement = use_auto_hidden;
+  e.expr = auto_ptr_assign;
+  e.ctor = auto_ptr_construct;
+  return e;
+}());
+
 static RegisterSem reg([] {
   SemExtension e;
   e.scope = run;
@@ -2659,3 +2853,30 @@ static RegisterSem reg([] {
 }());
 
 }  // namespace tidymod
+
+/* ---- modernize-use-trailing-return-type: redeclarations ----------------- */
+
+/* The routine's own position is one declaration; clang reports each. */
+static void trailing_redeclarations(a_source_sequence_entry_ptr e) {
+  for (; e != NULL; e = e->next) {
+    if (e->entity.kind != iek_src_seq_secondary_decl) continue;
+    a_src_seq_secondary_decl_ptr sec = (a_src_seq_secondary_decl_ptr)e->entity.ptr;
+    if (sec->entity.kind != iek_routine) continue;
+    a_routine_ptr r = (a_routine_ptr)sec->entity.ptr;
+    if (r == NULL || r->compiler_generated || (r->special_kind != sfk_none && r->special_kind != sfk_operator)) continue;
+    if (r->is_template_function && !r->is_prototype_instantiation && !r->is_specialized) continue;
+    a_type_ptr t = skip_typerefs(r->type);
+    if (t == NULL || t->kind != tk_routine || t->variant.routine.return_type == NULL ||
+        skip_typerefs(t->variant.routine.return_type)->kind == tk_void) {
+      continue;
+    }
+    a_source_position pos = sec->decl_position;
+    tidy_report(&pos, "modernize-use-trailing-return-type", "use a trailing return type for this function");
+  }
+}
+
+static RegisterSem trailing_reg([] {
+  SemExtension e;
+  e.scope = [](a_scope_ptr s) { trailing_redeclarations(s->source_sequence_list); };
+  return e;
+}());

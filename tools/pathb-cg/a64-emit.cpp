@@ -88,6 +88,105 @@ struct A64Emit : Emit {
     if (u & 4095) op(s), r(d, size), comma(), r(a, size), imm((int64_t)(u & 4095)), nl();
   }
 
+  // ---- vectors (Advanced SIMD): the vectorizer's operations, on all 16 bytes of a register whatever the lanes in use are
+
+  static constexpr int T0 = V0 + 29 + 1, T1 = V0 + 30 + 1;   // this file's own (Ma64v)
+  void v(int g, const char *lanes) { o += 'v', n(g - 1 - V0), o += '.', t(lanes); }
+  void vop(const char *s, const char *l, int d, int a, int b) { op(s), v(d, l), comma(), v(a, l), comma(), v(b, l), nl(); }
+  void vone(const char *s, const char *ld, int d, const char *la, int a) { op(s), v(d, ld), comma(), v(a, la), nl(); }
+  void vshift(const char *s, const char *l, int d, int a, int64_t k) { op(s), v(d, l), comma(), v(a, l), imm(k), nl(); }
+  void vector(const MIns &i) {
+    const int cls = i.size, bytes = cls == LaneB ? 1 : cls == LaneH ? 2 : cls == W || cls == S ? 4 : 8, many = i.mod ? i.mod : 16 / bytes;
+    const bool fp = cls == S || cls == D;
+    const int d = i.d, a = i.a, b = i.b;
+    static const char *const Full[] = {"16b", "8h", "4s", "2d"}, *const Half[] = {"8b", "4h", "2s", "1d"};
+    const int lg = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3;
+    const char *const l = Full[lg];
+    switch (i.cc) {
+      case VConst:   // (both halves are the same)
+        if (!i.imm) return op("movi"), v(d, "16b"), t(", #0\n");
+        number(Scratch + 1, i.imm, 8);
+        return op("dup"), v(d, "2d"), t(", x17\n");
+      case VLow:
+        if (fp) return move(d, a, bytes);
+        if (bytes >= 4) return op("fmov"), r(d, bytes), comma(), r(a, bytes), nl();
+        return op("smov"), r(d, 8), comma(), v(a, bytes == 1 ? "b[0]" : "h[0]"), nl();
+      case VBcast:
+        if (fp) return op("dup"), v(d, l), comma(), v(a, bytes == 4 ? "s[0]" : "d[0]"), nl();
+        return op("dup"), v(d, l), comma(), r(a, bytes == 8 ? 8 : 4), nl();
+      case VAdd: return vop(fp ? "fadd" : "add", l, d, a, b);
+      case VSub: return vop(fp ? "fsub" : "sub", l, d, a, b);
+      case VMul: case VMull:
+        if (!fp && bytes == 8) break;   // (there is none: the vectorizer leaves such a loop)
+        return vop(fp ? "fmul" : "mul", l, d, a, b);
+      case VDiv: return vop("fdiv", l, d, a, b);
+      case VAnd: return vop("and", "16b", d, a, b);
+      case VOr: return vop("orr", "16b", d, a, b);
+      case VXor: return vop("eor", "16b", d, a, b);
+      case VAndn: return vop("bic", "16b", d, b, a);
+      case VShl: case VShr: case VSar: {
+        const int64_t k = i.imm & (8 * bytes - 1);   // (RVV's: the count's low bits)
+        if (!k) return move(d, a, 16);
+        return vshift(i.cc == VShl ? "shl" : i.cc == VShr ? "ushr" : "sshr", l, d, a, k);
+      }
+      case VEq: return vop("cmeq", l, d, a, b);
+      case VGt: return vop(i.imm ? "cmhi" : "cmgt", l, d, a, b);
+      case VCmpf:
+        switch (i.imm) {
+          case 0: return vop("fcmeq", l, d, a, b);
+          case 1: return vop("fcmgt", l, d, b, a);
+          case 2: return vop("fcmge", l, d, b, a);
+          case 4: return vop("fcmeq", l, d, a, b), vone("mvn", "16b", d, "16b", d);
+          default:   // (3: one of them is no number; 7: both are)
+            vop("fcmeq", l, T0, a, a), vop("fcmeq", l, T1, b, b), vop("and", "16b", d, T0, T1);
+            if (i.imm == 3) vone("mvn", "16b", d, "16b", d);
+            return;
+        }
+      case VMinmax: {
+        static const char *const S[] = {"smax", "smin", "umax", "umin"};
+        if (bytes < 8) return vop(S[i.imm], l, d, a, b);
+        vop(i.imm >= 2 ? "cmhi" : "cmgt", l, T0, a, b);   // (no such instruction for lanes of 8 bytes)
+        vop("bsl", "16b", T0, i.imm & 1 ? b : a, i.imm & 1 ? a : b);
+        return move(d, T0, 16);
+      }
+      case VMovx: {   // the first lanes of a, longer
+        const int from = (int)(i.imm & 15);
+        const char *s = i.imm & 16 ? "sxtl" : "uxtl";
+        int at = a;
+        for (int w = from, k = from == 1 ? 0 : from == 2 ? 1 : 2; w < bytes; w *= 2, k++) {
+          const int to = 2 * w == bytes ? d : T0;
+          vone(s, Full[k + 1], to, Half[k], at);
+          at = to;
+        }
+        return;
+      }
+      case VNarrow: return vone("xtn", Half[lg], d, Full[lg + 1], a);
+      case VTurn: {   // the first MANY lanes of a, the other way round
+        const int size = many * bytes;
+        if (size == 16) {
+          if (bytes == 8) return op("ext"), v(d, "16b"), comma(), v(a, "16b"), comma(), v(a, "16b"), t(", #8\n");
+          vone("rev64", l, T0, l, a);
+          return op("ext"), v(d, "16b"), comma(), v(T0, "16b"), comma(), v(T0, "16b"), t(", #8\n");
+        }
+        if (size == 8) return vone("rev64", l, d, l, a);
+        if (size == 4) return vone("rev32", l, d, l, a);
+        return vone("rev16", "16b", d, "16b", a);
+      }
+      case VSlide:   // the lanes from the one of number imm on (what comes in behind them is not read)
+        return op("ext"), v(d, "16b"), comma(), v(a, "16b"), comma(), v(a, "16b"), imm(i.imm * bytes), nl();
+      case VCvt:
+        switch ((int)i.imm & 15) {
+          case 0: return vone("sxtl", "2d", d, "2s", a), vone("scvtf", "2d", d, "2d", d);
+          case 1: return vone("scvtf", "4s", d, "4s", a);
+          case 2: return vone("fcvtzs", "2d", T0, "2d", a), vone("sqxtn", "2s", d, "2d", T0);   // (as the scalar one: the nearest int there is)
+          case 3: return vone("fcvtzs", "4s", d, "4s", a);
+          case 4: return vone("fcvtl", "2d", d, "2s", a);
+          case 5: return vone("fcvtn", "2s", d, "2d", a);
+        }
+    }
+    throw Error{"a vector operation"};
+  }
+
   // ---- atomic operations
 
   int copies = 0;
@@ -291,6 +390,7 @@ struct A64Emit : Emit {
         op("add"), r(i.d, 8), comma(), r(i.d, 8), t(", #:tprel_lo12_nc:"), symbol(a);
         return nl();
       }
+      case MVec: return vector(i);
       case MLoad: return load(i.d, i.mem, i.size, i.sign, i.sz);
       case MStore: return store(i.hasimm ? 0 : i.a, i.mem, i.size);
       case MAdd:

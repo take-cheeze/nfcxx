@@ -116,16 +116,39 @@ struct LowerOptions {
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
+  // FRAME_DEAD: say that a function's frame is its own between two calls ((own "frame")) and where its registers die
+  // ((dead R 8), from the liveness of the live roots), so that tools/pathb-cg makes a store to a register only where
+  // something may read it. --no-frame-dead leaves both out.
+  bool frame_dead = true;
+  // SLOW_RARE: the runtime's call of an operator that has an inline way in front of it starts a block that is rarely run
+  // ((unlikely)), which tools/pathb-cg puts behind the function's others and makes the stores of FRAME_DEAD in.
+  // --no-slow-rare leaves the statement out.
+  bool slow_rare = true;
+  // ACCESSOR_CELL: with --thread-state, the inlined sites of one accessor share a cache cell. --no-accessor-cell gives
+  // each site its own.
+  bool accessor_cell = true;
   // --no-jump-thread: a conditional jump to a test of the same register keeps its target (JUMP_THREAD, mrb_lower.cpp's
   // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
   bool jump_thread = true;
   bool cmp_direct = true;
+  // --no-kw-rebuild-elide: a body with named keywords and no `**` keeps the Hash of them that the bytecode rebuilds into the
+  // keyword register after KEYEND, though nothing reads it (KW_REBUILD, mrb_lower.cpp's elide_kw_rebuild).
+  bool kw_rebuild_elide = true;
   // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
   // ver_loops). --no-ver-loops keeps one copy.
   bool ver_loops = true;
+  // VEC_LOOPS: a counted loop over Arrays of Integers runs most of its iterations in code without tests, which the code
+  // generator's vectorizer takes (mrb_lower_vec.hpp). --no-vec-loops leaves the loop alone.
+  bool vec_loops = true;
   // Run a run of arithmetic in a copy when the registers it reads hold what a guard before it tests (mrb_lower.cpp's
   // ver_regions). --no-ver-regions keeps one copy.
   bool ver_regions = true;
+  // Give a small innermost loop that indexes Arrays an unboxed body (mrb_lower_plans.hpp's ver_kernel_plan). --no-ver-kernel
+  // leaves such a loop as it is.
+  bool ver_kernel = true;
+  // Let an unboxed loop body test once, before the loop, what its counter's range proves (mrb_lower_plans.hpp's vk_hoist_plan).
+  // --no-ver-hoist
+  bool ver_hoist = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
   // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines
@@ -150,12 +173,17 @@ struct LowerOptions {
   // default; --no-type-flow disables it.
   bool type_flow = true;
   bool array_elems = true;  // ARRAY_ELEMS: what the Arrays of each literal hold (--no-array-elems turns it off)
+  bool struct_flow = true;  // STRUCT_FLOW: the members of Struct classes have kinds (--no-struct-flow turns it off)
   // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method starts with a copy of its body on the argument
   // words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
   bool fast_entry = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
+  // COMPUTED_SEND_GUARD (on by default; --no-send-guard turns it off): a computed send does not turn the type flow off. The
+  // methods it may select take anything (flow_send_names), and the runtime refuses the names the facts rely on never
+  // being sent (mrbbc_send_guard_init). Needs static_dynamic_sends.
+  bool send_guard = true;
   // Static mixins (on by default; --no-static-mixins turns it off): the program's computed sends (`x.send(name, arg)`)
   // never include, extend or prepend -- the runtime raises NotImplementedError if one does -- so they do not turn off
   // direct binding of static sends or ancestor constant resolution.
@@ -166,14 +194,25 @@ struct LowerOptions {
   // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the runtime (mrbbc_binop) instead of a fast path
   // inlined at each operator site, which a flash-bound target cannot afford.
   bool no_flt_inline = false;
+  // FLONUM off (--no-flonum): the runtime is built with -DMRBBC_FLONUM=0 (every Float an object, a Symbol's word
+  // (index << 2) | 2). Only the 8-byte layout has flonums (mrbrt.h).
+  bool no_flonum = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
   // ISA_INLINE off (--no-isa-inline): x.is_a?(Array), kind_of?(String) and the like always call mrbbc_reflect. On, with a
   // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline
   // for the common receivers (an Array, String or Hash, or a small Integer); any other receiver calls the runtime.
   bool no_isa_inline = false;
+  // ITER_RANGE_STEP off (--no-iter-range-step): the step of each's loop over a Range is always the runtime's (mrbbc_it_each).
+  bool no_iter_range_step = false;
+  // ITER_RANGE_TEMP off (--no-iter-range-temp): the Range of `(a..b).each { }` is always made
+  bool no_iter_range_temp = false;
   // CORE_CONSTS off (--no-core-consts): only --closed-native's names are read once at the start. On, with closed constants,
   // the core classes and modules that every program starts with are among them unless the program assigns the name.
   bool no_core_consts = false;
+  // CONST_NARROW off (--no-const-narrow): one call of const_get, const_set or remove_const leaves the whole program without
+  // closed constants and constant slots. On, const_get changes nothing, and const_set or remove_const of a literal name keeps
+  // only the constants of that name (and the ones read through them) as lookups.
+  bool no_const_narrow = false;
   // CORE_FIRST off (--no-core-first): a send of a name the program defines always looks the method up first. On, in a
   // closed program whose definitions of the name cannot be on a core value's chain, an Array, String, Hash or closure
   // receiver of size, length, empty?, first, last, include?, key?, push, clear, getbyte, << or call (a small Integer of <<)
@@ -189,6 +228,26 @@ struct LowerOptions {
   // where the name has that one definition and is no builtin's, a call from a method or a method's block is direct.
   bool no_top_direct = false;
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  // FE_SELF_SITE off (--no-fe-self-site): a method's fast code in place at a call on self (FE_INLINE) tests the class and the
+  // slot count of its receiver again, as at any other call, though the body's IVAR_DIRECT guard has tested that object
+  bool no_fe_self_site = false;
+  // ATTR_SELF_SITE off (--no-attr-self-site): a call on self of no argument whose name the program has a reader for has
+  // no ATTR_SITE cell: it looks the method up (its inline cache is of one receiver object, not of a class)
+  bool no_attr_self_site = false;
+  // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
+  bool no_attr_site = false;
+  // CORE_REDEF: a program that defines again a method the core already has (a def or an alias of a core method's name in the
+  // body of a reopened core class or module) is refused; --allow-core-redef lowers it. Module mode never refuses it (the
+  // modules of an open world are not the whole program).
+  bool allow_core_redef = false;
+  // NUM_SHORT off (--no-num-short): to_i and a two-item literal min/max always call the runtime
+  bool no_num_short = false;
+  // FLT_ROUND off (--no-flt-round): abs, ceil and floor of an unboxed Float box it and send
+  bool no_flt_round = false;
+  // CORE_RESULTS off (--no-flow-core-results): a send only core answers, and a comparison, have no kind in type flow
+  bool no_flow_core_results = false;
+  // UNPACK_KINDS off (--no-unpack-kinds): what a multiple assignment reads from an Array (AREF) has no kind in type flow
+  bool no_unpack_kinds = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while
@@ -205,6 +264,16 @@ struct LowerOptions {
   std::string static_const_list;  // --static-const-list=FILE
   std::string sym_map;            // --sym-map=FILE: write "<index>\t<name>" for every entry of mrbbc_symtab (for offline tools under --strip-symtab)
   bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr
+  // UM_PLAIN (--no-um-plain turns it off): in a closed-world program that gives define_method a value as the body and calls
+  // instance_method, the runtime makes define_method of an UnboundMethod of a plain def an entry of the def's own number
+  // (mrbbc_um_plain), and every call runs whatever number its lookup gives
+  bool no_um_plain = false;
+  // --attr-link=FILE (ATTR_LINK): the classes whose self calls of the listed names are predicted to find the one method of that
+  // name a class_eval block defines (Rails' shared attribute methods), behind VERIFIED_DIRECT's lookup check. Lines:
+  // "reader NAME" / "writer NAME" (a name the def's body calls, which tells it from other defs of the name), "class NAME attr...".
+  std::string attr_link;
+  bool attr_link_count = false;  // --attr-link-count: each predicted call tells the runtime whether its lookup agreed (MRBBC_ATTR_LINK_STATS)
+  bool no_const_final = false;     // --no-const-final: a closed-world program may reassign and remove constants (mrbbc_consts_final)
   bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-inline-calls: a direct-bound call of a straight-line method (CALL_INLINE) is lowered as a call, not inlined into the
   // caller's frame
@@ -212,15 +281,34 @@ struct LowerOptions {
   // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
   // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
   bool no_rt_direct = false;
+  // --no-frame-reuse: FRAME_REUSE off; a function with a heap frame does not hand it back at its exit (mrbbc_frame_done), so
+  // every heap frame waits for a collection
+  bool no_frame_reuse = false;
+  // --no-blk-rec-dyn: BLK_REC_DYN off; a literal block given to a compact send whose name has no method that the lowering
+  // proved to only yield is a closure of the heap at once, not a record the runtime's send may keep on the stack
+  bool no_blk_rec_dyn = false;
+  // --no-blk-rec-wide: BLK_REC_WIDE off; a literal block is a record only at a site of a method's or the main program's
+  // body without a catch table, not in a block body or a body with rescue or ensure
+  bool no_blk_rec_wide = false;
+  // --no-kw-rec: KW_REC off; a compact send with literal keywords builds their Hash at the site as before, and a body that
+  // only binds its keywords gets a new empty Hash for a call without any
+  bool no_kw_rec = false;
+  // --thread-state: the runtime's state of one thread of execution is thread-local (a runtime built with MRBBC_THREADS=1): the
+  // lowered code declares the names it reaches so (the frame chain, the alias owner, the pending exit, the Float return's
+  // request), and keeps reaching them by name. The epochs stay the process's.
+  bool thread_state = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
   // --compact, --no-compact: the sites are runtime calls instead of inline fast paths (COMPACT in mrb_lower.cpp): a much
   // smaller output, slower code. -1: on for a program of 20000 bodies or more.
   int compact = -1;
+  // --big-endian: the target is big-endian (the code otherwise reads a little-endian word of a String in one load, WORD_LOAD;
+  // mrbrt.c refuses a big-endian target without MRBBC_BIG_ENDIAN).
+  bool big_endian = false;
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
-  bool ivar_slot_hints = false;
+  bool ivar_slot_hints = true;
   // --no-ivar-direct: no IVAR_DIRECT (a body's instance variable sites read the slots of self once a guard at its entry has
   // found self's class in the family of the body's class): every site takes its inline cache
   bool no_ivar_direct = false;

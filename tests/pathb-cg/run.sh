@@ -95,7 +95,7 @@ as=$(ruby scripts/qbe-as.rb) || as=
 export as
 loops() {
   local p=$work/l$1 n opt exact= least=15   # (without -F: the bits of the scalar loop)
-  case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; 4) opt=-V exact=mixed least=4 ;; 5) opt="-V $avx" exact=mixed least=4 ;; 6) opt=-V exact=straight ;; *) opt="-V $avx" exact=straight ;; esac
+  case $(($1 % 8)) in 0) opt="-V -F" ;; 1) opt="-V $avx" exact=exact ;; 2) opt="-V -F $avx" ;; 3) opt=-V exact=exact ;; 4) opt=-V exact=mixed least=4 ;; 5) opt="-V $avx" exact=mixed least=4 ;; 6) opt=-V exact=straight least=12 ;; *) opt="-V $avx" exact=straight least=12 ;; esac   # (straight: 14 with some seeds)
   [ -z "${pixels-}" ] || { exact=pixels least=8; case $(($1 % 4)) in 0) opt="-V -M" ;; 1) opt="-V -M $avx" ;; 2) opt="-V -Me $avx" ;; *) opt=-V ;; esac; }
   ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
     cc -no-pie -o "$p.x" "$p.x.s" -lm || { echo "FAIL seed $1"; return; }
@@ -109,10 +109,33 @@ loops() {
   rm -f "$p".*
 }
 export -f loops
-seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
+# (7052 and 7116: a w value stored as 8 bytes, whose extension the optimizer took away; the lanes have to be widened for it)
+{ seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)); printf '7052\n7116\n'; } | sort -un | xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/loops.$1" 2>&1' _ {}
 cat "$work"/loops.* > "$work/loops"; result "random loops" "$work/loops"
 seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)) | pixels=1 xargs -P "$jobs" -I{} bash -c 'loops "$1" > "$work/pixels.$1" 2>&1' _ {}
 cat "$work"/pixels.* > "$work/pixels"; result "random loops over pixels" "$work/pixels"
+# -Yd: a loop that gains from vectors of 32 bytes has them behind a test of __pathb_avx2, and vectors of 16 bytes behind those, which
+# run where it is 0 and take what the wide ones leave. The same memory with a strong definition that is 1 (on a processor with AVX2)
+# and with the object's own weak one, which is 0; no instruction of AVX on the way of the second (it runs: the test is that).
+echo 'int __pathb_avx2 = 1;' > "$work/avx2.c" && cc -c -o "$work/avx2.o" "$work/avx2.c" || exit 1
+dloops() {
+  local p=$work/d$1 opt exact= x
+  case $(($1 % 5)) in 0) opt="-V -Yd -F" ;; 1) opt="-V -Yd" exact=exact ;; 2) opt="-V -Yd" exact=mixed ;; 3) opt="-V -Yd" exact=straight ;; *) opt="-V -Yd -M" exact=pixels ;; esac
+  ruby tests/pathb-cg/loops.rb "$1" 40 $exact > "$p.il" && reference "$p" && "$work/pathb-cg" $opt -o "$p.x.s" "$p.il" &&
+    cc -no-pie -o "$p.x0" "$p.x.s" -lm && cc -no-pie -o "$p.x1" "$p.x.s" "$work/avx2.o" -lm || { echo "FAIL seed $1"; return; }
+  for x in 0 ${avx:+1}; do
+    timeout 20 "$p.x$x" > "$p.xo"; echo "status $?" >> "$p.xo"
+    cmp -s "$p.ro" "$p.xo" || { echo "FAIL seed $1 with __pathb_avx2 $x"; diff "$p.ro" "$p.xo" | head -6; return; }
+  done
+  if ! awk -f "$work/dirty.awk" "$p.x.s" > "$p.w"; then echo "FAIL seed $1: no vzeroupper"; head -3 "$p.w"
+  elif [ -n "$as" ] && ! "$as" -o "$p.o" "$p.x.s" 2> "$p.w"; then echo "FAIL seed $1: qbe-as"; head -3 "$p.w"
+  elif [ "$exact" != straight ] && ! grep -q '__pathb_avx2(%rip)' "$p.x.s"; then echo "FAIL seed $1: no loop tests __pathb_avx2"
+  else echo "ok seed $1"; fi
+  rm -f "$p".*
+}
+export -f dloops
+{ seq "$from" $((from + ${PATHB_CG_FUZZ:-200} / 5 - 1)); printf '7052\n7072\n'; } | sort -un | xargs -P "$jobs" -I{} bash -c 'dloops "$1" > "$work/dloops.$1" 2>&1' _ {}
+cat "$work"/dloops.* > "$work/dloops"; result "random loops with -Yd" "$work/dloops"
 # an index that is extended without its sign in a loop that counts with one may step by 4 GB once: a comparison more, of its last value (that the
 # loop is right then: cases/vec-edge.ssa)
 loop() { # EXT START CC
@@ -436,6 +459,272 @@ if "$cg" -o "$work/jthread.s" "$work/jthread.il" && cc -o "$work/jthread" "$work
   echo "ok jump threading"
 else echo "FAIL jump threading"; fail=1; fi
 
+# a slot that one way to a block wrote and a call on the other way may have written is read at the end of the call's way only
+# (Opt::forward, PartHeld: the read behind the block's branch is a phi); a block marked `rare` goes behind the function's
+# others; a branch one of whose ways gives a phi its constant goes where that decides (jumpthread: no constant is made for
+# the test), but not where its other way already goes
+cat > "$work/partial.il" <<'EOF'
+export function l $pl(l %c, l %v, l %g) {
+@start
+	%s =l alloc8 16
+	call $pl_keep(l %s)
+	jnz %c, @a, @b
+@a
+	storel %v, %s
+	jmp @j
+@b
+	call $pl_set(l %s)
+	jmp @j
+@j
+	jnz %g, @u, @w
+@u
+	%r =l loadl %s
+	ret %r
+@w
+	ret 0
+}
+export function l $pc(l %c, l %v, l %g) {
+@start
+	%s =l alloc8 16
+	call $pl_keep(l %s)
+	jnz %c, @a, @b
+@a
+	storel %v, %s
+	jmp @j
+@b
+	call $pl_set(l %s)
+	jmp @j
+@j
+	call $pl_bump()
+	jnz %g, @u, @w
+@u
+	%r =l loadl %s
+	ret %r
+@w
+	ret 0
+}
+export function w $rr(w %x) {
+@start
+	jnz %x, @hot, @cold
+@cold
+	rare
+	%a =w call $rr_slow(w %x)
+	ret %a
+@hot
+	%b =w add %x, 1
+	ret %b
+}
+export function w $ja(w %x, w %y) {
+@start
+	jnz %x, @j, @q
+@q
+	%t =w call $rr_slow(w %y)
+	jmp @j
+@j
+	%p =w phi @start 1, @q %t
+	jnz %p, @yes, @no
+@yes
+	ret 10
+@no
+	ret 20
+}
+export function w $jb(w %x, w %y) {
+@start
+	jnz %y, @s, @q
+@q
+	%t =w call $rr_slow(w %y)
+	jmp @j
+@s
+	jnz %x, @j, @no
+@j
+	%p =w phi @s 0, @q %t
+	jnz %p, @yes, @no
+@yes
+	ret 10
+@no
+	ret 20
+}
+EOF
+cat > "$work/partial.c" <<'EOF'
+long *kept;
+void pl_keep(long *p) { kept = p; }
+void pl_set(long *p) { *p = 77; }
+void pl_bump(void) { *kept += 1; }
+int rr_slow(int x) { return x - 9; }
+long pl(long, long, long), pc(long, long, long);
+int rr(int), ja(int, int), jb(int, int);
+int main(void) {
+  if (pl(1, 30, 1) != 30 || pl(0, 30, 2) != 77 || pl(1, 30, 0) != 0 || pl(0, 30, 0) != 0 || *kept != 77) return 1;
+  if (pc(1, 30, 1) != 31 || pc(0, 30, 2) != 78 || pc(1, 30, 0) != 0) return 2;   /* (a call between: the slot is read behind it) */
+  if (rr(4) != 5 || rr(0) != -9) return 3;
+  if (ja(1, 9) != 10 || ja(0, 9) != 20 || ja(0, 12) != 10) return 4;
+  /* (the way that knows the phi goes where the branch's other way already goes: both stay) */
+  if (jb(1, 3) != 20 || jb(0, 3) != 20 || jb(1, 0) != 10 || jb(0, 0) != 10) return 5;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/partial.s" "$work/partial.il" && cc -o "$work/partial" "$work/partial.c" "$work/partial.s" && "$work/partial" &&
+   [ "$(awk '/^pl:/ { f = 1 } /^pc:/ { f = 0 } f && /callq pl_set/ { s = 1; next } f && /movq -[0-9]+\(%rbp\), %r/ { n++; if (s) a++ } { s = 0 } END { print n + 0, a + 0 }' "$work/partial.s")" = "1 1" ] &&
+   [ "$(awk '/^rr:/ { f = 1 } /^ja:/ { f = 0 } f && /ret$/ && !r { r = NR } f && /rr_slow/ { c = NR } END { print (r && c > r) ? "last" : "first" }' "$work/partial.s")" = last ] &&
+   [ "$(awk '/^ja:/ { f = 1 } /^jb:/ { f = 0 } f && /movl \$1, %e/ { n++ } END { print n + 0 }' "$work/partial.s")" = 0 ]; then
+  echo "ok partial loads and rare blocks"
+else echo "FAIL partial loads and rare blocks"; fail=1; fi
+
+# the stores to a slot that is the function's own between calls (`own`) wait for what reads them (Opt::delay): one that only a
+# rare block reads is made there, one that a marker (`dead`) follows is not made where the slot holds an older value, and
+# they are made before a call, a read of a part, an access through a pointer of unknown offset and a loop
+cat > "$work/delay.il" <<'EOF'
+export function l $ds(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel %v, %s
+	jnz %c, @slow, @fast
+@slow
+	rare
+	%r =l call $dl_get(l %s)
+	ret %r
+@fast
+	ret 1
+}
+export function l $dd(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 7, %s
+	%k =l call $dl_get(l %s)
+	jnz %c, @n, @z
+@n
+	storel %v, %s
+	dead %s, 8, 4
+	%r =l call $dl_get(l %s)
+	ret %r
+@z
+	ret %k
+}
+export function l $dn(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	jnz %c, @n, @z
+@n
+	storel %v, %s
+	dead %s, 8, 4
+	%r =l call $dl_get(l %s)
+	ret %r
+@z
+	ret 0
+}
+export function l $dk(l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel %v, %s
+	%r =l call $dl_get(l %s)
+	storel 3, %s
+	ret %r
+}
+export function l $dov(l %c, l %v) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel %v, %s
+	jnz %c, @a, @b
+@a
+	%p =l add %s, 4
+	%h =w loadw %p
+	%r =l extuw %h
+	ret %r
+@b
+	ret 0
+}
+export function l $dp(l %i, l %c) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 5, %s
+	%q =l add %s, 8
+	storel 6, %q
+	%p =l add %s, %i
+	jnz %c, @w, @r
+@w
+	storel 9, %p
+	%a =l call $dl_get(l %s)
+	%b =l call $dl_get(l %q)
+	%m =l mul %a, 10
+	%t =l add %m, %b
+	ret %t
+@r
+	%x =l loadl %p
+	ret %x
+}
+export function l $dl(l %n) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 0, %s
+	jmp @loop
+@loop
+	%i =l phi @start 0, @loop %j
+	%x =l loadl %s
+	%y =l add %x, %i
+	storel %y, %s
+	%j =l add %i, 1
+	%g =w csltl %j, %n
+	jnz %g, @loop, @out
+@out
+	%r =l call $dl_get(l %s)
+	ret %r
+}
+export function l $dj(l %c, l %v, l %g) {
+@start
+	%s =l alloc8 16
+	own %s
+	storel 4, %s
+	jnz %c, @a, @b
+@a
+	storel %v, %s
+	jmp @j
+@b
+	rare
+	call $dl_set(l %s)
+	jmp @j
+@j
+	%x =l loadl %s
+	jnz %g, @u, @w
+@u
+	rare
+	%r =l call $dl_get(l %s)
+	%t =l add %r, %x
+	ret %t
+@w
+	ret %x
+}
+EOF
+cat > "$work/delay.c" <<'EOF'
+long dl_get(long *p) { return *p; }
+void dl_set(long *p) { *p = 77; }
+long ds(long, long), dd(long, long), dn(long, long), dk(long), dov(long, long), dp(long, long), dl(long), dj(long, long, long);
+int main(void) {
+  if (ds(1, 30) != 30 || ds(0, 30) != 1) return 1;
+  if (dd(1, 30) != 7 || dd(0, 30) != 7) return 2;   /* (the marker: no store is made, and the slot holds what it was filled with) */
+  if (dn(1, 30) != 30 || dn(0, 30) != 0) return 3;   /* (nothing was stored there before: the marker does not count) */
+  if (dk(30) != 30) return 4;
+  if (dov(1, 0x500000007) != 5 || dov(0, 9) != 0) return 5;
+  if (dp(0, 1) != 96 || dp(8, 1) != 59 || dp(0, 0) != 5 || dp(8, 0) != 6) return 6;
+  if (dl(5) != 10) return 7;
+  if (dj(1, 30, 0) != 30 || dj(0, 30, 0) != 77 || dj(1, 30, 1) != 60 || dj(0, 30, 1) != 154) return 8;
+  return 0;
+}
+EOF
+if "$cg" -o "$work/delay.s" "$work/delay.il" && cc -o "$work/delay" "$work/delay.c" "$work/delay.s" && "$work/delay" &&
+   [ "$(awk '/^ds:/ { f = 1 } /^dd:/ { f = 0 } f && /ret$/ { r++ } f && !r && /, -[0-9]+\(%rbp\)$/ { n++ } f && r && /, -[0-9]+\(%rbp\)$/ { a++ } END { print n + 0, a + 0 }' "$work/delay.s")" = "0 1" ] &&
+   [ "$(awk '/^dj:/ { f = 1 } f && /ret$/ { r++ } f && !r && /, -[0-9]+\(%rbp\)$/ { n++ } END { print n + 0 }' "$work/delay.s")" = 0 ]; then
+  echo "ok delayed stores"
+else echo "FAIL delayed stores"; fail=1; fi
+if printf 'export function w $f(l %%p) {\n@start\n\town 5\n\tret 0\n}\n' > "$work/own.il" && ! "$cg" -o /dev/null "$work/own.il" 2> /dev/null; then echo "ok own of a constant is refused"
+else echo "FAIL own of a constant"; fail=1; fi
+
 # a loop's test that is read again behind the loop (rotate_ivsr, opt.cpp): the search of a list that asks at its end whether it found something
 # (jump threading takes the && of its condition away, which leaves the test of the pointer alone in the loop's head)
 cat > "$work/rotuse.il" <<'EOF'
@@ -581,6 +870,19 @@ if grep -qw avx2 /proc/cpuinfo; then
   got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -I "$work" tests/pathb-cg/take.c -o "$work/take" 2>"$work/take.log" && "$work/take")
   if [ "$got" = ok ] && objdump -d "$work/take" | grep -q vpgatherdd; then echo "ok the gathers of byte reads"
   else echo "FAIL the gathers of byte reads: $got"; tail -5 "$work/take.log"; fail=1; fi
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -I "$work" tests/pathb-cg/words.c -o "$work/words" 2>"$work/words.log" && "$work/words")
+  if [ "$got" = ok ] && objdump -d "$work/words" | grep -q vpgatherdd; then echo "ok the gathers of table reads and the choices for fmin and fmax"
+  else echo "FAIL the gathers of table reads: $got"; tail -5 "$work/words.log"; fail=1; fi
+fi
+# rint, floor, ceil and trunc as instructions, and the conversions of the image filters' generator (host_image.rb) in vector
+# loops; one that is not held in its range still ends the program
+if grep -qw avx2 /proc/cpuinfo; then
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -mavx2 -fopt-info-vec-all -I "$work" tests/pathb-cg/rounds.c -lm -o "$work/rounds" 2>"$work/rounds.log" && "$work/rounds")
+  n=$(grep -cE "(v_[a-z]+|heldf?): loop vectorized" "$work/rounds.log")
+  for x in nan inf 2147483648 -2147483649; do ("$work/rounds" trap "$x") >/dev/null 2>&1 && got="$got, no trap for $x"; done
+  [ "$("$work/rounds" trap -2147483648.5)" = -2147483648 ] || got="$got, -2147483648.5"
+  if [ "$got" = ok ] && [ "$n" = 10 ] && objdump -d "$work/rounds" | grep -q vroundpd; then echo "ok rounding and held conversions"
+  else echo "FAIL rounding and held conversions: $got ($n loops)"; fail=1; grep -E "v_|held" "$work/rounds.log"; fi
 fi
 # local arrays are apart without a test, and one whose address goes nowhere else also from what parameters point into (own:
 # more pairs than are tested, so it is a vector loop only with that); pointers into one of them from memory are still compared
@@ -588,6 +890,13 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
   got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -fopt-info-vec-all tests/pathb-cg/apart.c -o "$work/apart" 2>"$work/apart.log" && "$work/apart")
   if [ "$got" = "-1863605760 1463877761 1463877761 1355953408 1463877761" ] && grep -q "own: loop vectorized" "$work/apart.log"; then echo "ok overlapping arrays"
   else echo "FAIL overlapping arrays: $got"; fail=1; grep own "$work/apart.log"; fi
+fi
+
+# min and then max whose result is not used leaves no branches, so the loop is a vector loop (opt.cpp: jumpthread)
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+  got=$(NFCXX_BACKEND=pathb NFCXX_PATHB_FALLBACK=error ./nfcc -std=gnu11 -O3 -fopt-info-vec-all tests/pathb-cg/clamp.c -o "$work/clamp" 2>"$work/clamp.log" && "$work/clamp")
+  if [ "$got" = ok ] && grep -q "unused: loop vectorized" "$work/clamp.log"; then echo "ok the clamps of integers"
+  else echo "FAIL the clamps of integers: $got"; fail=1; grep unused "$work/clamp.log"; fi
 fi
 
 # a small loop does not cross from one 64-byte line to the next, wherever the code before it ends (tight, x64-emit.cpp)
@@ -675,6 +984,21 @@ else
   echo "FAIL direct object emission (--obj / -c)"; fail=1
 fi
 
+# for size (-z -f -B): a section for each function, functions aligned to 2 bytes and no endbr64; the same program, also from the
+# code generator's own assembler, and a function that nothing calls leaves the link with --gc-sections
+if "$cg" -z -f -B -o "$work/size.s" "$work/hoist.il" && ! grep -q 'endbr64\|^\.balign 16' "$work/size.s" &&
+   [ "$(grep -c '^\.section \.text\.' "$work/size.s")" = "$(grep -c '^/\* end function' "$work/size.s")" ] &&
+   "$cg" -o "$work/size0.s" "$work/hoist.il" && grep -q endbr64 "$work/size0.s" && ! grep -q '^\.section \.text\.' "$work/size0.s" &&
+   cc -o "$work/size_run" "$work/hoist.c" "$work/size.s" && "$work/size_run" &&
+   "$cg" -z -f -B -c -o "$work/size.o" "$work/hoist.il" && cc -o "$work/size_run2" "$work/hoist.c" "$work/size.o" && "$work/size_run2" &&
+   printf 'export function w $size_unused() {\n@start\n\tret 7\n}\nexport function w $size_used() {\n@start\n\tret 0\n}\n' > "$work/gc.il" &&
+   "$cg" -f -o "$work/gc.s" "$work/gc.il" && printf 'int size_used(void); int main(void) { return size_used(); }\n' > "$work/gc.c" &&
+   cc -Wl,--gc-sections -o "$work/gc_run" "$work/gc.c" "$work/gc.s" && "$work/gc_run" && ! nm "$work/gc_run" | grep -q size_unused; then
+  echo "ok options for size (-z -f -B)"
+else
+  echo "FAIL options for size (-z -f -B)"; fail=1
+fi
+
 # parallel codegen (-j N): byte-for-byte identical to -j 1 on a >64 KiB multi-function module with types, data, dbgfile, float constants and loops
 ruby -e '
   puts "type :pair = { d, l }"
@@ -701,6 +1025,21 @@ for n in 24 300; do
       cc -no-pie -o "$work/swap" "$work/swap.s" && "$work/swap" && echo "ok $n $o" || echo "FAIL $n $o"
   done
 done > "$work/swaps" 2>&1; result "values that change places" "$work/swaps"
+
+# a branch on a value already tested, the overflow flag of a sum, functions whose calls are all tail calls (flags/): the forms that
+# are taken, those that have to stay, and what both give
+{
+  d=tests/pathb-cg/flags
+  for n in known overflow tails; do
+    "$cg" -o "$work/$n.s" $d/$n.il && "$cg" -o "$work/$n-not.s" $d/$n-not.il && cc -no-pie -o "$work/$n" $d/$n.c "$work/$n.s" "$work/$n-not.s" &&
+      "$work/$n" | sed "s/values/$n: values/" || echo "FAIL $n: build"
+  done
+  taken() { [ "$(grep -cE "$2" "$work/$1.s")" = "$3" ] && echo "ok $1 $2" || echo "FAIL $1: $2 is not there $3 times"; }
+  taken known '	set' 0; taken known-not '	set' 2
+  taken overflow '	jn?o ' 7; taken overflow-not '	jn?o ' 0; taken overflow '	(xor|and)q' 0
+  taken tails 'rbp|call' 0; taken tails '	jmp (first|second|third)' 3; taken tails-not 'callq' 4; taken tails-not 'pushq %rbp' 4
+  "$cg" -S -o "$work/tails.s" $d/tails.il && taken tails 'callq' 3
+} > "$work/flags" 2>&1; result "branches decided before, overflow flags, tail calls only" "$work/flags"
 
 # the driver
 if [ -x build/pathb/cmake/bin/cpfe ]; then

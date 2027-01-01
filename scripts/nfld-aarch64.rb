@@ -479,6 +479,8 @@ module Nfld
       put32(out, at, word(out, at) & 0xfc000000 | v >> 2 & 0x3ffffff)
     end
 
+    def words_in_place? = false
+
     def relocate_piece(out, base, s, rels, _skip)
       obj = s.obj
       addresses = obj.addresses
@@ -494,7 +496,7 @@ module Nfld
         info = rels[i + 1]
         addend = rels[i + 2]
         if info == strings_info && !strings.nil?
-          put32(out, base + off, strings[addend] + strings_addr)
+          put32(out, base + off, strings.merged_at(addend) + strings_addr)
           i += 3
           next
         end

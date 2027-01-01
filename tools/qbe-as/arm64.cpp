@@ -461,7 +461,7 @@ void Asm::map(char state) {
 	cur->mapping = state;
 	Sym *s = mark();
 	s->name = state == 'x' ? "$x" : "$d";
-	if (state == 'x' && arch == Arch::RISCV64 && !cur->said_arch) {
+	if (state == 'x' && riscv() && !cur->said_arch) {
 		cur->said_arch = true;
 		names.push_back(std::string("$x") + riscv_arch(rvc, rvv));
 		s->name = names.back();
@@ -495,7 +495,7 @@ void Asm::risc_place() {
 			refuse("code in a section that is not code");
 		cur->macho |= 0x400;
 	}
-	if (arch == Arch::RISCV64 && !cur->exec())
+	if (riscv() && !cur->exec())
 		refuse("code in a section that is not code");
 	line_insn();
 	map('x');

@@ -20,11 +20,12 @@ module PathbOptions
     "-fsigned-bitfields" => [nil, ["--unsigned_bit_fields"]], "-fno-unsigned-bitfields" => [nil, ["--unsigned_bit_fields"]],
     "-fno-char8_t" => ["--no_char8_t", ["--no_char8_t", "--char8_t"]], "-fchar8_t" => ["--char8_t", ["--no_char8_t", "--char8_t"]],
     "-fno-pack-struct" => [nil, ["--pack_alignment="]],
+    "-fcppamp" => ["--cppamp", ["--cppamp"]], "-fno-cppamp" => [nil, ["--cppamp"]],
     "-w" => ["-w", ["-w"]]
   }.freeze
 
   # the EDG options that pathb-cc and pathb-dump pass on, those of C++ alone, and GCC's spelling of the ones a C input needs too
-  CXX_ONLY = %w[--no_rtti --no_exceptions --no_char8_t --char8_t].freeze
+  CXX_ONLY = %w[--no_rtti --no_exceptions --no_char8_t --char8_t --cppamp].freeze
   C_SPELLING = { "--short_enums" => "-fshort-enums", "--unsigned_bit_fields" => "-funsigned-bitfields" }.freeze
 
   # changes DIAG (the EDG options of the compile) for OPTION; false when it is not one of these
@@ -156,14 +157,63 @@ module PathbOptions
   end
 
   def host_avx2?
-    File.read("/proc/cpuinfo").lines.any? { |l| l.start_with?("flags") && l.split.include?("avx2") }
+    host_flags.include?("avx2")
+  end
+
+  def host_flags
+    File.read("/proc/cpuinfo").lines.find { |l| l.start_with?("flags") }.to_s.split
   rescue SystemCallError
-    false
+    []
+  end
+
+  # Those with AVX-512 DQ and VL.
+  AVX512_ARCH = %w[
+    x86-64-v4 skylake-avx512 cannonlake icelake* cascadelake cooperlake tigerlake rocketlake sapphirerapids emeraldrapids graniterapids*
+    znver4 znver5
+  ].freeze
+
+  # And products and signed shifts of 64-bit lanes (vpmullq, vpsraq at 16 and 32 bytes: AVX-512 DQ and VL), where AVX2 may be used?
+  # -mno-avx512f, -mno-avx512dq and -mno-avx512vl say no; -mavx512dq with -mavx512vl, or a -march= name with them, yes.
+  def avx512?(isa)
+    return false unless avx2?(isa)
+
+    %w[f dq vl].each do |x|
+      said = isa.reverse.find { |o| o == "-mavx512#{x}" || o == "-mno-avx512#{x}" }
+      return false if said == "-mno-avx512#{x}"
+    end
+    return true if isa.include?("-mavx512dq") && isa.include?("-mavx512vl")
+
+    arch = isa.reverse.find { |x| x.start_with?("-march=") }
+    return false unless arch
+
+    name = arch.delete_prefix("-march=")
+    name == "native" ? host_flags.include?("avx512dq") && host_flags.include?("avx512vl") : match?(AVX512_ARCH, name)
   end
 
   # scripts/pathb-cc.rb's options for the -m options
   def machine_flags(isa)
-    avx2?(isa) ? ["--avx2"] : []
+    return [] unless avx2?(isa)
+
+    return ["--avx2"] unless avx512?(isa)
+
+    # zmm registers only where asked for, as GCC's default for the processors that have them is 32 bytes
+    wide = isa.reverse.find { |x| x.start_with?("-mprefer-vector-width=") } == "-mprefer-vector-width=512"
+    return ["--avx2", "--avx512"] unless wide
+
+    ["--avx2", "--avx512", avx512bw?(isa) ? "--zmmbw" : "--zmm"]
+  end
+
+  # And instructions on bytes and halves at 64 bytes (AVX-512 BW), where avx512? says yes: -mavx512bw, or a -march= name of AVX512_ARCH
+  # (all of which have it).
+  def avx512bw?(isa)
+    said = isa.reverse.find { |o| o == "-mavx512bw" || o == "-mno-avx512bw" }
+    return said == "-mavx512bw" if said
+
+    arch = isa.reverse.find { |x| x.start_with?("-march=") }
+    return false unless arch
+
+    name = arch.delete_prefix("-march=")
+    name == "native" ? host_flags.include?("avx512bw") : match?(AVX512_ARCH, name)
   end
 
   REFUSED = %w[

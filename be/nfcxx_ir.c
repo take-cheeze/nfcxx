@@ -314,6 +314,9 @@ static int ir_is_aggregate(a_type_ptr t)
 
 /* Windows x64 (pathb-dump --target=mingw64, docs/notes/pathb-windows.md): LLP64. The program's `long` prints as `int` (nf_put_unqualified_type
    in be/nfcxx_be.c), so the `long` this file writes is a 64-bit integer there as on the LP64 targets. */
+static int ir_asm_riscv(void);
+static const char *ir_s64(void);
+static const char *ir_u64(void);
 static int ir_win64(void)
 {
   return targ_sizeof_long == 4 && targ_sizeof_pointer == 8;
@@ -417,11 +420,19 @@ static int ir_is_complex_x87(a_type_ptr t)
          strcmp(s->source_corresp.name, "_Complex_long_double") == 0 && targ_ldbl_mant_dig != 53;
 }
 
+/* Targets whose C convention treats a long double as any 16-byte struct: Windows x64, and RV32, where gcc passes the
+   binary128 value by address and returns it through a hidden pointer. */
+static int ir_ld_is_struct(void)
+{
+  return ir_win64() || ir_asm_riscv();
+}
+
 /* The kind of x87 result of a function returning t: 1 for a long double (st(0)), 2 for a _Complex long double (st(0) and
    st(1)), 0 for any other type. */
 static int ir_x87_kind(a_type_ptr t)
 {
-  if (ir_win64()) return 0; /* Windows x64: a result of 16 or 32 bytes goes through the hidden pointer, like any struct */
+  /* Windows x64 and RV32 (ILP32): a result of 16 or 32 bytes goes through the hidden pointer, like any struct */
+  if (ir_ld_is_struct()) return 0;
   return ir_x87_mem(t) ? 1 : ir_is_complex_x87(t) ? 2 : 0;
 }
 
@@ -467,10 +478,10 @@ static int ir_is_memval(a_type_ptr t)
 }
 
 /* A value that the C calling convention returns as a struct (in registers or through a hidden pointer): an
-   aggregate or a 128-bit integer. Not a long double (its result goes through the x87 thunks), except on Windows x64. */
+   aggregate or a 128-bit integer. Not a long double (its result goes through the x87 thunks), except on Windows x64 and RV32. */
 static int ir_is_cabi_agg(a_type_ptr t)
 {
-  return ir_is_aggregate(t) || ir_is_i128(t) || (ir_win64() && ir_is_x87(t));
+  return ir_is_aggregate(t) || ir_is_i128(t) || (ir_ld_is_struct() && ir_is_x87(t));
 }
 
 static int ir_is_integer(a_type_ptr t)
@@ -802,7 +813,7 @@ static void ir_weak_decl(a_routine_ptr r);
    trailing pointer parameter, under the name __nfcxx_ldr_<symbol> (the real symbol is a thunk that returns the value in
    st(0); docs/notes/pathb-longdouble.md, "Calling convention"). */
 /* The x87 result kind of routine r (ir_x87_kind of its return type). EDG's own runtime (libC.a, the __c99_complex_*
-   routines it lowers complex arithmetic to) returns a _Complex long double through a hidden pointer like any struct, so
+   and __nfcxx_complex_* routines it lowers complex arithmetic to) returns a _Complex long double through a hidden pointer like any struct, so
    for those the kind is 0 and the call is an ordinary (sret ...) call. */
 static int ir_x87_rout_kind(a_routine_ptr r)
 {
@@ -810,7 +821,8 @@ static int ir_x87_rout_kind(a_routine_ptr r)
   int k;
   if (ft->kind != tk_routine || ft->variant.routine.return_type == NULL) return 0;
   k = ir_x87_kind(ft->variant.routine.return_type);
-  if (k == 2 && r->source_corresp.name != NULL && strncmp(r->source_corresp.name, "__c99_", 6) == 0 &&
+  if (k == 2 && r->source_corresp.name != NULL &&
+      (strncmp(r->source_corresp.name, "__c99_", 6) == 0 || strncmp(r->source_corresp.name, "__nfcxx_complex_", 16) == 0) &&
       r->function_def_number == NULL_function_def_number)
     return 0;
   return k;
@@ -1695,7 +1707,7 @@ static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $
 /* (borrow-layout (struct "N") SIZE ALIGN (field "F" OFF TYPE)...): which bytes of a struct are fields, so a borrow of
    the whole struct does not require its padding initialized (docs/notes/pathb-borrowck.md, "Semantic struct layouts").
    Printed at the end of the module for each struct a slot holds or points to or a function's result points to, and for the structs among its fields. A
-   struct with a field the checker does not describe (a bit-field, a virtual base, a long double, ...) gets no
+   struct with a field the checker does not describe (a virtual base, a _Float16, ...) gets no
    record, and the checker then requires all of its bytes, as for any struct without one. Direct bases and union members
    are described as ir_layout_record says: a union is a (union-of ...) field, whose bytes are padding to the checker. */
 static ir_tab ir_layout_tab;
@@ -1735,7 +1747,7 @@ static char *ir_layout_field_type(a_type_ptr t)
   if (s->kind == tk_union) {
     /* (union-of SIZE ALIGN ALT...): the members' types, overlapping at the union's offset. The checker requires none
        of its bytes (the active member is not known statically), but each member's subobjects may be borrowed there.
-       A member the checker does not describe (a bit-field, an __int128, a struct without a record) is left out: an
+       A member the checker does not describe (a bit-field, a _Float16, a struct without a record) is left out: an
        alternative only permits borrows of its subobjects, so a borrow of that member is refused, not accepted. */
     unsigned long long usz = ir_size_of(s), ual = ir_align_of(s);
     a_field_ptr m;
@@ -1752,6 +1764,11 @@ static char *ir_layout_field_type(a_type_ptr t)
   }
   if (s->kind != tk_integer && s->kind != tk_float) return NULL;
   txt = ir_capture_type(s, 1);
+  /* A scalar the IR holds as an object of 16 bytes (an __int128, an x87 long double, a _Float128: docs/notes/pathb-int128.md,
+     pathb-longdouble.md, pathb-float128.md) is the field (array 16 unsigned_char), the type every slot and copy of it has.
+     Each store of one is a copy of the 16 bytes (the helpers zero a long double's six bytes of padding), so the checker
+     requires them all, and no pointer field lies in them, as in a `long`. */
+  if (strcmp(txt, "(array 16 unsigned_char)") == 0 && ir_size_of(s) == 16) return txt;
   for (i = 0; ir_layout_prims[i] != NULL; i++)
     if (strcmp(txt, ir_layout_prims[i]) == 0) return txt;
   return NULL;
@@ -1784,9 +1801,10 @@ static int ir_layout_deps(a_type_ptr t, char **deps, int *ndeps)
   return 1;
 }
 
-/* One field of a record being built: its offset, size and alignment, its name and type text. */
+/* One field of a record being built: its offset, size and alignment, its name and type text. A bit-field has bits != 0:
+   its bits are [bit, bit + bits) counted from the start of the struct, off and size are the bytes that hold them. */
 typedef struct ir_layout_ent {
-  unsigned long long off, size, align;
+  unsigned long long off, size, align, bit, bits, data; /* data: a base's size without its tail padding, or 0 for any other field */
   const char *name;
   char *type;
 } ir_layout_ent;
@@ -1816,10 +1834,19 @@ static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
    union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
    none of its bytes, as for padding, since the active member is not known statically, and a member's subobjects may be
-   borrowed at the union's offset (a member the checker does not describe is left out of it). Refused: a virtual base,
-   a bit-field, another member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a
-   non-POD base without it, which is not the base's own type). */
+   borrowed at the union's offset (a member the checker does not describe is left out of it). A flexible array member is
+   not listed (it has no byte in the object). A named bit-field is a
+   field of type (bits BIT WIDTH) at the byte that holds its first bit (BIT is 0 to 7, the least significant bit first):
+   its own bits, whatever storage unit an access reads and writes around them; an unnamed one is padding and is not
+   listed. A base whose tail padding a later field reuses (the Itanium ABI places a derived member in the padding of a
+   non-POD base) is the five-element (field "<baseN>" OFF (struct "B") DATA): the base's own type, of which this object
+   holds the first DATA bytes only, the size of EDG's copy of the base without its tail padding. Refused: a virtual base,
+   a bit-field of more than 64 bits or of a 128-bit type (not read with bfload) or in a base's tail padding, another
+   member without a name, and any other overlap (a [[no_unique_address]] member's padding). */
 static int ir_layout_record(a_type_ptr s);
+
+static int ir_bf_layout(a_field_ptr f, unsigned long long parent_size, unsigned long long *uoff, unsigned *unit, unsigned *boff);
+static char *ir_bf_type(a_type_ptr t, int want_signed);
 
 /* 1 when class s has a virtual base, directly or through a base. */
 static int ir_layout_has_virtual_base(a_type_ptr s)
@@ -1865,10 +1892,36 @@ static int ir_layout_record(a_type_ptr s)
   char *deps[256];
   ir_layout_ent ents[256];
   int ndeps = 0, nents = 0, nbase = 0, nunion = 0, this_cap = 0, i, j;
-  unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
+  unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0, bitend = 0;
   a_field_ptr f;
   ir_layout_rec *r;
-  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return IR_NO(__LINE__);
+  if (s->kind == tk_union) {
+    /* A union object (a slot's type, or what a parameter points to: std::function's _Any_data): one field, the
+       (union-of ...) that a union member of a struct is. The checker reads (union "N") as a struct of that name. */
+    if (strncmp(name, "(union \"", 8) != 0 || (ft = ir_layout_field_type(s)) == NULL) return IR_NO(__LINE__);
+    if (!ir_layout_deps(s, deps, &ndeps)) return IR_NO(__LINE__);
+    marks = ir_layout_marks(name, s, 0, 0, marks);
+    if (ir_layout_n >= ir_layout_cap) {
+      ir_layout_cap = ir_layout_cap ? ir_layout_cap * 2 : 64;
+      ir_layout_recs = (ir_layout_rec *)realloc(ir_layout_recs, (size_t)ir_layout_cap * sizeof *ir_layout_recs);
+      if (ir_layout_recs == NULL) abort();
+    }
+    r = &ir_layout_recs[ir_layout_n++];
+    r->name = name;
+    r->text = ir_fmt("(borrow-layout %s %llu %llu (field \"<union0>\" 0 %s))\n%s", name, size, align, ft, marks);
+    r->ndeps = ndeps;
+    r->deps = (char **)malloc((size_t)(ndeps ? ndeps : 1) * sizeof *r->deps);
+    if (r->deps == NULL) abort();
+    memcpy(r->deps, deps, (size_t)ndeps * sizeof *deps);
+    r->skip = 0;
+    return 1;
+  }
+  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) {
+    /* NFCXX_LAYOUT_DEBUG also says the size: 0 is a class that is only declared in this file (a pimpl's Impl, sqlite3), which
+       is far more often the reason than a class of over 4096 bytes */
+    if (getenv("NFCXX_LAYOUT_DEBUG")) fprintf(stderr, "layout-size %s size %llu align %llu\n", name, size, align);
+    return IR_NO(__LINE__);
+  }
   if (extra != NULL) {
     a_base_class_ptr b;
     for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
@@ -1876,13 +1929,37 @@ static int ir_layout_record(a_type_ptr s)
   }
   if (ir_layout_has_virtual_base(s)) return ir_layout_opaque(s, name, size, align);
   for (f = s->variant.class_struct_union.field_list; f != NULL; f = f->next) {
-    unsigned long long off = (unsigned long long)f->offset, fa, fsz;
+    unsigned long long off = (unsigned long long)f->offset, fa, fsz, data = 0;
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
     a_type_ptr ftype = f->type;
     int is_this = 0;
-    if (f->is_bit_field) return IR_NO(__LINE__);
+    if (f->is_bit_field) {
+      /* The bits a bfload or bfstore of this member names (ir_bf_lval), which must be ones it can form. */
+      unsigned long long start = off * 8ULL + (unsigned long long)f->offset_bit_remainder, w = (unsigned long long)f->bit_size, uoff = 0;
+      unsigned unit = 0, boff = 0;
+      if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0' || w == 0) continue; /* padding */
+      if (ir_is_i128(f->type) || ir_bf_type(f->type, f->bit_field_is_signed != 0) == NULL) return IR_NO(__LINE__);
+      if (!ir_bf_layout(f, size, &uoff, &unit, &boff) || uoff * 8ULL + boff != start || start + w > size * 8ULL) return IR_NO(__LINE__);
+      for (i = 0; i < nents; i++)
+        if (strcmp(ents[i].name, f->source_corresp.name) == 0) return IR_NO(__LINE__);
+      if (nents >= 256) return IR_NO(__LINE__);
+      ents[nents].off = start / 8ULL;
+      ents[nents].size = (start + w + 7ULL) / 8ULL - start / 8ULL;
+      ents[nents].align = 1;
+      ents[nents].bit = start;
+      ents[nents].bits = w;
+      ents[nents].data = 0;
+      ents[nents].name = f->source_corresp.name;
+      ents[nents].type = ir_fmt("(bits %llu %llu)", start % 8ULL, w);
+      nents++;
+      continue;
+    }
     if (f->is_optimized_empty_class) continue;
+    /* A flexible array member (`T v[];`, `T v[0]`, the last member) takes no byte of the object: the record is of the members
+       before it, and what the checker knows of the struct is those sizeof bytes. An access to an element lies outside them,
+       which the checker refuses for a place it tracks, so only functions that keep to the header get a summary. */
+    if (fs->kind == tk_array && f->next == NULL && ir_size_of(fs) == 0 && f->source_corresp.name != NULL && f->source_corresp.name[0] != '\0') continue;
     if (ir_is_base_storage(extra, f)) {
       a_base_class_ptr b;
       a_type_ptr real = NULL;
@@ -1892,9 +1969,10 @@ static int ir_layout_record(a_type_ptr s)
             real = fs;
           } else if (ir_size_of(fs) < ir_size_of(b->type)) {
             /* EDG's copy of a non-POD base "without its tail padding" (__b_N). The base's own object is described, as
-               it is the same storage; if a derived member reuses the padding it overlaps the field, which the check
-               below refuses. */
+               it is the same storage; if a later field reuses the padding, the field says how many bytes are the
+               base's (below). */
             real = skip_typerefs(b->type);
+            data = ir_size_of(fs);
           }
         }
       if (real == NULL) return IR_NO(__LINE__);
@@ -1917,12 +1995,21 @@ static int ir_layout_record(a_type_ptr s)
     for (i = 0; i < nents; i++)
       if (strcmp(ents[i].name, fname) == 0) return IR_NO(__LINE__);
     if (nents >= 256) return IR_NO(__LINE__);
-    if ((ft = ir_layout_field_type(ftype)) == NULL) return IR_NO(__LINE__);
+    if ((ft = ir_layout_field_type(ftype)) == NULL) {
+      /* NFCXX_LAYOUT_DEBUG also names the field and the type that is not described (the element type of an array) */
+      if (getenv("NFCXX_LAYOUT_DEBUG"))
+        fprintf(stderr, "layout-field %s field \"%s\" size %llu type %s\n", name, fname, (unsigned long long)ir_size_of(ftype),
+                ir_capture_type(ir_layout_base(ftype), 1));
+      return IR_NO(__LINE__);
+    }
     fa = ir_align_of(ftype);
     fsz = ir_size_of(ftype);
     ents[nents].off = off;
     ents[nents].size = fsz;
     ents[nents].align = fa;
+    ents[nents].bit = off * 8ULL;
+    ents[nents].bits = 0;
+    ents[nents].data = data;
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
@@ -1932,16 +2019,31 @@ static int ir_layout_record(a_type_ptr s)
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
   for (i = 1; i < nents; i++)
-    for (j = i; j > 0 && ents[j - 1].off > ents[j].off; j--) {
+    for (j = i; j > 0 && ents[j - 1].bit > ents[j].bit; j--) {
       ir_layout_ent t = ents[j];
       ents[j] = ents[j - 1];
       ents[j - 1] = t;
     }
+  /* No two fields share a byte, but bit-fields, which share no bit (bitend: where the bits of the last one end). */
   for (i = 0; i < nents; i++) {
     unsigned long long off = ents[i].off, fa = ents[i].align;
-    if (off < end || off % fa != 0 || align < fa || off + ents[i].size > size) return IR_NO(__LINE__);
-    end = off + ents[i].size;
-    fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+    unsigned long long fsz = ents[i].size;
+    if (ents[i].bits != 0) {
+      if (off < end || ents[i].bit < bitend || off + ents[i].size > size) return IR_NO(__LINE__);
+      bitend = ents[i].bit + ents[i].bits;
+      fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+      continue;
+    }
+    if (off < end || off < (bitend + 7ULL) / 8ULL || off % fa != 0 || align < fa || off + fsz > size) return IR_NO(__LINE__);
+    /* The next field lies in this base's tail padding: the base takes its data size here (a bit-field there stays refused). */
+    if (i + 1 < nents && ents[i + 1].off < off + fsz && ents[i + 1].bits == 0 && ents[i].data > 0 && ents[i].data < fsz &&
+        ents[i + 1].off >= off + ents[i].data) {
+      fsz = ents[i].data;
+      fields = ir_fmt("%s (field \"%s\" %llu %s %llu)", fields, ents[i].name, off, ents[i].type, fsz);
+    } else {
+      fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
+    }
+    end = off + fsz;
   }
   if (ir_layout_n >= ir_layout_cap) {
     ir_layout_cap = ir_layout_cap ? ir_layout_cap * 2 : 64;
@@ -2025,7 +2127,7 @@ static void ir_layout_note(a_type_ptr t)
   if (!ir_borrow || t == NULL) return;
   s = skip_typerefs(t);
   if (s->kind == tk_pointer) s = skip_typerefs(s->variant.pointer.type);
-  if (s->kind == tk_class || s->kind == tk_struct) (void)ir_layout_struct(s);
+  if (s->kind == tk_class || s->kind == tk_struct || s->kind == tk_union) (void)ir_layout_struct(s);
 }
 
 /* The locals declared so far and still open, most recent first. A block end closes the ones declared inside it; a return
@@ -2608,15 +2710,98 @@ typedef struct ir_tmp_use {
   int zeroed; /* its declaration zeroes it before its full expression (ir_tmp_zeroed) */
   int loop;   /* the loop that this is in (ir_loop_cur) */
   int literal; /* a compound literal whose address is stored (ir_tmp_bind): it lives as long as its block */
+  int ix;      /* its place in the list */
   struct ir_tmp_use *next;
 } ir_tmp_use;
 static ir_tmp_use *ir_tmp_uses = NULL, **ir_tmp_uses_end = &ir_tmp_uses;
 
+/* Hash tables by text. A large function has tens of thousands of temporaries and a body of megabytes: what ir_tmp_write and
+   the functions below ask of each temporary, object or line is looked up, not searched for. */
+typedef struct ir_map_ent {
+  const char *key; /* not owned: it outlives the table */
+  size_t n;
+  void *val;
+} ir_map_ent;
+typedef struct ir_map {
+  ir_map_ent *e;
+  size_t cap, n;
+} ir_map;
+
+static ir_map_ent *ir_map_find(const ir_map *m, const char *key, size_t n)
+{
+  size_t h = 14695981039346656037ULL, k;
+  for (k = 0; k < n; k++) h = (h ^ (unsigned char)key[k]) * 1099511628211ULL;
+  for (k = h & (m->cap - 1);; k = (k + 1) & (m->cap - 1))
+    if (m->e[k].key == NULL || (m->e[k].n == n && memcmp(m->e[k].key, key, n) == 0)) return &m->e[k];
+}
+
+static void *ir_map_get(const ir_map *m, const char *key, size_t n)
+{
+  return m->cap == 0 ? NULL : ir_map_find(m, key, n)->val;
+}
+
+/* Where KEY's value is kept, NULL until it is set. */
+static void **ir_map_slot(ir_map *m, const char *key, size_t n)
+{
+  ir_map_ent *f;
+  if (2 * (m->n + 1) > m->cap) {
+    ir_map old = *m;
+    size_t k;
+    m->cap = old.cap == 0 ? 64 : old.cap * 2;
+    m->e = (ir_map_ent *)calloc(m->cap, sizeof *m->e);
+    if (m->e == NULL) abort();
+    for (k = 0; k < old.cap; k++)
+      if (old.e[k].key != NULL) *ir_map_find(m, old.e[k].key, old.e[k].n) = old.e[k];
+    free(old.e);
+  }
+  f = ir_map_find(m, key, n);
+  if (f->key == NULL) {
+    f->key = key;
+    f->n = n;
+    m->n++;
+  }
+  return &f->val;
+}
+
+static void ir_map_free(ir_map *m)
+{
+  free(m->e);
+  memset(m, 0, sizeof *m);
+}
+
+static ir_map ir_tmp_map;    /* the temporaries by name */
+static int ir_tmp_count = 0; /* how many there are */
+static int ir_tmp_odd = 0;   /* one is no slot, $"NAME": ir_tmp_named searches them all */
+
+/* The next slot operand, $"NAME", of DATA from *P to END, at *AT and *N bytes long; 0 when there is none. Every string is
+   read whole, so that a quote in one does not start another. */
+static int ir_next_slot(const char *data, size_t *p, size_t end, size_t *at, size_t *n)
+{
+  size_t start = *p, i = start, q;
+  while (i < end) {
+    if (data[i] != '"') {
+      i++;
+      continue;
+    }
+    for (q = i + 1; q < end && data[q] != '"'; q++)
+      if (data[q] == '\\') q++;
+    if (q >= end) break;
+    if (i > start && data[i - 1] == '$') {
+      *at = i - 1;
+      *n = q + 2 - i;
+      *p = q + 1;
+      return 1;
+    }
+    i = q + 1;
+  }
+  *p = end;
+  return 0;
+}
+
 static ir_tmp_use *ir_tmp_use_of(const char *op)
 {
-  ir_tmp_use *u;
-  for (u = ir_tmp_uses; u != NULL; u = u->next)
-    if (strcmp(u->op, op) == 0) return u;
+  ir_tmp_use *u = (ir_tmp_use *)ir_map_get(&ir_tmp_map, op, strlen(op));
+  if (u != NULL) return u;
   u = (ir_tmp_use *)malloc(sizeof *u);
   if (u == NULL) abort();
   u->op = ir_dup(op);
@@ -2626,6 +2811,9 @@ static ir_tmp_use *ir_tmp_use_of(const char *op)
   u->loop = 0;
   u->literal = 0;
   u->next = NULL;
+  u->ix = ir_tmp_count++;
+  if (strncmp(op, "$\"", 2) != 0) ir_tmp_odd = 1;
+  *ir_map_slot(&ir_tmp_map, u->op, strlen(u->op)) = u;
   *ir_tmp_uses_end = u;
   ir_tmp_uses_end = &u->next;
   return u;
@@ -2812,11 +3000,7 @@ static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const ch
   char *def;
   int casts = 0;
   size_t k;
-  if (value[0] != '%') {
-    for (u = ir_tmp_uses; u != NULL; u = u->next)
-      if (strcmp(u->op, value) == 0) val = u;
-    return val;
-  }
+  if (value[0] != '%') return (ir_tmp_use *)ir_map_get(&ir_tmp_map, value, strlen(value));
   def = ir_tmp_let(data, len, p, value); /* the register's definition, which comes before */
   /* a cast of a cast: `const int *p = (int[]){1, 2};` */
   while (def != NULL && casts++ < 4 && strstr(def, ") (bitcast (ptr ") != NULL && strrchr(def, '%') != NULL && strrchr(def, '%') > strstr(def, "(bitcast"))
@@ -2825,8 +3009,20 @@ static ir_tmp_use *ir_tmp_named(const char *data, size_t len, size_t p, const ch
   k = strlen(def);
   if (!ir_line_mentions(def, 0, k, ") (bitcast (ptr ") && !ir_line_mentions(def, 0, k, ") (offset $\"")) return NULL;
   if (ir_line_mentions(def, 0, k, ") (bitcast (ptr (const ") || !ir_line_mentions(def, 0, k, ") (bitcast (ptr ")) *literal = 0;
-  for (u = ir_tmp_uses; u != NULL; u = u->next)
-    if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
+  if (ir_tmp_odd) {
+    for (u = ir_tmp_uses; u != NULL; u = u->next)
+      if (ir_line_mentions(def, 0, k, ir_fmt(" %s)", u->op)) || ir_line_mentions(def, 0, k, ir_fmt("(offset %s ", u->op))) val = u;
+  } else { /* the last in the list of those that DEF names, as ` OP)` or `(offset OP ` */
+    size_t q = 0, at, n;
+    while (ir_next_slot(def, &q, k, &at, &n)) {
+      if (at + n >= k) continue;
+      if (!(def[at + n] == ')' && at > 0 && def[at - 1] == ' ') &&
+          !(def[at + n] == ' ' && at >= 8 && strncmp(def + at - 8, "(offset ", 8) == 0))
+        continue;
+      u = (ir_tmp_use *)ir_map_get(&ir_tmp_map, def + at, n);
+      if (u != NULL && (val == NULL || u->ix > val->ix)) val = u;
+    }
+  }
   return val;
 }
 
@@ -2839,6 +3035,24 @@ static int ir_cl_is_array(const char *op)
   return 0;
 }
 
+/* The slots that the function body declares: (decl OP val) and (decl OP ref). */
+static ir_map ir_decls_val, ir_decls_ref;
+
+static void ir_body_decls(const char *data, size_t len)
+{
+  const char *p = data, *end = data + len;
+  while (p < end && (p = (const char *)memchr(p, '(', (size_t)(end - p))) != NULL) {
+    if (end - p > 8 && strncmp(p, "(decl $\"", 8) == 0) {
+      size_t q = (size_t)(p - data) + 6, at, n;
+      if (ir_next_slot(data, &q, len, &at, &n) && len - at - n >= 5) {
+        if (strncmp(data + at + n, " val)", 5) == 0) *ir_map_slot(&ir_decls_val, data + at, n) = (void *)data;
+        if (strncmp(data + at + n, " ref)", 5) == 0) *ir_map_slot(&ir_decls_ref, data + at, n) = (void *)data;
+      }
+    }
+    p++;
+  }
+}
+
 /* Bind the temporary that VALUE names to the scope of DEST, if DEST extends it. */
 static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *value, const char *dest, unsigned long long off, int literal, int ilist)
 {
@@ -2847,9 +3061,9 @@ static void ir_tmp_bind(const char *data, size_t len, size_t p, const char *valu
   int bound;
   if (val == NULL || val->uses != 1 || val->ref != NULL) return;
   if (literal && !ilist) val->literal = 1;
-  bound = (literal || ilist) && ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", dest));
+  bound = (literal || ilist) && ir_map_get(&ir_decls_val, dest, strlen(dest)) != NULL;
   for (m = ir_ref_members; m != NULL && !bound; m = m->next) bound = m->off == off && strcmp(m->op, dest) == 0;
-  if (bound || (off == 0 && ir_line_mentions(data, 0, len, ir_fmt("(decl %s ref)", dest)))) val->ref = ir_dup(dest);
+  if (bound || (off == 0 && ir_map_get(&ir_decls_ref, dest, strlen(dest)) != NULL)) val->ref = ir_dup(dest);
 }
 
 /* `const int &i = n + 1;`: the temporary lives as long as the reference bound to it. Its address, or that of a member of it, is
@@ -2943,6 +3157,7 @@ static void ir_tmp_widen(const char *data, size_t len);
 typedef struct ir_reg_at {
   size_t at;
   const char *op;
+  int j; /* the object's place in ir_obl */
 } ir_reg_at;
 
 /* The destination slots of the whole-object copies of a constant image, `(copy N $"S" @...)`, in the text: spans of it, found in
@@ -2978,56 +3193,103 @@ static ir_image_dest *ir_image_copies(const char *data, size_t len, int *count)
   return out;
 }
 
+typedef struct ir_reg_obl {
+  const char *op;
+  int j, image, live;
+  size_t dropped; /* 1 + where the last line that destroys it starts */
+} ir_reg_obl;
+
+static int ir_reg_cmp(const void *a, const void *b)
+{
+  const ir_reg_at *x = (const ir_reg_at *)a, *y = (const ir_reg_at *)b;
+  if (x->at != y->at) return x->at < y->at ? -1 : 1;
+  return x->j < y->j ? -1 : x->j > y->j;
+}
+
+/* The registrations, in the order of the text and, within a line, of the objects. */
 static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
 {
   ir_reg_at *regs = NULL;
-  int n = 0, cap = 0, j;
-  int nimages = 0;
+  ir_reg_obl *obls;
+  ir_map by_slot = {0}, by_name = {0}, marked = {0}, copied = {0};
+  int n = 0, cap = 0, j, nimages = 0, k;
   ir_image_dest *images;
+  const char *m, *end = data + len;
+  size_t i = 0;
   *count = 0;
   if (!ir_borrow || ir_obl_n == 0) return NULL;
   images = ir_image_copies(data, len, &nimages);
+  for (k = 0; k < nimages; k++) *ir_map_slot(&copied, images[k].op, images[k].n) = (void *)data;
+  for (m = data; m < end && (m = (const char *)memchr(m, '\005', (size_t)(end - m))) != NULL; m++) { /* \005OP\002 */
+    const char *stop = (const char *)memchr(m + 1, '\002', (size_t)(end - m - 1));
+    if (stop != NULL) *ir_map_slot(&marked, m + 1, (size_t)(stop - m - 1)) = (void *)data;
+  }
+  obls = (ir_reg_obl *)calloc((size_t)ir_obl_n, sizeof *obls);
+  if (obls == NULL) abort();
   for (j = 0; j < ir_obl_n; j++) {
     const char *op = ir_obl[j];
-    char *mark = ir_fmt("\005%s\002", op), *drop = ir_fmt("(drop-state %s)", op + 1);
-    size_t i = 0;
-    int live = 0, image = 0;
-    if (ir_line_mentions(data, 0, len, mark)) { /* registered by a constructor call or a declaration */
+    size_t ol = strlen(op);
+    ir_reg_obl *o = &obls[j];
+    o->op = op;
+    o->j = j;
+    if (ir_map_get(&marked, op, ol) != NULL) { /* registered by a constructor call or a declaration */
       /* ... but `c ? T{} : f()` can make a temporary by a copy of a constant image too */
-      int k;
-      for (k = 0; k < nimages && !image; k++)
-        image = strlen(op) == images[k].n && strncmp(op, images[k].op, images[k].n) == 0;
-      if (!image || ir_line_mentions(data, 0, len, ir_fmt("(decl %s val)", op))) continue;
+      o->image = ir_map_get(&copied, op, ol) != NULL;
+      if (!o->image || ir_map_get(&ir_decls_val, op, ol) != NULL) continue;
     }
-    while (i < len) {
-      size_t eol = i, p;
-      while (eol < len && data[eol] != '\n') eol++;
-      p = i;
-      while (p < eol && data[p] == ' ') p++;
-      if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
-      if (image) {
-        const char *to = strncmp(data + p, "(copy ", 6) == 0 ? (const char *)memchr(data + p + 6, ' ', eol - p - 6) : NULL;
-        size_t ol = strlen(op);
-        live = to == NULL || (size_t)(data + eol - to) < ol + 4 || strncmp(to + 1, op, ol) != 0 || strncmp(to + 1 + ol, " @", 2) != 0;
-      }
-      if (ir_line_mentions(data, p, eol, drop)) {
-        live = 0;
-      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' && data[p] != '\010' &&
-                 strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
-                 ir_line_mentions(data, p, eol, op)) {
-        if (n == cap) {
-          cap = cap == 0 ? 4 : cap * 2;
-          regs = (ir_reg_at *)realloc(regs, (size_t)cap * sizeof *regs);
-          if (regs == NULL) abort();
-        }
-        regs[n].at = i;
-        regs[n].op = op;
-        n++;
-        live = 1;
-      }
-      i = eol + 1;
-    }
+    *ir_map_slot(&by_slot, op, ol) = o;
+    *ir_map_slot(&by_name, op + 1, ol - 1) = o;
   }
+  while (i < len) {
+    const char *nl = (const char *)memchr(data + i, '\n', len - i);
+    size_t eol = nl != NULL ? (size_t)(nl - data) : len, p = i, q, at, sn;
+    int uses;
+    ir_reg_obl *o;
+    while (p < eol && data[p] == ' ') p++;
+    if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
+    for (q = p; q + 13 <= eol; q++) { /* (drop-state "NAME") */
+      size_t e;
+      if (data[q] != '(' || strncmp(data + q, "(drop-state \"", 13) != 0) continue;
+      for (e = q + 13; e < eol && data[e] != '"'; e++)
+        if (data[e] == '\\') e++;
+      if (e + 1 >= eol || data[e + 1] != ')') continue;
+      o = (ir_reg_obl *)ir_map_get(&by_name, data + q + 12, e + 1 - (q + 12));
+      if (o != NULL) {
+        o->live = 0;
+        o->dropped = i + 1;
+      }
+    }
+    uses = p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' && data[p] != '\010' &&
+           strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0;
+    q = p;
+    while (uses && ir_next_slot(data, &q, eol, &at, &sn)) {
+      o = (ir_reg_obl *)ir_map_get(&by_slot, data + at, sn);
+      if (o == NULL || o->dropped == i + 1) continue;
+      if (o->image) { /* at each copy of the image to it */
+        const char *to = strncmp(data + p, "(copy ", 6) == 0 ? (const char *)memchr(data + p + 6, ' ', eol - p - 6) : NULL;
+        if (to == NULL || to + 1 != data + at || (size_t)(data + eol - to) < sn + 4 || strncmp(to + 1 + sn, " @", 2) != 0) continue;
+      } else if (o->live) {
+        continue;
+      }
+      if (n == cap) {
+        cap = cap == 0 ? 4 : cap * 2;
+        regs = (ir_reg_at *)realloc(regs, (size_t)cap * sizeof *regs);
+        if (regs == NULL) abort();
+      }
+      regs[n].at = i;
+      regs[n].op = o->op;
+      regs[n].j = o->j;
+      n++;
+      o->live = o->image ? 0 : 1;
+    }
+    i = eol + 1;
+  }
+  if (n > 1) qsort(regs, (size_t)n, sizeof *regs, ir_reg_cmp);
+  ir_map_free(&by_slot);
+  ir_map_free(&by_name);
+  ir_map_free(&marked);
+  ir_map_free(&copied);
+  free(obls);
   free(images);
   *count = n;
   return regs;
@@ -3037,21 +3299,38 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
 {
   size_t i = 0;
   ir_tmp_use *u, *v;
-  int nregs, r;
+  int nregs, r = 0, k;
   ir_reg_at *regs;
+  ir_tmp_use **kept = NULL, **bound = NULL; /* those of more than one full expression, and those that a reference extends */
+  int nkept = 0, nbound = 0, seen = -1;
+  ir_map obls = {0};
   ir_tmp_widen(data, len);
+  ir_body_decls(data, len);
   ir_tmp_extend(data, len);
   regs = ir_implicit_regs(data, len, &nregs);
+  for (k = 0; k < ir_obl_n; k++) *ir_map_slot(&obls, ir_obl[k], strlen(ir_obl[k])) = (void *)data;
   while (i < len) {
     size_t eol = i, p, rest;
     while (eol < len && data[eol] != '\n') eol++;
     p = i;
-    for (r = 0; r < nregs; r++) {
-      size_t k;
-      if (regs[r].at != i) continue;
+    while (r < nregs && regs[r].at < i) r++;
+    for (; r < nregs && regs[r].at == i; r++) {
+      size_t sp;
       fputc('\n', out);
-      for (k = i; k < len && data[k] == ' '; k++) fputc(' ', out);
+      for (sp = i; sp < len && data[sp] == ' '; sp++) fputc(' ', out);
       fprintf(out, "(drop-live %s)", regs[r].op + 1);
+    }
+    /* (a (block-end) can name a temporary that nothing noted, which the list then gains) */
+    if (seen != ir_tmp_count) {
+      seen = ir_tmp_count;
+      kept = (ir_tmp_use **)realloc(kept, (size_t)(seen + 1) * sizeof *kept);
+      bound = (ir_tmp_use **)realloc(bound, (size_t)(seen + 1) * sizeof *bound);
+      if (kept == NULL || bound == NULL) abort();
+      nkept = nbound = 0;
+      for (u = ir_tmp_uses; u != NULL; u = u->next) {
+        if (u->uses != 1) kept[nkept++] = u;
+        else if (u->ref != NULL) bound[nbound++] = u;
+      }
     }
     while (p < eol && data[p] == ' ') p++;
     if (p < eol && data[p] == '\001') {
@@ -3087,7 +3366,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       while (fact < eol && data[fact] != '\002') fact++;
       end = fact + 1;
       while (end < eol && data[end] != '\002') end++;
-      if (ir_obl_has(ir_fmt("%.*s", (int)(fact - op), data + op))) {
+      if (ir_map_get(&obls, data + op, fact - op) != NULL) {
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fwrite(data + fact + 1, 1, end - fact - 1, out);
@@ -3095,14 +3374,9 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       rest = end + 1;
     } else if (p < eol && (data[p] == '\003' || data[p] == '\004')) {
       int entry = data[p] == '\004';
-      int n = 0, k;
-      for (u = ir_tmp_uses; u != NULL; u = u->next) n++;
       /* the exit ends them most recent first */
-      for (k = 0; k < n; k++) {
-        int j;
-        u = ir_tmp_uses;
-        for (j = 0; j < (entry ? k : n - 1 - k); j++) u = u->next;
-        if (u->uses == 1) continue;
+      for (k = 0; k < nkept; k++) {
+        u = kept[entry ? k : nkept - 1 - k];
         fputc('\n', out);
         fwrite(data + i, 1, p - i, out);
         fputs(ir_fmt(entry ? "(decl %s temp)" : "(scope-end %s)", u->op), out);
@@ -3118,8 +3392,8 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
       if (i > 0) fputc('\n', out);
       if (eol - p >= 12 && strncmp(data + p, "(scope-end $", 12) == 0) {
         /* the reference's scope ends: the temporary's before it, on lines of their own */
-        for (u = ir_tmp_uses; u != NULL; u = u->next)
-          if (u->uses == 1 && u->ref != NULL && ir_line_mentions(data, p, eol, ir_fmt("(scope-end %s)", u->ref))) {
+        for (k = 0; k < nbound; k++)
+          if (u = bound[k], ir_line_mentions(data, p, eol, ir_fmt("(scope-end %s)", u->ref))) {
             fwrite(data + i, 1, p - i, out);
             fprintf(out, "(scope-end %s)\n", u->op);
           }
@@ -3132,6 +3406,13 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
     i = eol + 1;
   }
   if (len > 0 && data[len - 1] == '\n') fputc('\n', out);
+  free(kept);
+  free(bound);
+  ir_map_free(&obls);
+  ir_map_free(&ir_decls_val);
+  ir_map_free(&ir_decls_ref);
+  ir_map_free(&ir_tmp_map);
+  ir_tmp_count = ir_tmp_odd = 0;
   for (u = ir_tmp_uses; u != NULL; u = v) {
     v = u->next;
     free(u->op);
@@ -3616,10 +3897,10 @@ static ir_val ir_x87_const(a_constant_ptr c, a_type_ptr t)
 {
   unsigned long long lo, hi;
   ir_val tmp = ir_temp(t);
-  ir_val up = ir_subobject(tmp.s, 8, ir_i64_type(1), 0);
+  ir_val up = ir_subobject(tmp.s, 8, targ_sizeof_long == 8 ? ir_i64_type(1) : integer_type(ik_unsigned_long_long), 0);
   ir_x87_bytes(c, &lo, &hi);
-  ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", tmp.s, lo));
-  ir_emit(ir_fmt("(store unsigned_long %s (const unsigned_long %llu))", up.s, hi));
+  ir_emit(ir_fmt("(store %s %s (const %s %llu))", ir_u64(), tmp.s, ir_u64(), lo));
+  ir_emit(ir_fmt("(store %s %s (const %s %llu))", ir_u64(), up.s, ir_u64(), hi));
   return ir_mk_value(tmp.s, t);
 }
 
@@ -3948,6 +4229,21 @@ static ir_val ir_rval(an_expr_node_ptr e)
       return ir_gap(e->type, ir_fmt("node %s", nfcxx_enk_name((an_expr_node_kind)e->kind) != NULL ? nfcxx_enk_name((an_expr_node_kind)e->kind) : "?"),
                     2, (int)e->kind);
   }
+}
+
+/* The operand of an aggregate eok_lvalue_adjust, as the adjusted type T. The address is the operand's. When only the
+   qualifiers change, so is the type. When the class changes (`k(d)` for `int k(B)` and a variable d of a class derived
+   from B, whose B is at offset 0 and as large as the whole object: the front end adjusts the lvalue instead of casting
+   to the base), the object named is the T at that address: a by-value argument is then a T, copied and classified
+   for the call as the parameter is. Typed as the operand it was passed as the derived class, which the ABI may pass
+   in other registers than the base (struct B : A { float f; } with a double in A, and D : B { int y; } in B's tail
+   padding: the second eightbyte is SSE for B and INTEGER for D). */
+static ir_val ir_adjusted_agg(ir_val base, a_type_ptr t)
+{
+  if (base.s == NULL || base.t == NULL || t == NULL || base.bf_unit != 0) return base;
+  if (skip_typerefs(base.t) == skip_typerefs(t)) return base;
+  base.t = t; /* (the operand keeps its IR pointer type, base.ty: a use as another pointer type is cast where it is used, as before) */
+  return base;
 }
 
 /* The address of an lvalue (or of an aggregate value). */
@@ -4486,7 +4782,7 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
          lvalue of c), so the address is the operand's. */
       ir_note(0, k, 1);
       if (addr_only && ir_is_ptr_member_lval(a0)) ir_addr_only = 1; /* `&(adjusted p->base)`: still no read */
-      if (ir_is_aggregate(e->type)) return ir_lval(a0);
+      if (ir_is_aggregate(e->type)) return ir_adjusted_agg(ir_lval(a0), e->type);
       {
         ir_val base = ir_lval(a0);
         return ir_mk_addr(base.s, e->type, vol);
@@ -4627,6 +4923,22 @@ static unsigned long long ir_vh_hash(const char *s, unsigned long long h)
 
 static char *ir_vh_unit_target(void);
 
+/* What the next helper computes, when it is a plain operation on 16-byte vectors of integers: "eq1", "or4", ... (the
+   operation and the bytes of a lane). It goes behind the helper's name, where tools/pathb-cg reads it and makes the
+   operation an instruction (vval.cpp). The helper is written all the same, for the targets that call it. */
+static const char *ir_vh_sem;
+
+/* The bytes of a lane of the 16-byte vector type t of integers (sg: whether they are signed), or 0. */
+static int ir_vh_lane(a_type_ptr t, int *sg)
+{
+  a_type_ptr s = t != NULL ? skip_typerefs(t) : NULL, el;
+  if (s == NULL || s->kind != tk_vector || ir_size_of(s) != 16) return 0;
+  el = skip_typerefs(s->variant.vector.element_type);
+  if (el->kind != tk_integer || is_bool_type(el)) return 0;
+  *sg = is_signed_integral_type(el);
+  return (int)ir_size_of(el);
+}
+
 /* A call of a helper whose body is BODY (a C++ expression over a0..aN-1, with the vector operands written *aK), for the
    operand values ops of the types tys (NULL: the operand's own type), with a result of type rt. Returns the result
    (a fresh vector object, a scalar, or void), or a gap. cst[k], when not NULL, is the text of a constant operand that the
@@ -4638,6 +4950,8 @@ static ir_val ir_vh_call(a_type_ptr rt, const char *body, ir_val *ops, int n, co
   int k, vres = ir_is_vec(rt), vd = rt == NULL || ir_is_void(rt);
   unsigned long long h;
   ir_val d;
+  const char *sem = ir_vh_sem;
+  ir_vh_sem = NULL;
   if (f == NULL) return ir_gap(rt, ir_fmt("%s (vector helper: no NFCXX_IR_VEC_HELPERS file)", why), 0, (int)eok_call);
   rct = vd ? (char *)"void" : ir_vh_ctype(rt);
   if (rct == NULL) return ir_gap(rt, ir_fmt("%s (vector helper: result type)", why), 0, (int)eok_call);
@@ -4654,7 +4968,7 @@ static ir_val ir_vh_call(a_type_ptr rt, const char *body, ir_val *ops, int n, co
   }
   h = ir_vh_hash(tgt, 1469598103934665603ULL);
   h = ir_vh_hash(rct, h); h = ir_vh_hash(params, h); h = ir_vh_hash(body, h);
-  name = ir_fmt("__nfcxx_vh_%016llx", h);
+  name = ir_fmt("__nfcxx_vh_%016llx%s%s", h, sem != NULL ? "_v16" : "", sem != NULL ? sem : "");
   proto = ir_fmt("%s %s(%s)", vres ? "void" : rct, name, params);
   if (ir_vh_first(name))
     fprintf(f, "H\t%s\t%s\t%s\t%s%s;\n", name, tgt, proto, vres ? "*d = " : vd ? "" : "return ", body);
@@ -4716,6 +5030,27 @@ static ir_val ir_vec_arith(an_expr_operator_kind k, a_type_ptr rt, ir_val a, ir_
   ops[0] = a;
   ops[1] = b;
   if (op == NULL) return ir_gap(rt, ir_fmt("vector op %s", nfcxx_eok_name(k) != NULL ? nfcxx_eok_name(k) : "?"), 0, (int)k);
+  {
+    const char *sem = NULL;
+    int sa = 0, sb = 0, sr = 0, la = ir_vh_lane(a.t, &sa), lb = unary ? la : ir_vh_lane(b.t, &sb), lr = ir_vh_lane(rt, &sr);
+    switch (k) {
+      case eok_add: sem = "add"; break;
+      case eok_subtract: sem = "sub"; break;
+      case eok_and: sem = "and"; break;
+      case eok_or: sem = "or"; break;
+      case eok_xor: sem = "xor"; break;
+      case eok_complement: sem = "not"; break;
+      case eok_negate: sem = "neg"; break;
+      case eok_vector_eq: sem = "eq"; break;
+      case eok_vector_ne: sem = "ne"; break;
+      case eok_vector_gt: if (sa && sb) sem = "gt"; break;
+      case eok_vector_lt: if (sa && sb) sem = "lt"; break;
+      case eok_vector_ge: if (sa && sb) sem = "ge"; break;
+      case eok_vector_le: if (sa && sb) sem = "le"; break;
+      default: break;
+    }
+    ir_vh_sem = sem != NULL && la != 0 && la == lb && la == lr ? ir_fmt("%s%d", sem, la) : NULL;
+  }
   if (unary) return ir_vh_call(rt, ir_fmt("%s%s", op, ir_vh_opnd(ops, 0)), ops, 1, NULL, "vector op");
   return ir_vh_call(rt, ir_fmt("%s %s %s", ir_vh_opnd(ops, 0), op, ir_vh_opnd(ops, 1)), ops, 2, NULL, "vector op");
 }
@@ -4834,7 +5169,7 @@ static ir_val ir_rval_op(an_expr_node_ptr e)
     case eok_lvalue_adjust: {
       if (ir_is_aggregate(e->type)) {
         ir_note(0, k, 1);
-        return ir_lval(a0);
+        return ir_adjusted_agg(ir_lval(a0), e->type);
       }
       ir_note(0, k, 1);
       {
@@ -5069,7 +5404,7 @@ static ir_val ir_x87_conv(ir_val a, a_type_ptr dst)
       int sg = a.t != NULL && ir_is_signed(a.t);
       char *w = a.s;
       if (a.t == NULL || ir_size_of(a.t) < 8) {
-        w = ir_let(sg ? "long" : "unsigned_long", ir_fmt("(iconv %s %s)", sg ? "long" : "unsigned_long", a.s));
+        w = ir_let(sg ? ir_s64() : ir_u64(), ir_fmt("(iconv %s %s)", sg ? ir_s64() : ir_u64(), a.s));
       }
       ir_fo_call(dst, sg ? "from_s64" : "from_u64", ir_fmt("%s %s", d.s, w));
     } else if (ir_is_f16(a.t)) { /* exact through double */
@@ -5090,7 +5425,7 @@ static ir_val ir_x87_conv(ir_val a, a_type_ptr dst)
   if (ir_is_integer(dst)) {
     int sg = ir_is_signed(dst);
     unsigned long long bits = ir_size_of(dst) * 8;
-    char *r = ir_fo_ret(a.t, sg ? "long" : "unsigned_long", sg ? "to_s" : "to_u", ir_fmt("%s (const int %llu)", a.s, bits));
+    char *r = ir_fo_ret(a.t, sg ? ir_s64() : ir_u64(), sg ? "to_s" : "to_u", ir_fmt("%s (const int %llu)", a.s, bits));
     if (ir_size_of(dst) == 8) return ir_mk_value(r, dst);
     return ir_mk_value(ir_let(ir_valtext(dst), ir_fmt("(iconv %s %s)", ir_valtext(dst), r)), dst);
   }
@@ -5161,6 +5496,9 @@ static ir_val ir_assign(an_expr_node_ptr e, int want_addr)
   if (k == eok_assign) {
     rhs = ir_rval(a1);
     lhs = ir_lval(a0);
+    /* `reinterpret_cast<S &>(*p) = s` with p a float *: the left operand arrives with the pointee's type and the right one is
+       the class. No assignment of a class to a scalar is left in a valid tree otherwise, so the class is what is copied. */
+    if (ir_is_aggregate(rhs.t) && !ir_is_aggregate(lhs.t) && !ir_is_vec(rhs.t)) lhs = ir_mk_addr(lhs.s, rhs.t, lhs.vol);
     if (ir_is_aggregate(lhs.t)) {
       /* A temporary that is made of a constant (`c ? f() : std::vector<int>()`): the copy is what makes the object (see ir_obl). */
       if (ir_borrow && a0->kind == enk_variable && lhs.s[0] == '$' && a0->variant.variable.ptr->source_corresp.name == NULL &&
@@ -8624,8 +8962,8 @@ static void ir_gi_scalar(unsigned long long off, a_constant_ptr c, a_type_ptr t)
     unsigned long long lo, hi;
     ir_x87_bytes(c, &lo, &hi);
     ir_note(3, ck_float, 1);
-    fprintf(nf_out, "\n    (scalar %llu unsigned_long (const unsigned_long %llu))", off, lo);
-    fprintf(nf_out, "\n    (scalar %llu unsigned_long (const unsigned_long %llu))", off + 8, hi);
+    fprintf(nf_out, "\n    (scalar %llu %s (const %s %llu))", off, ir_u64(), ir_u64(), lo);
+    fprintf(nf_out, "\n    (scalar %llu %s (const %s %llu))", off + 8, ir_u64(), ir_u64(), hi);
     return;
   }
   if (c->kind == ck_integer && ir_is_i128(t)) { /* two 64-bit items (docs/notes/pathb-int128.md) */
@@ -9329,6 +9667,14 @@ static void ir_exit_unless(int d, an_expr_node_ptr cond)
   ir_line(d, ir_fmt("(if %s (then) (else (break)))", cb));
 }
 
+/* RISC-V's asm (NFCXX_IR_RV32, set by scripts/pathb-dump.rb): its constraint letters and register names, no x86 templates. */
+static int ir_asm_riscv(void)
+{
+  static int on = -1;
+  if (on < 0) on = getenv("NFCXX_IR_RV32") != NULL;
+  return on;
+}
+
 /* ---- inline assembly. QBE has no inline asm, so only templates whose effect QBE can express are lowered:
      empty / nop / pause     nothing at the machine level. A memory clobber (and a basic asm, which gcc treats as
                              clobbering memory) is a compiler barrier, (barrier). Operands are allowed (below).
@@ -9369,6 +9715,7 @@ static int ir_asm_class(a_constant_ptr sc, int gnu_form)
   }
   while (m > 0 && key[m - 1] == ';') m--;
   key[m] = '\0';
+  if (ir_asm_riscv()) return m == 0 ? IR_ASM_EMPTY : IR_ASM_NONE; /* a RISC-V nop or pause stays an instruction */
   for (k = 0; empties[k] != NULL; k++) if (strcmp(key, empties[k]) == 0) return IR_ASM_EMPTY;
   for (k = 0; fences[k] != NULL; k++) if (strcmp(key, fences[k]) == 0) return IR_ASM_FENCE;
   if (strcmp(key, "ud2") == 0) return IR_ASM_TRAP;
@@ -9661,10 +10008,22 @@ static int ir_asm_sym_lval(an_expr_node_ptr e, const char **base, long long *off
   }
 }
 
+/* The local register variable (`register int n asm("a7")`) an input or output operand names, as its register's number; else 0. */
+static a_named_register ir_asm_reg_of(an_expr_node_ptr e)
+{
+  a_variable_ptr var;
+  while (e != NULL && e->kind == enk_operation && e->variant.operation.kind == eok_cast) e = ir_operand(e, 0);
+  if (e == NULL || e->kind != enk_variable) return anr_invalid;
+  var = e->variant.variable.ptr;
+  return var->asm_name_is_valid ? anr_invalid : var->asm_name_or_reg.reg;
+}
+
 /* 1 when constant v meets one of the immediate constraints in allow. */
 static int ir_asm_imm_fits(int allow, long long v)
 {
   if (allow & (IR_AO_IMM_INT | IR_AO_IMM_NUM)) return 1;
+  if (ir_asm_riscv()) /* gcc's: I is 12 bits signed, J is zero, K is 5 bits unsigned (csrwi) */
+    return ((allow & IR_AO_I) && v >= -2048 && v <= 2047) || ((allow & IR_AO_J) && v == 0) || ((allow & IR_AO_K) && v >= 0 && v < 32);
   if ((allow & IR_AO_I) && v >= 0 && v < 32) return 1;
   if ((allow & IR_AO_J) && v >= 0 && v < 64) return 1;
   if ((allow & IR_AO_M) && v >= 0 && v < 4) return 1;
@@ -9737,6 +10096,10 @@ static int ir_asm_plan_op(an_asm_operand_ptr op, ir_asm_plan *pl)
     return 1;
   } else if (allow & (IR_AO_REG | IR_AO_ADDR)) {
     pl->code[0] = (allow & IR_AO_REG) ? (reg ? reg : 'r') : 'r'; pl->code[1] = '\0';
+    if (ir_asm_riscv()) {
+      a_named_register r = ir_asm_reg_of(e);
+      if (r >= anr_riscv_x0 && r <= anr_riscv_x31) snprintf(pl->code, sizeof pl->code, "%s", named_register_names[r]);
+    }
   } else if (allow & IR_AO_MEM) {
     pl->code[0] = 'm'; pl->code[1] = '\0';
   } else {
@@ -9776,7 +10139,7 @@ static const char *ir_asm_clobber(a_named_register r, int *ignore)
   if (r == anr_memory || r == anr_flags) { *ignore = 1; return NULL; }
   if (r >= anr_f0 && r <= anr_f15) { *ignore = 1; return NULL; }
   if (r == anr_a || r == anr_b || r == anr_c || r == anr_d || r == anr_si || r == anr_di || (r >= anr_r8 && r <= anr_r15) ||
-      (r >= anr_csky_r0 && r <= anr_csky_r7)) /* (C-SKY's r0 to r7, named only for that target) */
+      (r >= anr_csky_r0 && r <= anr_csky_r7) || (r >= anr_riscv_x0 && r <= anr_riscv_x31)) /* (named only for their targets) */
     return named_register_names[r];
   return NULL;
 }
@@ -9883,8 +10246,8 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
   n = (size_t)ae->asm_string->variant.string.length;
   while (n > 0 && tx[n - 1] == '\0') n--; /* the length counts the terminator */
 #if !defined(__aarch64__)
-  if (ir_asm_vector(ae)) return 1;
-  if (ae->gnu_asm_form) tx = ir_asm_x86_text(tx, &n);
+  if (!ir_asm_riscv() && ir_asm_vector(ae)) return 1;
+  if (!ir_asm_riscv() && ae->gnu_asm_form) tx = ir_asm_x86_text(tx, &n);
 #endif
   if (ae->is_asm_goto) {
     a_label_list_ptr ll;
@@ -9901,7 +10264,7 @@ static int ir_asm_general(an_asm_entry_ptr ae, int d)
     is_imm = strcmp(plans[nops].kind, "imm") == 0 || strcmp(plans[nops].kind, "sym") == 0 || strcmp(plans[nops].kind, "flag") == 0 ||
              strcmp(plans[nops].kind, "immv") == 0 || strcmp(plans[nops].kind, "symv") == 0;
     if (is_mem || is_imm) continue;
-    if (ir_is_float(ot) != (plans[nops].code[0] == 'x')) { ok = 0; break; }
+    if (ir_is_float(ot) != (strcmp(plans[nops].code, "x") == 0)) { ok = 0; break; } /* (RISC-V's x10 is a register's name) */
     if (ir_is_float(ot) && ir_size_of(ot) != 4 && ir_size_of(ot) != 8) { ok = 0; break; }
     /* a bool takes the byte of an output (the setcc of the kernel's CC_OUT(nz) fallback, `"=qm"(diff)`), not an input: that needs a 0 or 1 */
     if (!ir_is_float(ot) && ((!ir_asm_scalar(ot) && !ir_asm_reg_class(ot)) || (ir_is_bool(ot) && strcmp(plans[nops].kind, "out") != 0) || (ir_size_of(ot) != 1 && ir_size_of(ot) != 2 &&
@@ -11143,8 +11506,8 @@ static void ir_function(a_routine_ptr rout)
   struct ir_pending {
     a_variable_ptr var;
     char *reg;
-  } pending[256];
-  int npending = 0;
+  } *pending = NULL; /* every scalar parameter: each is stored into its slot below, however many there are */
+  int npending = 0, capending = 0;
   const char *x87_unsupported = NULL; /* a long double function whose C-convention entry thunk cannot be made */
   int x87_ints = 0;
   unsigned long long x87_stack = 0;
@@ -11207,7 +11570,7 @@ static void ir_function(a_routine_ptr rout)
     ir_sret = ir_newreg();
     ir_abi_note(ret);
     fprintf(nf_out, " (sret %s ", ir_sret);
-    if (ir_is_i128(ret) || ir_is_sseobj(ret) || (ir_win64() && ir_x87_mem(ret))) fputs(ir_abi_ty(ret), nf_out);
+    if (ir_is_i128(ret) || ir_is_sseobj(ret) || (ir_ld_is_struct() && ir_x87_mem(ret))) fputs(ir_abi_ty(ret), nf_out);
     else nf_put_type(ret);
     fputc(')', nf_out);
   }
@@ -11255,11 +11618,14 @@ static void ir_function(a_routine_ptr rout)
 #endif
       if (ir_restrict_attr && ir_is_restrict_ro(param->type)) fputs(" (noalias-ro)", nf_out);
       fputc(')', nf_out);
-      if (npending < 256) {
-        pending[npending].var = param;
-        pending[npending].reg = reg;
-        npending++;
+      if (npending == capending) {
+        capending = capending == 0 ? 16 : capending * 2;
+        pending = (struct ir_pending *)realloc(pending, capending * sizeof *pending);
+        if (pending == NULL) abort();
       }
+      pending[npending].var = param;
+      pending[npending].reg = reg;
+      npending++;
     }
   }
   if (ir_a64_on() && x87_unsupported == NULL && ir_a64_rout(rout)) {
@@ -11328,6 +11694,7 @@ static void ir_function(a_routine_ptr rout)
       ir_store(pending[i].var->type, slot.s, pending[i].reg, 0);
     }
   }
+  free(pending);
   {
     int n = 0;
     ir_cu_reset();

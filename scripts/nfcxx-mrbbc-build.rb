@@ -24,12 +24,23 @@ module NfcxxMrbbcBuild
   # 64-bit hosts. MRBBC_VALUE and RT_CFLAGS win.
   def runtime(helper)
     host = RbConfig::CONFIG.values_at('host_os', 'host_cpu')
-    small = helper.small_values && host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    linux64 = host[0].start_with?('linux') && %w[x86_64 amd64].include?(host[1])
+    # (worker threads: the 8-byte layout's collector on Linux, mrbrt.c's WORKERS_ON)
+    threads = helper.threads && linux64 && ENV['NFCXX_MRBBC_THREADS'] != '0'
+    small = helper.small_values && linux64 && !threads
     growth = helper.gc_growth ? "-DMRBBC_GC_GROWTH_PERCENT=#{helper.gc_growth} " : ''
     first = helper.gc_first ? "-DMRBBC_GC_MIN_THRESHOLD=#{helper.gc_first << 20} " : ''
     max = helper.gc_max ? "-DMRBBC_GC_MAX_THRESHOLD=#{helper.gc_max << 20} " : ''
     maps = helper.map_reads ? '-DMRBBC_MAP_READS=1 ' : ''
-    [ENV.fetch('MRBBC_VALUE', small ? '4' : '8'), "#{growth}#{first}#{max}#{maps}#{ENV.fetch('RT_CFLAGS', '')}".strip]
+    value = ENV.fetch('MRBBC_VALUE', small ? '4' : '8')
+    workers = threads?(helper, value) ? '-DMRBBC_THREADS=1 -pthread ' : ''
+    [value, "#{growth}#{first}#{max}#{maps}#{workers}#{ENV.fetch('RT_CFLAGS', '')}".strip]
+  end
+
+  # Whether HELPER is built on the runtime with worker threads (its threads: true): Linux with 8-byte values, where they are
+  # tested (docs/notes/mrbbc-thread-ractor.md). NFCXX_MRBBC_THREADS=0 turns them off.
+  def threads?(helper, value = runtime(helper)[0])
+    helper.threads && value == '8' && RbConfig::CONFIG['host_os'].start_with?('linux') && ENV['NFCXX_MRBBC_THREADS'] != '0'
   end
 
   # The core constants a helper reads once at its start (`x.is_a?(Array)`, `when String`), not at each use. No helper assigns one.
@@ -62,12 +73,14 @@ module NfcxxMrbbcBuild
   # (KEEP: those to list even outside the repository). IR_OUTPUT: where to keep the program's Path B IR, or nil. Returns EXE.
   # RUNTIME: as settings has it. CORE_CONSTS: the constants' file (CORE_CONSTS for a helper), or nil. Aborts (SystemExit) when the build fails.
   def build(exe, sources:, settings:, return_status: false, inputs: [], keep: [], ir_output: nil, runtime: defaults,
-            core_consts: nil)
+            core_consts: nil, extra_c: [], module_natives: nil, type_flow_in: nil, float_inline: true,
+            threads: false)
     inputs = inputs.dup
     inputs << core_consts if core_consts
     built = ScriptWorldMrbbcBuild.build(sources: sources, output: exe, return_status: return_status, inputs: inputs,
                                         ir_output: ir_output, value: runtime[0], rt_cflags: runtime[1],
-                                        closed_native: core_consts)
+                                        closed_native: core_consts, extra_c: extra_c, module_natives: module_natives,
+                                        type_flow_in: type_flow_in, float_inline: float_inline, threads: threads)
     inputs += $LOADED_FEATURES + NfcxxMrbbc::TOOLCHAIN_EXTRA.flat_map { |pattern| Dir.glob(pattern, base: ROOT) }
     NfcxxMrbbc.write_stamp(built, settings, stamp_inputs(inputs, keep: keep))
     built

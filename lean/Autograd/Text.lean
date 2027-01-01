@@ -261,10 +261,6 @@ def nameBuckets : Nat := 4096
 
 def nameHash (s : String) : Nat := s.toList.foldl (fun h c => (h * 31 + c.toNat) % nameBuckets) 7
 
-def emptyIndex : Nat → Array (List (String × Nat)) → Array (List (String × Nat))
-  | 0, a => a
-  | n + 1, a => emptyIndex n (a.push [])
-
 def findPair : List (String × Nat) → String → Option Nat
   | [], _ => none
   | (n, i) :: r, s => if n == s then some i else findPair r s
@@ -1196,14 +1192,10 @@ def addNode (p : Parsed) (name opName : String) (args : List Nat) : Except Strin
 /-- A signed integer; one too long for a machine word is a very large one (an "until the end" in a `Slice`). -/
 def zParse (w : String) : Option Z :=
   let neg := w.startsWith "-"
-  let digits := if neg then w.drop 1 else w
+  let digits := if neg then (w.drop 1).copy else w
   match digits.toNat? with
   | none => none
   | some n => if digits.length > 15 then some (neg, 1000000000000000) else some (neg, n)
-
-def emptyTens : Nat → Array (List (String × List String)) → Array (List (String × List String))
-  | 0, a => a
-  | n + 1, a => emptyTens n (a.push [])
 
 def zParseAll : List String → List Z → Option (List Z)
   | [], acc => some acc.reverse

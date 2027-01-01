@@ -71,13 +71,13 @@ if [ $have_nfcxx = 1 ] && command -v spirv-val >/dev/null && [ -n "$libvk" ]; th
 if [ $vk_ok = 1 ]; then
   vkbuild() { "$root/scripts/sycl-build.rb" --backend=vulkan --cxx="$nfcxx" "$1.cpp" -o "$out/vk_$1" > "$out/vk_$1.log" 2>&1; }
   vkprobe=1
-  vk_tests=(vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom double copysign slices mulhi std_array bool_to_float static_closure vulkan_slab calculate_offset usm_align slab_inner slab_wide big_tables)
+  vk_tests=(vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom double copysign slices mulhi std_array bool_to_float static_closure vulkan_slab calculate_offset usm_align slab_inner slab_wide big_tables wgs_share wgs_storage_class wgs_disjoint wgs_fnptr wgs_thread)
   prebuild vkbuild vk_ vecadd
   no_runtime "$out/vk_vecadd" "Vulkan runtime" || prebuild vkbuild vk_ "${vk_tests[@]}" trap_div
   for t in "${vk_tests[@]}"; do
     if ! built vk_$t; then echo "vulkan     $t: FAIL (build)"; grep -v prelinker "$out/vk_$t.log" | head -3; fail=1; continue; fi
     "$out/vk_$t" > "$out/vk_$t.out" 2> "$out/vk_$t.err"; rc=$?
-    if [ $rc = 70 ] && grep -q "Vulkan runtime" "$out/vk_$t.err"; then vkprobe=0; break; fi
+    if [ $rc = 70 ] && [ $t = vecadd ] && grep -q "Vulkan runtime" "$out/vk_$t.err"; then vkprobe=0; break; fi  # only the probe: later, it is a failure
     if [ "$(tail -1 "$out/vk_$t.out")" = "$t ok" ]; then echo "vulkan     $t: ok"; else echo "vulkan     $t: FAIL (exit $rc)"; cat "$out/vk_$t.err" "$out/vk_$t.out" | tail -3; fail=1; fi
   done
   if [ $vkprobe = 0 ]; then
@@ -108,7 +108,7 @@ if [ $cl_ok = 1 ]; then
   for t in "${cl_tests[@]}"; do
     if ! built cl_$t; then echo "opencl    $t: FAIL (build)"; grep -v prelinker "$out/cl_$t.log" | head -3; fail=1; continue; fi
     "$out/cl_$t" > "$out/cl_$t.out" 2> "$out/cl_$t.err"; rc=$?
-    if [ $rc = 70 ] && grep -q "OpenCL runtime" "$out/cl_$t.err"; then clprobe=0; break; fi
+    if [ $rc = 70 ] && [ $t = vecadd ] && grep -q "OpenCL runtime" "$out/cl_$t.err"; then clprobe=0; break; fi  # only the probe: later, it is a failure
     if [ "$(tail -1 "$out/cl_$t.out")" = "$t ok" ]; then echo "opencl    $t: ok"; else echo "opencl    $t: FAIL (exit $rc)"; cat "$out/cl_$t.err" "$out/cl_$t.out" | tail -3; fail=1; fi
   done
   if [ $clprobe = 0 ]; then
@@ -180,7 +180,7 @@ if [ $lz_ok = 1 ]; then
   for t in "${lz_tests[@]}"; do
     if ! built lz_$t; then echo "level-zero $t: FAIL (build)"; grep -v prelinker "$out/lz_$t.log" | head -3; fail=1; continue; fi
     "$out/lz_$t" > "$out/lz_$t.out" 2> "$out/lz_$t.err"; rc=$?
-    if [ $rc = 70 ] && grep -q "Level Zero runtime" "$out/lz_$t.err"; then lzprobe=0; break; fi
+    if [ $rc = 70 ] && [ $t = vecadd ] && grep -q "Level Zero runtime" "$out/lz_$t.err"; then lzprobe=0; break; fi  # only the probe: later, it is a failure
     if [ "$(tail -1 "$out/lz_$t.out")" = "$t ok" ]; then echo "level-zero $t: ok"; else echo "level-zero $t: FAIL (exit $rc)"; cat "$out/lz_$t.err" "$out/lz_$t.out" | tail -3; fail=1; fi
   done
   if [ $lzprobe = 0 ]; then

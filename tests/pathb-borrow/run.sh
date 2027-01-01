@@ -129,6 +129,23 @@ for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/o
   echo "ok   $emitter parses held and open contracts"
   pass=$((pass + 1))
 done
+# A base whose tail padding a later field reuses, (field "<base0>" OFF (struct "B") DATA) (docs/notes/pathb-borrowck.md, "Tail
+# padding of a base"): the checker, the QBE emitter and its oracle accept the same records and reject the same ones (a data
+# size that cuts a value of the base, one on a scalar, a field inside the base's data).
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+  for good in tail_base tail_base_nested; do
+    rc=0; scripts/mrb.rb "$emitter" $opt tests/pathb-borrow/layouts/$good.ir > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || { echo "FAIL $emitter rejected layouts/$good.ir"; cat "$tmp/out"; exit 1; }
+  done
+  for bad in "tail_base_data;has a data size that is not its type's" "tail_base_scalar;has a data size that is not its type's" \
+             'tail_base_overlap;overlapping semantic fields are unsupported'; do
+    rc=0; scripts/mrb.rb "$emitter" $opt "tests/pathb-borrow/layouts/${bad%%;*}.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted layouts/${bad%%;*}.ir"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter reads a base cut to its data size"
+  pass=$((pass + 1))
+done
 # Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
 # EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
 for src in tests/pathb-borrow/variadic/*.cpp; do
@@ -391,11 +408,13 @@ NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/contracts/nol
 grep '^(borrow-layout ' "$tmp/nolay.ir" > "$tmp/nolay.layouts" || true
 printf '%s\n' '(borrow-layout (struct "Base") 4 4 (field "x" 0 int))' \
   '(borrow-layout (struct "Der") 8 4 (field "<base0>" 0 (struct "Base")) (field "y" 4 int))' \
+  '(borrow-layout (struct "Bits") 8 4 (field "a" 0 (bits 0 3)) (field "b" 4 int))' \
   '(borrow-layout (struct "HasU") 4 4 (field "u" 0 (union-of 4 4 int float)))' \
+  '(borrow-layout (struct "Ld") 16 16 (field "x" 0 (array 16 unsigned_char)))' \
   '(borrow-layout (struct "Plain") 16 8 (field "z" 0 int) (field "next" 8 (ptr (const (struct "Plain")))))' |
   cmp - "$tmp/nolay.layouts" || { echo "FAIL nolayouts.cpp records"; cat "$tmp/nolay.layouts"; exit 1; }
 scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay.qbe"
-# The emitter and its oracle validate the <baseN> and (union-of ...) records alike.
+# The emitter and its oracle validate the <baseN>, (union-of ...) and (bits ...) records alike.
 scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay-oracle.qbe"
 cmp "$tmp/nolay.qbe" "$tmp/nolay-oracle.qbe" || { echo "FAIL nolayouts.cpp: emitter and oracle differ"; exit 1; }
 echo "ok   frontend borrow-layout records, record-less mutant, unsupported structs, and native execution"
@@ -1488,6 +1507,27 @@ for bad in 's/(held 0 0 write)/(held 0 0 read)/;write-through-shared-loan' \
   echo "ok   declared pointer member contract rejected ($pattern)"
   pass=$((pass + 1))
 done
+# (held K OFF span), an indexed pointer member ("Pointer members that a method indexes"), declared by hand: the checker verifies the
+# body and the caller's array, both emitters parse the form, and the body is refused under a contract that grants one object only.
+decl=tests/pathb-borrow/ptrmembers/declared/declared_span.ir
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$decl" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL $decl: the checker did not accept the declared indexed pointer member contract"; cat "$tmp/out"; exit 1; }
+for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0; scripts/mrb.rb "$emitter" --no-prune "$decl" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected $decl"; cat "$tmp/out"; exit 1; }
+done
+echo "ok   $decl"
+pass=$((pass + 1))
+for bad in 's/(held 0 0 span)/(held 0 0 read)/;pointer arithmetic requires a local array object' \
+           's/(held 0 0 span)/(held 0 8 span)/;held effects name a reference or pointer member'; do
+  pattern=${bad#*;}
+  rc=0
+  sed "${bad%%;*}" "$decl" > "$tmp/held-bad.ir"
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/held-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && grep -Fq "$pattern" "$tmp/out" || { echo "FAIL the checker accepted a bad indexed pointer member contract ($bad)"; cat "$tmp/out"; exit 1; }
+  echo "ok   declared indexed pointer member contract rejected ($pattern)"
+  pass=$((pass + 1))
+done
 # Provenance of pointers (docs/notes/pathb-borrowck.md, "Provenance, fourth round"): the pointers a by-value argument holds,
 # a library result that is its destination, and into effects whose destination is external memory. EXIT and DIAG with
 # --emitted-only, ALL without it.
@@ -1582,6 +1622,24 @@ for src in tests/pathb-borrow/library9/*.cpp; do
     exit 1
   fi
   echo "ok   $src (library contracts, ninth batch)"
+  pass=$((pass + 1))
+done
+# Library contracts of the tenth batch (docs/notes/pathb-borrowck.md, "Library contracts, tenth batch"): the word read of std::bitset.
+# Also the system calls and clocks, and "Locales, hashing and the smaller library callees": a vector of pointers from an initializer list,
+# arrays of a class with a destructor (__cxa_vec_dtor), locales and facets, the hash of bytes, the rehash policy, std::thread::join.
+# library10/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output).
+for src in tests/pathb-borrow/library10/*.cpp; do
+  mine || continue
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, tenth batch)"
   pass=$((pass + 1))
 done
 # Closures that hold references (docs/notes/pathb-borrowck.md, "Loan-carrying closures"): closures/*.cpp, lowered C++ checked as the gate

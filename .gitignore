@@ -12,6 +12,8 @@ tools/*/.ninja_log
 tools/*/.ninja_deps
 lib/vulkan/.ninja_log
 lib/vulkan/.ninja_deps
+lib/cuda/cpu/.ninja_log
+lib/cuda/cpu/.ninja_deps
 
 # bc2cpp check caches and generated output (written by the scripts, not sources)
 /bc2cpp/build/
@@ -25,3 +27,4 @@ lib/vulkan/.ninja_deps
 
 # Pulsar2 fixtures, fetched by tools/axera/fetch_fixtures.sh
 /tools/axera/fixtures/
+__pycache__/

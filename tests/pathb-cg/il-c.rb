@@ -7,10 +7,11 @@
 # around the calls. Only the operations that those programs use; another one stops it. The program runs on this machine, whatever the target:
 # compile with what `il-c.rb --flags [TARGET]` prints.
 def flags(arch)
-  words = arch.to_s.start_with?("i386", "csky", "mips")
+  words = arch.to_s.start_with?("i386", "csky", "mips", "rv32")
   ["-O1 -w -U_FORTIFY_SOURCE -fno-strict-aliasing -fwrapv -ffp-contract=off -frounding-math -fsignaling-nans -fno-builtin -fno-tree-vectorize",
-   # the sign of the NaN that an operation makes, and whether it takes that of an operand
-   "-DOWN_NAN=#{arch.to_s.match?(/arm64|rv64/) ? 0 : 1} -DKEEP_NAN=#{arch == "rv64" ? 0 : 1} -DFLUSH=#{arch == "csky_fpu" ? 1 : 0} -DSAT=#{arch.to_s.match?(/arm64/) ? 1 : arch == "rv64" ? 2 : 0}", ("-DWORDS -no-pie" if words)].compact.join(" ")
+   # the sign of the NaN that an operation makes, whether it takes that of an operand, and whether a conversion between float and double
+   # does (RISC-V: not its instructions, but libgcc's functions do, which soft float uses)
+   "-DOWN_NAN=#{arch.to_s.match?(/arm64|rv64|rv32/) ? 0 : 1} -DKEEP_NAN=#{arch.to_s.start_with?("rv") ? 0 : 1} -DKEEP_CONV=#{%w[rv64 rv32d].include?(arch.to_s) ? 0 : 1} -DFLUSH=#{arch == "csky_fpu" ? 1 : 0} -DSAT=#{arch.to_s.match?(/arm64/) ? 1 : arch == "rv64" ? 2 : 0}", ("-DWORDS -no-pie" if words)].compact.join(" ")
 end
 
 HEAD = <<~C
@@ -49,7 +50,7 @@ HEAD = <<~C
     if (b != b) return b;
     return own(r);
   }
-  template <class T, class F> static T convert(F x) { return x == x || KEEP_NAN ? (T)x : own((T)0); }
+  template <class T, class F> static T convert(F x) { return x == x || KEEP_CONV ? (T)x : own((T)0); }
   // Where addresses are words: the stack is an array, as the program is where words reach it.
   #ifdef WORDS
   static char room[1 << 22] __attribute__((aligned(16)));

@@ -1,0 +1,27 @@
+const util = require('util');
+const out = (l, v) => console.log(l + ' ' + v);
+out('format1', util.format('%s is %d years and %i, %f, %%, %j', 'Ann', 42.5, 7.9, '3.5', { a: [1, 2] }));
+out('format2', util.format('extra', 1, 'two', { x: 1 }));
+out('format3', util.format(1, 2, 'three'));
+out('inspect1', util.inspect({ a: 1, b: 'str', c: [1, 2, 3], d: { e: null, f: undefined } }));
+out('inspect2', util.inspect([1, 'two', true, null]));
+out('inspect3', util.inspect({ 'a-b': 1, nested: { deep: { deeper: { deepest: 1 } } } }));
+out('inspect4', util.inspect(new Map([['k', 1]])) + ' ' + util.inspect(new Set([1, 2])));
+out('inspect5', util.inspect("it's"));
+out('inspect6', util.inspect(-0) + ' ' + util.inspect(function foo() {}) + ' ' + util.inspect(class Q {}));
+class Pt { constructor() { this.x = 1; } }
+out('inspect7', util.inspect(new Pt()));
+out('inspect8', util.inspect(Object.create(null)));
+const circ = { name: 'c' }; circ.self = circ;
+out('inspect9', util.inspect(circ));
+out('inspect10', util.inspect({ a: [] , b: {} }));
+function Base() {} Base.prototype.hi = function () { return 'hi from base'; };
+function Child() {} util.inherits(Child, Base);
+out('inherits', new Child().hi() + ' ' + (Child.super_ === Base));
+const pf = util.promisify((a, cb) => cb(null, a * 2));
+pf(21).then((v) => out('promisify', v));
+out('deepEq', [util.isDeepStrictEqual({ a: [1, { b: 2 }] }, { a: [1, { b: 2 }] }), util.isDeepStrictEqual([1], ['1'])]);
+out('strip', JSON.stringify(util.stripVTControlCharacters('\u001b[31mred\u001b[0m')));
+out('enc', Array.from(new TextEncoder().encode('héllo €😀')).join(','));
+out('dec', new TextDecoder().decode(new TextEncoder().encode('héllo €😀')));
+out('types', [util.types.isPromise(Promise.resolve()), util.types.isMap(new Map()), util.types.isDate(new Date(0))]);

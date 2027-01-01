@@ -63,7 +63,7 @@ theorem mag_bounds (d : Dyad) : -(val (mag d) : R) ≤ val d ∧ (val d : R) ≤
   unfold mag at *
   split
   · rename_i h
-    simp only [h, if_true] at hp hn
+    simp only [h, ite_true] at hp hn
     rw [val_minus, neg_neg] at *
     exact ⟨le_refl _, le_trans hn hp⟩
   · rename_i h
@@ -76,7 +76,7 @@ theorem mag_term (d : Dyad) {x a : R} (h1 : -a ≤ x) (h2 : x ≤ a) :
   unfold mag at *
   split
   · rename_i h
-    simp only [h, if_true] at hp
+    simp only [h, ite_true] at hp
     have a1 := neg_le (mul_le hp h1)
     have a2 := neg_le (mul_le hp h2)
     rw [val_minus] at *

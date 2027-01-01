@@ -18,6 +18,15 @@
 #   pass:    tanh_fast.cu (tanhf with NFCXX_CUDA_FAST_MATH=1: tanh.approx.f32, within 2^-10 relative of the double tanh).
 #   pass:    math_fns.cu (sinf, cosf, tanhf, expm1f within 1 ulp of a double reference up to 1e6; floorf, roundf, trunc
 #            exact; INFINITY and FLT_MAX).
+#   pass:    wide_bits.cu (64-bit bit scans, funnel shifts, ldexp, atomicSub, 64-bit atomicCAS, clock64, ulonglong2,
+#            const tables), against host results.
+#   pass:    portable_fns.cu (the functions that are C++ in the device unit: strings and memory, __brev, __mulhi, __umul64hi,
+#            the conversions of doubles, atomicXor, atomicInc, atomicAdd of doubles, 64-bit atomicMin and atomicMax), with a mutant.
+#   pass:    ../cpu/stdlib.cu (the standard library's names in a kernel: min, max, swap, abs, limits, pair, array, traits).
+#   pass:    cub_scan_op.cu (DeviceScan::ExclusiveScan with the program's operator), pointer_tables.cu (constant tables of
+#            string pointers) and pow_double.cu (double pow), each with a mutant.
+#   pass:    zero_temporary.cu (`return {0, false};` after a kernel that filled the block's shared memory), with a mutant.
+#   pass:    small_inline.cu (small functions inline when NFCXX_INLINE_DEPTH is cut; the calls left in the PTX).
 #   pass:    choice.cu (choices between two values, shifts that combine) and fp8x2.cu (cuda_fp8.h's pair conversions).
 # Needs the CUDA toolkit (CUDA_HOME, default /usr/local/cuda) and an NVIDIA GPU; skips (exit 0) when missing.
 set -euo pipefail
@@ -44,6 +53,19 @@ pass() {  # pass FILE.cu EXPECTED-SUBSTRING
   fi
 }
 
+mutant() {  # mutant FILE.cu SUBSTRING: built with -DMUTANT, the program must report mismatches (and not "0 mismatches")
+  local src=$1 want=$2 name run
+  name=$(basename "$src" .cu)_mutant
+  if "$root/nfcxx" -c -DMUTANT -I"$root/lib/cuda/host" -I"$cuda/include" "$src" -o "$out/$name.o" > "$out/$name.log" 2>&1 \
+     && "$root/nfcxx" "$out/$name.o" -L"$cuda/lib64" -lcudart -o "$out/$name" >> "$out/$name.log" 2>&1 \
+     && run=$(LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/$name" || true) \
+     && [[ "$run" == *"no error"*"$want"* && "$run" != *" 0 mismatches"* ]]; then
+    echo "mutant $name: caught: $(tail -1 <<< "$run")"
+  else
+    echo "FAIL $name: the mutant was not caught"; fail=1
+  fi
+}
+
 refuse() {  # refuse FILE.cu MESSAGE-SUBSTRING
   local src=$1 want=$2 name rc=0
   name=$(basename "$src" .cu)
@@ -56,6 +78,10 @@ refuse() {  # refuse FILE.cu MESSAGE-SUBSTRING
 }
 
 pass int.cu "intrinsics: no error, 0 mismatches"
+pass wide_bits.cu "wide bits: no error, 0 mismatches"
+pass portable_fns.cu "portable functions: no error, 0 mismatches"
+mutant portable_fns.cu "mismatches"
+pass ../cpu/stdlib.cu "stdlib: 0 wrong"
 pass half.cu "half: no error, 0 mismatches"
 pass half_arith.cu "half arith: no error, 0 mismatches"
 pass half_native.cu "half native: no error, 0 mismatches"
@@ -154,6 +180,36 @@ done
 pass device_forms.cu "device forms: no error, 0 mismatches"
 pass member_ref.cu "member ref: no error, 0 mismatches"
 pass cub_device_int.cu "cub device int: no error, 0 mismatches"
+# DeviceScan::ExclusiveScan with the program's operator (one that does not commute); the mutant's operator composes the
+# other way round, so the sizes above two must differ
+pass cub_scan_op.cu "cub scan op: no error, 0 of 9 sizes mismatch"
+mutant cub_scan_op.cu "7 of 9 sizes mismatch"
+# tables with addresses in them (string pointers), and double pow
+pass pointer_tables.cu "pointer tables: no error, 0 mismatches"
+mutant pointer_tables.cu "mismatches"
+pass pow_double.cu "pow double: no error, 0 mismatches"
+mutant pow_double.cu "mismatches"
+# a returned aggregate of zeros is a constant, not block-shared memory (which the kernel before it left full of ones)
+pass zero_temporary.cu "zero temporary: no error, 0 mismatches"
+mutant zero_temporary.cu "mismatches"
+# With the inlining depth cut and no inlining in the IR passes (--ir-opt=sroa), small functions still inline
+# (pathb-ptx-emit --inline-small): the kernel calls mix only,
+# and with NFCXX_INLINE_SMALL=0 it calls the helpers too. The values are the same either way.
+for small in "" 0; do
+  if NFCXX_CU_CACHE=$out/sic$small NFCXX_INLINE_DEPTH=0 NFCXX_INLINE_SMALL=$small "$root/nfcxx" -c --ir-opt=sroa -I"$root/lib/cuda/host" -I"$cuda/include" small_inline.cu -o "$out/si$small.o" > "$out/si$small.log" 2>&1 \
+     && "$root/nfcxx" "$out/si$small.o" -L"$cuda/lib64" -lcudart -o "$out/si$small" >> "$out/si$small.log" 2>&1 \
+     && run=$(LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/si$small") && [[ "$run" == *"no error, 0 mismatches"* ]]; then
+    calls=$(cat "$out"/sic$small/cu/*/small_inline.groups/*.ptx | awk '/^\.visible \.entry/ { on = 1 } on && / call / { n++ } on && /^}/ { on = 0 } END { print n + 0 }')
+    if { [ -z "$small" ] && [ "$calls" = 1 ]; } || { [ "$small" = 0 ] && [ "$calls" -gt 1 ]; }; then
+      echo "pass small_inline (NFCXX_INLINE_DEPTH=0${small:+ NFCXX_INLINE_SMALL=0}): $calls call(s) in the kernel"
+    else
+      echo "FAIL small_inline (NFCXX_INLINE_SMALL='$small'): $calls calls in the kernel"; fail=1
+    fi
+  else
+    echo "FAIL small_inline (NFCXX_INLINE_SMALL='$small')"; grep -m3 -E 'error|refused' "$out/si$small.log"; fail=1
+  fi
+done
+mutant small_inline.cu "mismatches"
 # A shared library with device-wide CUB (a Python extension, say): the archive has to be position-independent.
 for b in pathb gcc; do
   if NFCXX_BACKEND=$b "$root/nfcxx" -fPIC -shared -I"$root/lib/cuda/host" -I"$cuda/include" cub_device_int.cu -L"$cuda/lib64" -lcudart -o "$out/cub_$b.so" > "$out/cub_so.log" 2>&1; then

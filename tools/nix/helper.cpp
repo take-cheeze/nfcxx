@@ -25,7 +25,8 @@ struct HelperProcess {
   std::exception_ptr failure;   // of the last request of the helper's that failed
   void start() {
     Str scripts = dirName(dirName(toolPath)) + "/scripts", path = scripts + "/nfcxx-nix-helper";
-    if (!exists(path)) throw Error("'" + path + "' is missing: nfcnix runs from the build directory of a checkout");
+    // (a tool that is installed in the host's /nix/store: that is beside ours for the helper, which showHostStore arranges below)
+    if (!exists(path) && !(hostHasStore && startsWith(path, "/nix/") && exists("/.host-nix" + path.substr(4)))) throw Error("'" + path + "' is missing: nfcnix runs from the build directory of a checkout");
     int q[2], a[2];
     if (pipe2(q, O_CLOEXEC) < 0 || pipe2(a, O_CLOEXEC) < 0) sysErr("creating a pipe");
     Str r = std::to_string(a[0]), w = std::to_string(q[1]);

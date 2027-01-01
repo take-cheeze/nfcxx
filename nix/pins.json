@@ -1,7 +1,7 @@
 {
   "edg": {
     "url": "https://github.com/take-cheeze/edg-compiler",
-    "rev": "33055b2fed7ae76028abf53ba8765ef0d71f19c3",
+    "rev": "837e45d4679b222751252d73d0f092e5b84cdde4",
     "dirs": [
       "bases",
       "cmake",
@@ -12,11 +12,31 @@
       "src",
       "util"
     ],
-    "hash": "sha256-JJij86H14yLN59y2ddWtDK/mSXi6adwuvyFkVApSCHI="
+    "hash": "sha256-gZjLiyyXi867ACgzOLbPQuFYLeVQtdW2BEVoddCn7KE="
   },
   "softfloat": {
     "url": "https://github.com/ucb-bar/berkeley-softfloat-3",
     "rev": "497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1",
     "hash": "sha256-Wj4o54igEtTODIQeZGpecPza1wD9m3z3mGBIztqOvhM="
+  },
+  "sqlite": {
+    "url": "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip",
+    "sha256": "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9"
+  },
+  "zstd": {
+    "url": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
+    "sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
+  },
+  "aws-lc": {
+    "url": "https://static.crates.io/crates/aws-lc-sys/aws-lc-sys-0.48.0.crate",
+    "sha256": "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+  },
+  "nghttp2": {
+    "url": "https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.gz",
+    "sha256": "443b05d6cae9ffe934257d350c6fb93a68d0a082503f09030a08f4b32d798dcd"
+  },
+  "curl": {
+    "url": "https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.gz",
+    "sha256": "879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4"
   }
 }

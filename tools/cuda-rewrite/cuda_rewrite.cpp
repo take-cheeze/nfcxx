@@ -21,6 +21,9 @@
 #include <cstring>
 #include <sstream>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <string>
 #include <vector>
 #include <map>
@@ -54,6 +57,17 @@ char **g_retry_argv = nullptr;
 bool g_host_instances = false;
 std::string g_host_instances_why;
 
+// the file that is running
+std::string self_path() {
+#ifdef __APPLE__
+  char buf[4096];
+  uint32_t n = sizeof buf;
+  return _NSGetExecutablePath(buf, &n) == 0 ? std::string(buf) : std::string();
+#else
+  return "/proc/self/exe";
+#endif
+}
+
 [[noreturn]] void refuse(const std::string &msg) {
   if (g_retry_argv) {
     std::vector<char *> args;
@@ -61,7 +75,7 @@ std::string g_host_instances_why;
     std::string opt = "--host-instances=" + msg;
     args.push_back(opt.data());
     args.push_back(nullptr);
-    execv("/proc/self/exe", args.data());
+    execv(self_path().c_str(), args.data());
   }
   std::fprintf(stderr, "refused: %s\n", msg.c_str());
   std::exit(3);
@@ -308,7 +322,7 @@ std::string sl_n(const std::string &s, long a, long count) { return sl(s, a, a +
 
 // Ruby: s.split("=")[0] (the text before the first "="; the text itself when there is none).
 std::string ruby_split_eq0(const std::string &s) {
-  size_t p = s.find('=');
+  size_t p = blank_comments(s).find('=');  // not an `=` of a comment (`uint32_t phase, // 0=skeletons`)
   return p == std::string::npos ? s : s.substr(0, p);
 }
 
@@ -340,6 +354,20 @@ struct Piece {
 };
 std::vector<Piece> top_pieces(const std::string &text);
 std::string member_qualifier_placeholder();  // replaced by the real member_qualifier below
+
+// The `std::name`s a text has, each once.
+static std::vector<std::string> std_names_of(const std::string &s) {
+  std::vector<std::string> v;
+  for (size_t p = s.find("std::"); p != std::string::npos; p = s.find("std::", p + 5)) {
+    if (p > 0 && (ident_c((unsigned char)s[p - 1]) || s[p - 1] == ':')) continue;
+    size_t e = p + 5;
+    while (e < s.size() && ident_c((unsigned char)s[e])) e++;
+    if (e == p + 5) continue;
+    const std::string n = s.substr(p, e - p);
+    if (std::find(v.begin(), v.end(), n) == v.end()) v.push_back(n);
+  }
+  return v;
+}
 
 // The minimal std::initializer_list the device unit needs for a range-for over a braced list (see the needed block).
 static const char *const INIT_LIST_DEF =
@@ -2101,6 +2129,23 @@ static bool scalar_device_const(const std::string &text) {
   }
   return is_const && scalar;
 }
+// A device constant of another type with an initializer (`__device__ const Op ops[2] = {{f, 1}, {g, 2}};`, a table of pointers
+// to functions): kept as the scalar ones are. An emitter that has no such table refuses it by its name.
+static bool device_const(const std::string &text) {
+  if (scalar_device_const(text)) return true;
+  const std::string t = blank_comments(text);
+  const size_t eq = t.find('=');
+  if (eq == std::string::npos) return false;
+  const std::string head = t.substr(0, eq);
+  // const applies to the object: no pointer declarator, or `*const`
+  const size_t star = head.rfind('*');
+  const std::vector<std::string> toks = tokens_of(head);
+  if (std::find(toks.begin(), toks.end(), "const") == toks.end()) return false;
+  if (star == std::string::npos) return true;
+  size_t k = star + 1;
+  while (k < head.size() && isspace((unsigned char)head[k])) k++;
+  return head.compare(k, 5, "const") == 0;
+}
 
 // The declaration of a mutable `__device__` or `__constant__` variable (`static __device__ float t[4] = {...};`,
 // `extern __constant__ P p;`), which the host reaches by its symbol (cudaMemcpyToSymbol): its names and its storage words.
@@ -2644,8 +2689,114 @@ static std::string helper_launch_rewrite(const std::string &text) {
 }
 
 // Ruby launch_prepare (line 1509): the launch forms before the scan.
+// The parameter lists of the __global__ functions named name, declarations and definitions: each parameter's default
+// argument, or "". Lists of one length are one kernel's (C++ lets a declaration and the definition share the defaults out);
+// a template's parameter names are in tparams.
+std::map<size_t, std::vector<std::string>> kernel_defaults(const std::string &src, const std::vector<Piece> &pieces,
+                                                           const std::string &name, std::vector<std::string> &tparams,
+                                                           bool &has_pack) {
+  std::map<size_t, std::vector<std::string>> out;
+  has_pack = false;
+  for (const auto &pc : pieces) {
+    if (pc.kind == "pp") continue;
+    std::string t = blank_comments(sl(src, pc.st, pc.en));
+    if (str_index(t, "__global__", 0) < 0 || str_index(t, name, 0) < 0) continue;
+    std::string q = remove_words(t, DEVICE_QUALIFIERS);
+    long k = 0;
+    std::vector<std::string> toks = tokens_of(q);
+    if (!toks.empty() && toks.front() == "template") {
+      long lt = index_code(q, '<', 0);
+      long close = matching_angle(q, lt);
+      if (lt < 0 || close < 0) continue;
+      tparams.clear();
+      for (const auto &part : split_top(sl(q, lt + 1, close))) tparams.push_back(declared_name(part));
+      k = close + 1;
+    }
+    if (function_name(sl(q, k, (long)q.size())) != name) continue;
+    long open = index_code(q, '(', k);
+    long close = open < 0 ? -1 : matching_paren(q, open);
+    if (close < 0) continue;
+    std::vector<std::string> parts = split_top(sl(q, open + 1, close));
+    std::vector<std::string> &defs = out[parts.size()];
+    defs.resize(parts.size());
+    for (size_t i = 0; i < parts.size(); i++) {
+      if (parts[i].find("...") != std::string::npos) has_pack = true;
+      std::string head = ruby_split_eq0(parts[i]);
+      if (head.size() < parts[i].size()) defs[i] = strip(parts[i].substr(head.size() + 1));
+    }
+  }
+  return out;
+}
+
+// A kernel is launched through its address, which has no default arguments: a launch that leaves some out gets them
+// written into its argument list.
+std::string fill_default_arguments(const std::string &text) {
+  const std::string &src = g_has_kernel_text ? g_kernel_text : text;
+  std::vector<Piece> pieces;
+  std::map<long, std::string> inserts;  // the position of an argument list's `)` => what goes before it
+  for (long i = str_index(text, "<<<", 0); i >= 0; i = str_index(text, "<<<", i + 3)) {
+    long b = i - 1;
+    while (b >= 0 && white_c(ch(text, b))) b -= 1;
+    std::string targs;
+    if (ch(text, b) == '>') {
+      auto [from, to] = targs_span(text, i);
+      targs = sl(text, from, to);
+      b = from - 2;
+      while (b >= 0 && white_c(ch(text, b))) b -= 1;
+    }
+    long e = b;
+    while (b >= 0 && ident_c(ch(text, b))) b -= 1;
+    std::string name = sl(text, b + 1, e + 1);
+    std::vector<std::string> args;
+    if (name.empty() || !launch_arguments(text, i, args)) continue;
+    bool expands = false;  // a pack expansion: the number of arguments is not known here
+    for (const auto &arg : args) expands = expands || arg.find("...") != std::string::npos;
+    if (expands) continue;
+    if (pieces.empty()) kernel_search_pieces(src, 0, pieces);
+    std::vector<std::string> tparams;
+    bool has_pack = false;
+    const auto lists = kernel_defaults(src, pieces, name, tparams, has_pack);
+    if (has_pack || lists.count(args.size())) continue;
+    const std::vector<std::string> *only = nullptr;
+    int fits = 0;
+    for (const auto &[n, defs] : lists) {
+      if (n <= args.size()) continue;
+      bool all = true;
+      for (size_t k = args.size(); k < n; k++) all = all && !defs[k].empty();
+      if (all) { only = &defs; fits++; }
+    }
+    if (fits != 1) continue;
+    std::string added;
+    for (size_t k = args.size(); k < only->size(); k++) added += (added.empty() && args.empty() ? "" : ", ") + (*only)[k];
+    std::vector<std::string> explicit_args = split_top(targs);
+    if (!tparams.empty() && explicit_args.size() == tparams.size())
+      added = substitute(added, tparams, explicit_args, false, 0);
+    // the list's `)`: the first `(` after the configuration opens it
+    long p = i + 3;
+    for (long depth = 0; p < (long)text.size(); p++) {
+      long skip = skip_literal(text, p);
+      if (skip >= 0) { p = skip - 1; continue; }
+      int c = ch(text, p);
+      if (c == '(' || c == '[' || c == '{') depth++;
+      else if (c == ')' || c == ']' || c == '}') depth--;
+      else if (depth == 0 && sl_n(text, p, 3) == ">>>") break;
+    }
+    p = str_index(text, "(", p);
+    long close = p < 0 ? -1 : matching_paren(text, p);
+    if (close >= 0) inserts[close] = added;
+  }
+  if (inserts.empty()) return text;
+  std::string out;
+  long from = 0;
+  for (const auto &[at, added] : inserts) {
+    out += sl(text, from, at) + added;
+    from = at;
+  }
+  return out + sl(text, from, (long)text.size());
+}
+
 std::string launch_prepare(const std::string &text) {
-  std::string t = expand_launch_macros(helper_launch_rewrite(text), 0);
+  std::string t = fill_default_arguments(expand_launch_macros(helper_launch_rewrite(text), 0));
   g_expanded = t;
   return deduce_launch_targs(t);
 }
@@ -3673,7 +3824,10 @@ bool code_only(const std::string &s) {
 
 // Ruby brace_is_initializer? (line 1991): a depth-0 `{` after `=` in its piece is an initializer list, not a body.
 bool brace_is_initializer(const std::string &chunk) {
-  if (str_index(chunk, "(", 0) >= 0) return false;
+  // (a brace right after `=` is one also where the declarator has parentheses: `int (*const table[3])(int) = {f, g, h};`)
+  const std::string head = strip(blank_comments(chunk));
+  const bool after_eq = head.size() > 1 && head.back() == '=' && std::string("=!<>+-*/%&|^").find(head[head.size() - 2]) == std::string::npos;
+  if (!after_eq && str_index(chunk, "(", 0) >= 0) return false;
   std::vector<std::string> toks = tokens_of(chunk);
   if (toks.empty()) return false;
   static const std::vector<std::string> kw = {"struct", "class", "union", "enum", "namespace", "template", "operator"};
@@ -3857,7 +4011,8 @@ bool system_path(const std::string &path) {
   return p.compare(0, 5, "/usr/") == 0 || p.compare(0, 5, "/opt/") == 0 || p.compare(0, 16, "/usr/local/cuda/") == 0 ||
          p.find("/lib/vulkan/") != std::string::npos ||   // the CUDA runtime on Vulkan
          (p.find("/lib/cuda/host/") != std::string::npos &&
-          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos);  // it has a kernel (see there)
+          p.find("/lib/cuda/host/cub/device/device_select.cuh") == std::string::npos &&   // they have kernels (see there)
+          p.find("/lib/cuda/host/cub/device/device_scan_op.cuh") == std::string::npos);
 }
 
 // Ruby find_include (line 2128): the file a quoted or angle-bracket include names, when it exists and is not a system path.
@@ -4284,6 +4439,29 @@ std::string resolve_conditionals(const std::string &text, Defs &defs) {
   return joined;
 }
 
+// The text with the parameter lists of its leading `template <...>` heads blanked: what a declaration declares is after them.
+std::string blank_template_params(std::string t) {
+  long i = 0;
+  for (;;) {
+    while (i < (long)t.size() && white_c(ch(t, i))) i += 1;
+    if (sl_n(t, i, 8) != "template" || ident_c(ch(t, i + 8))) return t;
+    long k = i + 8;
+    while (k < (long)t.size() && white_c(ch(t, k))) k += 1;
+    if (ch(t, k) != '<') return t;
+    long depth = 0, paren = 0, e = k;
+    for (; e < (long)t.size(); e++) {
+      const int c = ch(t, e);
+      if (c == '(' || c == '[' || c == '{') paren += 1;
+      else if (c == ')' || c == ']' || c == '}') paren -= 1;
+      else if (paren == 0 && c == '<') depth += 1;
+      else if (paren == 0 && c == '>' && --depth == 0) break;
+    }
+    if (e >= (long)t.size()) return t;
+    for (long x = k + 1; x < e; x++)
+      if (t[x] != '\n') t[x] = ' ';
+    i = e + 1;
+  }
+}
 // Ruby tag_after (line 2498): the identifier written right after the first whole-word occurrence of kw, or "" (nil).
 std::string tag_after_plain(const std::string &t, const std::string &kw);
 // `struct a::b {` names b (a definition, or an explicit specialization, of a member of a).
@@ -5771,7 +5949,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       continue;
     }
     if (str_index(pc.text, "__device__", 0) >= 0 && !pc.body && str_index(pc.text, "(", 0) < 0 &&
-        !scalar_device_const(pc.text))
+        !device_const(pc.text))
       refuse("device variable: " + sl(strip(pc.text), 0, 60));
     if (pc.body) {
       bool has_g = std::find(pc.toks.begin(), pc.toks.end(), "__global__") != pc.toks.end();
@@ -5809,11 +5987,13 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       }
       bool fn = !kernel && !has_tag(pc.toks) && !name.empty() && name != "operator" && str_index(pc.text, "(", 0) >= 0;
       // A class or enum with device code is kept when its tag is needed (a type is named to be used), with its members.
+      // (the parameters of a template are not the tag: `template <class T> struct A` names A)
+      const std::string no_params = blank_template_params(blank_comments(pc.text));
       std::string tag_kw;
-      for (const auto &tk : pc.toks)
+      for (const auto &tk : tokens_of(no_params))
         if (tk == "struct" || tk == "class" || tk == "union" || tk == "enum") { tag_kw = tk; break; }
       if (!kernel && !fn && !tag_kw.empty() && !function_head(blank_comments(pc.text))) {
-        std::string t = blank_comments(pc.text);
+        std::string t = no_params;
         std::string tag = tag_after(t, tag_kw);
         if (tag_kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(t, tag);
         if (!tag.empty()) {
@@ -5870,6 +6050,9 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
         pc.keep = true;
         seeds.insert(seeds.end(), pc.toks.begin(), pc.toks.end());
       }
+    } else if (device_const(pc.text)) {
+      // a const table (`static __device__ __constant__ const uint8_t t[256] = {...};`): the prelude has no __constant__
+      pc.text = remove_words(pc.text, {"__constant__"});
     }
   }
 
@@ -5920,8 +6103,10 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (str_index(t, "=", 0) < 0 && str_index(t, "::", 0) >= 0 && toks[(size_t)u + 1] != "namespace")
         pc.defined = {toks.back()};
     } else {
+      // (the parameters of a template are not the tag: `template <class T = int> struct A` names A)
+      const std::string no_params = blank_template_params(t);
       std::string kw;
-      for (const auto &tk : toks)
+      for (const auto &tk : tokens_of(no_params))
         if (tk == "struct" || tk == "class" || tk == "union" || tk == "enum") {
           kw = tk;
           break;
@@ -5929,13 +6114,27 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (!kw.empty() && !function_head(t)) {
         // The tag is the identifier written right after the keyword; an anonymous one names nothing.
         // `enum class E` and `enum struct E` name E: the tag follows the scoped-enum keyword.
-        std::string tag = tag_after(t, kw);
-        if (kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(t, tag);
+        std::string tag = tag_after(no_params, kw);
+        if (kw == "enum" && (tag == "class" || tag == "struct")) tag = tag_after(no_params, tag);
         pc.defined.clear();
         if (!tag.empty()) pc.defined.push_back(tag);
         if (kw == "enum")
           for (const auto &en : enum_enumerators(t)) pc.defined.push_back(en);
       } else if (pc.body) {
+        // a constant with its initializer in braces and no `=` (`static constexpr Pt origin{0, 0};`): device code may read it
+        const long lb = str_index(t, "{", 0);
+        const std::string head = lb >= 0 ? sl(t, 0, lb) : std::string();
+        const std::vector<std::string> ht = tokens_of(head);
+        static const std::vector<std::string> not_a_value = {"namespace", "extern", "template", "operator", "typedef", "using", "return"};
+        bool value = (has_tok(ht, "const") || has_tok(ht, "constexpr")) && ht.size() >= 3 && !strip(head).empty() && ident_c(strip(head).back());
+        for (const char c : head)
+          if (c == '(' || c == '=' || c == '&' || c == '*' || c == '[') value = false;
+        for (const auto &w : not_a_value)
+          if (has_tok(ht, w)) value = false;
+        if (value && strip(sl(t, matching_brace(t, lb) + 1, (long)t.size())) == ";") {
+          pc.defined.clear();
+          pc.defined.push_back(ht.back());
+        }
         continue;
       } else if ((has_tok(toks, "const") || has_tok(toks, "constexpr")) && device_constant_decl(t, has_tok(toks, "constexpr"))) {
         // a constant: device code may read it; other host variables are not reachable from device code.
@@ -6034,6 +6233,11 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     for (const auto &x : tokens_of(COOP_DEF)) needed[x] = true;
   if (needed["this_grid"] || needed["grid_group"])
     for (const auto &x : tokens_of(GRID_DEF)) needed[x] = true;
+  // The standard library's names that device code may use are builtins under their qualified names (`std::min`: the device
+  // unit has no host headers), which the kept pieces name.
+  for (const auto &pc : pieces)
+    if (pc.keep)
+      for (const auto &x : std_names_of(pc.text)) needed[x] = true;
   // A builtin that is emitted names the builtins its own text uses (the cooperative-groups tile uses threadIdx).
   for (bool grew = true; grew;) {
     grew = false;
@@ -6041,7 +6245,16 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (!needed[kv.first]) continue;
       for (const auto &x : tokens_of(kv.second))
         if (!needed[x]) { needed[x] = true; grew = true; }
+      for (const auto &x : std_names_of(kv.second))
+        if (!needed[x]) { needed[x] = true; grew = true; }
     }
+  }
+  // Placement new is <new>'s, which the device unit does not have: its two functions, unless the unit has its own.
+  if (needed.count("new")) {
+    bool own = false;
+    for (const auto &pc : pieces)
+      if (pc.keep && has_tok(pc.toks, "operator") && has_tok(pc.toks, "new") && pc.text.find("operator new") != std::string::npos) own = true;
+    if (!own) needed["__nfcxx_placement_new"] = true;
   }
   // A `using namespace n;` is kept when the unit keeps a piece of n (ggml-cuda's mmq-vec-dot.cuh uses tile that way).
   for (auto &pc : pieces) {
@@ -6109,6 +6322,8 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
     // The shaders and AMD's back end have no PTX conversions, whatever NFCXX_SM says
     const char *target = std::getenv("NFCXX_CUDA_TARGET");
     if (target && *target && std::string(target) != "nvidia") out += "#define __NFCXX_NO_PTX_FP8 1\n";
+    // a processor decodes e4m3 itself (lib/cuda/cpu/nfcxx_kernel.h's nfc_e4m3x2_h2): halves are not its own numbers
+    if (target && (std::string(target) == "cpu" || std::string(target) == "hexagon")) out += "#define __NFCXX_CPU_FP8 1\n";
     // the kernels' __launch_bounds__ (strip_launch_bounds): the arguments, and the call the emitter reads
     if (g_launch_bounds_used)
       out += "extern \"C\" void __nfcxx_launch_bounds(unsigned int, unsigned int);\n"
@@ -6144,7 +6359,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
       if (has_tok(pc.defined, "initializer_list")) defined_il = true;
       if (!braced_for && has_braced_range_for(pc.text)) braced_for = true;
     }
-    if (braced_for && !defined_il) out += INIT_LIST_DEF;
+    if ((braced_for || needed["std::initializer_list"]) && !defined_il) out += INIT_LIST_DEF;
   }
   if (needed["half2"] || needed["__half2"]) {
     needed["__nfcxx_half2_ops"] = true;
@@ -7360,6 +7575,15 @@ bool read_file(const std::string &path, std::string &out) {
   return true;
 }
 
+static bool g_scan_op_wanted = false;   // the unit names ExclusiveScan: see expand_includes
+// whether text has word as a whole identifier
+static bool word_in(const std::string &text, const std::string &word) {
+  for (size_t p = text.find(word); p != std::string::npos; p = text.find(word, p + 1)) {
+    const auto id = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+    if ((p == 0 || !id(text[p - 1])) && (p + word.size() >= text.size() || !id(text[p + word.size()]))) return true;
+  }
+  return false;
+}
 // Ruby expand_includes (line 2135): the quoted and -I includes of a unit are expanded in place, once per file.
 std::string expand_includes(const std::string &text, const std::string &dir, int depth, std::map<std::string, bool> &seen) {
   if (depth > 8) return text;
@@ -7379,7 +7603,19 @@ std::string expand_includes(const std::string &text, const std::string &dir, int
     size_t dl = after.find(quoted ? '"' : '>');
     std::string name = dl == std::string::npos ? after : after.substr(0, dl);
     std::string path;
-    if (!find_include(dir, name, quoted, path)) continue;
+    if (!find_include(dir, name, quoted, path)) {
+      // CUB's umbrella header in a unit that scans with its own operator: the shim's kernels for it follow the include
+      if (g_scan_op_wanted && name == "cub/cub.cuh" && find_include(dir, "cub/device/device_scan_op.cuh", false, path) &&
+          !seen.count(expand_path(path))) {
+        seen[expand_path(path)] = true;
+        std::string inc;
+        if (!read_file(path, inc)) refuse("cannot read " + path);
+        if (!g_hip_mode) inc = dynamic_shared_rewrite(strip_launch_bounds(g_device_mode ? blank_comments(inc) : inc));
+        out += sl(text, last, pc.en) + "\n" + expand_includes(inc, dirname_of(path), depth + 1, seen) + "\n";
+        last = pc.en;
+      }
+      continue;
+    }
     std::string key = expand_path(path);
     out += sl(text, last, pc.st);
     if (seen.count(key)) {
@@ -8367,7 +8603,11 @@ bool calls_cuda_launch_kernel(const std::string &text) {
 // repository root, so the header is found from the executable's location; the output copies it, so it stands alone.
 std::string hip_shims_text() {
   std::error_code ec;
-  std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+#ifdef __APPLE__
+  std::filesystem::path self = std::filesystem::canonical(self_path(), ec);
+#else
+  std::filesystem::path self = std::filesystem::read_symlink(self_path(), ec);
+#endif
   if (ec) return "";
   std::filesystem::path h = self.parent_path().parent_path() / "lib" / "hip" / "nfcxx_hip_shims.h";
   std::string text;
@@ -8478,6 +8718,12 @@ int main(int argc, char **argv) {
   text = dynamic_shared_rewrite(strip_launch_bounds(text));
   std::map<std::string, bool> seen;
   g_expanded = expand_includes(text, dirname_of(path), 0, seen);
+  if (word_in(g_expanded, "ExclusiveScan") && g_expanded.find("__nfcxx_cub_scan_op_fold") == std::string::npos) {
+    // cub::DeviceScan::ExclusiveScan: once more, with the kernels of cub/device/device_scan_op.cuh
+    g_scan_op_wanted = true;
+    seen.clear();
+    g_expanded = expand_includes(text, dirname_of(path), 0, seen);
+  }
   if (device) g_expanded = expand_table_macros(g_expanded);
   g_expanded = expand_declaration_macros(g_expanded);
   if (g_host_instances) {

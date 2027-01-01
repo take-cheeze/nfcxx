@@ -36,7 +36,7 @@ void ambiguous_reset(const TokenPass &pass) {
   if (!pass.is_cpp || !pass.filter.is_enabled("readability-ambiguous-smartptr-reset-call")) return;
   const std::vector<Tok> &toks = pass.toks;
   const size_t n = toks.size();
-  const auto is = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
+  const auto is = [&](size_t i, std::string_view s) { return i < n && toks[i].text == s; };
   /* classes with a `reset` callable without arguments, and smart pointers to them */
   std::unordered_set<std::string> resettable;
   for (size_t i = 0; i + 2 < n; ++i) {
@@ -51,8 +51,10 @@ void ambiguous_reset(const TokenPass &pass) {
   }
   if (resettable.empty()) return;
   std::unordered_map<std::string, bool> pointers; /* name -> is itself a raw pointer */
+  const std::vector<std::string> smart = option_list("readability-ambiguous-smartptr-reset-call", "SmartPointers",
+                                                     "::std::shared_ptr;::std::unique_ptr;::boost::shared_ptr");
   for (size_t i = 0; i + 4 < n; ++i) {
-    if (!(is(i, "unique_ptr") || is(i, "shared_ptr")) || !is(i + 1, "<") || !resettable.count(toks[i + 2].text) ||
+    if (!(toks[i].kind == EDG_TOK_IDENTIFIER && names_class(smart, toks[i].text)) || !is(i + 1, "<") || !resettable.count(toks[i + 2].text) ||
         !is(i + 3, ">")) {
       continue;
     }
@@ -98,6 +100,9 @@ class Designated {
   const std::vector<Tok> &toks_;
   std::unordered_map<std::string, std::vector<std::string>> classes_; /* -> the fields' types */
   std::unordered_set<size_t> done_;
+  std::unordered_set<std::string> not_pod_;
+  /* the fields' names, each ending in `{` where only a list initializes it */
+  std::unordered_map<std::string, std::string> names_;
 
   bool is(size_t i, const char *s) const { return i < toks_.size() && toks_[i].text == s; }
 
@@ -108,6 +113,10 @@ class Designated {
     if (end == std::string::npos) return;
     const std::string &name = toks_[i + 1].text;
     std::vector<std::string> fields;
+    /* RestrictToPODTypes: a default member initializer, a standard class or
+       such a member leaves the struct no POD. */
+    bool pod = true;
+    std::string names;
     for (size_t k = i + 3; k < end;) {
       size_t semi = k;
       std::string type;
@@ -118,6 +127,7 @@ class Designated {
             is(semi, "static") || is(semi, "using")) {
           return;
         }
+        pod &= !is(semi, "=") && !is(semi, "{") && !is(semi, "std");
         if (is(semi, "{")) {
           semi = find_matching(toks_, semi);
           if (semi == std::string::npos) return;
@@ -128,10 +138,35 @@ class Designated {
         else if (is(semi, ",") && angle == 0) ++commas;
         if (type.empty() && toks_[semi].kind == EDG_TOK_IDENTIFIER && !is(semi, "const")) type = toks_[semi].text;
       }
+      pod &= !not_pod_.count(type);
+      /* Each declarator's name: the last identifier before what ends it. */
+      std::string name;
+      bool array = false, done = false;
+      for (size_t j = k, depth = 0; j <= semi; ++j) {
+        if (depth == 0 && (j == semi || is(j, ","))) {
+          names += name + (array || classes_.count(type) ? "{," : ",");
+          name.clear();
+          array = done = false;
+          continue;
+        }
+        if (is(j, "<") || is(j, "[") || is(j, "{")) {
+          array |= is(j, "[");
+          done |= !is(j, "<");
+          ++depth;
+        } else if (is(j, ">") || is(j, "]") || is(j, "}")) {
+          --depth;
+        } else if (is(j, "=") || is(j, ":")) {
+          done = done || is(j, "=");
+        } else if (depth == 0 && !done && toks_[j].kind == EDG_TOK_IDENTIFIER) {
+          name = toks_[j].text;
+        }
+      }
       fields.insert(fields.end(), commas + 1, type);
       k = semi + 1;
     }
+    if (!pod) not_pod_.insert(name);
     classes_[name] = std::move(fields);
+    names_[name] = std::move(names);
   }
 
   /* The class the list opening at `open` initializes, by what precedes it. */
@@ -203,9 +238,13 @@ class Designated {
     const std::vector<std::string> &fields = found->second;
     const size_t close = find_matching(toks_, open);
     if (close == std::string::npos || close == open + 1) return;
-    if (fields.size() >= 2 && !is(open + 1, ".")) {
+    const size_t least =
+        option_bool("modernize-use-designated-initializers", "IgnoreSingleElementAggregates", true) ? 2 : 1;
+    if (fields.size() >= least && !is(open + 1, ".") &&
+        !(not_pod_.count(type) && option_bool("modernize-use-designated-initializers", "RestrictToPODTypes", false))) {
       pass_.report(toks_[open], "modernize-use-designated-initializers",
                    "use designated initializer list to initialize '" + type + "'");
+      pass_.out.back().hint = names_[type];
     }
     size_t field = 0;
     for (size_t k = open + 1; k < close && field < fields.size(); ++field) {
@@ -223,7 +262,8 @@ void tokfix_tokens(const TokenPass &pass) {
   spuriously_wake_up(pass);
   ambiguous_reset(pass);
   if (pass.is_cpp && pass.filter.is_enabled("modernize-use-designated-initializers") &&
-      (edg_tidy_cxx_year == 0 || edg_tidy_cxx_year >= 2020)) {
+      (edg_tidy_cxx_year == 0 || edg_tidy_cxx_year >= 2020 ||
+       !option_bool("modernize-use-designated-initializers", "StrictCppStandardCompliance", true))) {
     Designated{pass};
   }
 }

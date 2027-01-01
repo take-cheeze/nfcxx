@@ -1,0 +1,1 @@
+- Path B borrow checker: the call operator of a closure over `this` is no longer taken for a frame that holds the closure while its summary is searched, so it has a summary and the member function that makes and calls it is refused by its own guard (`tests/pathb-borrow/closures2/this_operator_body_called_refused.cpp`).

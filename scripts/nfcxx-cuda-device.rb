@@ -312,8 +312,13 @@ class CudaDevicePlan
 
   def amd? = env("NFCXX_CUDA_TARGET", "nvidia") == "amdgpu"
   def vulkan? = env("NFCXX_CUDA_TARGET", "nvidia") == "vulkan"
+  # an Apple GPU, through Metal (docs/notes/cuda-metal.md)
+  def metal? = env("NFCXX_CUDA_TARGET", "nvidia") == "metal"
+  # a processor that is no GPU: this one (cpu) or a Hexagon DSP (docs/notes/cuda-cpu.md)
+  def cpu? = %w[cpu hexagon].include?(env("NFCXX_CUDA_TARGET", "nvidia"))
+  def hexagon? = env("NFCXX_CUDA_TARGET", "nvidia") == "hexagon"
   # not NVIDIA's: one image for all the kernels, and no PTX
-  def one_image? = amd? || vulkan?
+  def one_image? = amd? || vulkan? || metal? || cpu?
 
   def emit_line(kind, argv)
     line = [kind, *argv].join(@tabs ? "\t" : " ")
@@ -467,9 +472,10 @@ class CudaDevicePlan
 
   # The settings that the link repeats: units are compiled together only when all of them are the same
   def lto_settings
-    target = vulkan? ? { "NFCXX_CUDA_TARGET" => "vulkan" } : amd? ? { "NFCXX_CUDA_TARGET" => "amdgpu", "NFCXX_AMDGPU_ARCH" => amd_tools[0] } : { "NFCXX_SM" => @sm }
+    target = vulkan? || metal? || cpu? ? { "NFCXX_CUDA_TARGET" => env("NFCXX_CUDA_TARGET") } : amd? ? { "NFCXX_CUDA_TARGET" => "amdgpu", "NFCXX_AMDGPU_ARCH" => amd_tools[0] } : { "NFCXX_SM" => @sm }
     target.merge(
       "NFCXX_CUDA_JIT" => env("NFCXX_CUDA_JIT", "0") == "1" ? "1" : "0", "NFCXX_INLINE_DEVICE" => env("NFCXX_INLINE_DEVICE", "1"),
+      "NFCXX_INLINE_DEPTH" => env("NFCXX_INLINE_DEPTH", ""), "NFCXX_INLINE_SMALL" => env("NFCXX_INLINE_SMALL", ""),
       "NFCXX_PROMOTE_SLOTS" => promote_slots, "NFCXX_UNROLL" => unroll, "NFCXX_STRUCT_SLOTS" => struct_slots,
       "NFCXX_CUDA_FMAD" => fmad, "NFCXX_CUDA_FAST_MATH" => fast_math, "NFCXX_CUDA_CHECKS" => device_checks,
       "NFCXX_CUDA_CHECK_MERGE" => check_merge, "NFCXX_CUDA_ASSUME_SINK" => assume_sink, "NFCXX_CUDA_HOIST_PARTS" => hoist_parts,
@@ -603,10 +609,11 @@ class CudaDevicePlan
 
   # The variables that the unit's code names and another unit defines
   def missing_variables(ir)
-    ir.scan(/^\(global "((?:[^"\\]|\\.)*)"[^\n]* \(extern\)/).flatten.select { |n| ir.include?("@\"#{n}\"") }
+    # (the C++ runtime's tables of type information are no variables of a unit: a class's type information names them)
+    ir.scan(/^\(global "((?:[^"\\]|\\.)*)"[^\n]* \(extern\)/).flatten.select { |n| ir.include?("@\"#{n}\"") && !n.start_with?("_ZTVN10__cxxabiv1") }
   end
 
-  def image_ext = vulkan? ? "nvk" : amd? ? "hsaco" : @ext
+  def image_ext = vulkan? ? "nvk" : metal? ? "nmt" : cpu? ? "nck" : amd? ? "hsaco" : @ext
 
   # The images of the module in the file IR, in @groups_dir with groups.txt, for the kernels NAMES and the variables VARS (IR
   # names). KEY: its entry in the cache, or nil; RAW is stored there too. Returns false as emit_groups does.
@@ -626,7 +633,7 @@ class CudaDevicePlan
     File.write(roots, names.map { |k| "#{k}\n" }.join)
     ir_opt(ir, err: err, roots: roots)
     opts = names.map { |k| "--kernel-ir=#{k}" } + vars.map { |v| "--var=#{v}" }
-    done = vulkan? ? vulkan_image(ir, names, opts, err: err, any: any) : amd? ? amd_image(ir, names, opts, err: err, any: any) : emit_groups(ir, opts, err: err, any: any)
+    done = vulkan? ? vulkan_image(ir, names, opts, err: err, any: any) : metal? ? metal_image(ir, names, opts, err: err, any: any) : cpu? ? cpu_image(ir, names, opts, err: err, any: any) : amd? ? amd_image(ir, names, opts, err: err, any: any) : emit_groups(ir, opts, err: err, any: any)
     assemble_groups(err: any ? err : nil) if done && !one_image?
     if entry
       cache_log("== #{@base}.cu device image\nkey #{key}\nmiss")
@@ -657,6 +664,11 @@ class CudaDevicePlan
     text = "#{device_key}\n#{what} #{lto? ? 1 : 0} #{File.exist?("#{@dev}.vars.key") ? File.read("#{@dev}.vars.key") : ""}\n"
     if vulkan?
       text << "vulkan\n#{File.file?(vulkan_emit) ? sha_line(vulkan_emit) : "missing\n"}#{env("NFCXX_GLSLC", "glslc")}\n"
+    elsif metal?
+      text << "metal\n#{File.file?(metal_emit) ? sha_line(metal_emit) : "missing\n"}"
+    elsif cpu?
+      text << "#{env("NFCXX_CUDA_TARGET")}\n#{File.file?(cpu_emit) ? sha_line(cpu_emit) : "missing\n"}#{cpu_cc.join(" ")}\n#{Open3.capture2e(cpu_cc[0], "--version")[0]}"
+      text << %w[nfcxx_kernel.h kernel_rt.h kernel_rt.c].map { |f| sha_line("#{cpu_dir}/#{f}") }.join
     elsif amd?
       arch, clang = amd_tools
       emit = "#{@root}/build/pathb-amdgpu-emit"
@@ -746,7 +758,7 @@ class CudaDevicePlan
       FileUtils.rm_f(vars_file) if @exec
       st = group(soft: !err.nil?, err: err) do
         env1("NFCXX_SM", @sm)
-        env1("NFCXX_CUDA_TARGET", vulkan? ? "vulkan" : "amdgpu") if one_image?
+        env1("NFCXX_CUDA_TARGET", env("NFCXX_CUDA_TARGET")) if one_image?
         out_to("#{@dev}.cpp")
         run_cmd(rewriter, *@incs, *@defs, *fast_math_defs, *@ver, *@obf, *@hs, "--device", *opts, "--kernels=#{@dev}.kernels", @src)
       end
@@ -777,6 +789,8 @@ class CudaDevicePlan
   # the device image: cu_device_build (or cu_amd_build), with the groups in @groups_dir. A cache hit copies them instead.
   def device_build
     return vulkan_build if vulkan?
+    return metal_build if metal?
+    return cpu_build if cpu?
     return amd_build if amd?
 
     group(fail_status: 1) do
@@ -804,6 +818,11 @@ class CudaDevicePlan
   def emit_groups(ir, kopts, err: nil, any: false)
     inl = []
     inl << "--inline=off" if env("NFCXX_INLINE_DEVICE", "1") == "0"
+    depth = env("NFCXX_INLINE_DEPTH")
+    inl << "--inline-depth=#{depth}" if depth
+    # NFCXX_INLINE_SMALL=N: the forms of a callee that still inlines past the depth (pathb-ptx-emit --inline-small; 0: none)
+    small = env("NFCXX_INLINE_SMALL")
+    inl << "--inline-small=#{small}" if small
     inl << "--promote=off" if promote_slots == "0"
     inl << "--unroll=off" if unroll == "0"
     inl << "--struct-slots=off" if struct_slots == "0"
@@ -943,7 +962,8 @@ class CudaDevicePlan
   def occupancy = env("NFCXX_CUDA_OCCUPANCY", "1")
   def nsw_opts = nsw == "1" && !one_image? ? ["--nsw"] : []
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
-  def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
+  # the device unit's macros of the options and the target (__NFCXX_METAL__: cuda-rewrite's sinf and cosf without double)
+  def fast_math_defs = [("-D__USE_FAST_MATH__" if fast_math == "1"), ("-D__NFCXX_METAL__" if metal?), ("-D__NFCXX_CPU__" if cpu?)].compact
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
 
   # ir_opt_device: the IR passes on the device IR in place; NFCXX_KEEP_DEVICE_IR keeps copies before (.pre) and after (.post).
@@ -1000,6 +1020,121 @@ class CudaDevicePlan
       vulkan_tools
       run_cmd("mkdir", "-p", @groups_dir)
       run_cmd(vulkan_emit, *vulkan_opts, *opts, "--out=#{@dev}.shaders", "--image=#{@groups_dir}/g0000.nvk", ir)
+    end
+    File.write("#{@groups_dir}/groups.txt", "g0000.ptx #{names.join(" ")}\n") if st == 0
+    emitted?(st, err, any)
+  end
+
+  def metal_emit = "#{@root}/build/pathb-metal-emit"
+
+  # the tool, and the runtime that the program links with (-lnfcxx_cudart_mtl, docs/notes/cuda-metal.md)
+  def metal_tools
+    ensure_tool("#{@root}/tools/pathb-metal-emit", metal_emit)
+    ensure_tool("#{@root}/tools/pathb-ptx-emit", ptx_emit)   # the embed
+    ensure_tool("#{@root}/lib/metal", "#{@root}/build/libnfcxx_cudart_mtl.dylib")
+  end
+
+  # NFCXX_CUDA_TARGET=metal: the same device IR, then pathb-metal-emit, and the embed. Metal compiles the source at run time.
+  def metal_build
+    group(fail_status: 1) { metal_tools }
+    group(fail: front_end_message, fail_status: 2) do
+      out_to("#{@dev}.ir")
+      run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+    end
+    ir_opt("#{@dev}.ir")
+    group { run_cmd(metal_emit, *vulkan_opts, *@kernels.map { |k| "--kernel=#{k}" }, "--image=#{@dev}.nmt", "#{@dev}.ir") }
+    group do
+      app_to(@copy)
+      run_cmd(ptx_emit, "--embed", "#{@dev}.nmt", "#{@dev}.ir", "#{@dev}.kernels", "#{@dev}.kernels.addr")
+    end
+  end
+
+  # The image of IR (build_image), as the one group of @groups_dir. Returns false as emit_groups does.
+  def metal_image(ir, names, opts, err: nil, any: false)
+    st = group(soft: true, err: err) do
+      metal_tools
+      run_cmd("mkdir", "-p", @groups_dir)
+      run_cmd(metal_emit, *vulkan_opts, *opts, "--image=#{@groups_dir}/g0000.nmt", ir)
+    end
+    File.write("#{@groups_dir}/groups.txt", "g0000.ptx #{names.join(" ")}\n") if st == 0
+    emitted?(st, err, any)
+  end
+
+  def cpu_emit = "#{@root}/build/pathb-c-emit"
+  def cpu_dir = "#{@root}/lib/cuda/cpu"
+
+  # The C compiler of the kernels and its options. NFCXX_CPU_CC (default cc) for this processor; NFCXX_HEXAGON_CC (default
+  # hexagon-clang, or the one of HEXAGON_TOOLCHAIN) with NFCXX_HEXAGON_ARCH (default v68) for a DSP. A product and a sum may
+  # be fused, as nvcc does it, unless NFCXX_CUDA_FMAD=0 asks for a rounding each.
+  def cpu_cc
+    # -fno-math-errno: a fused product and sum, a square root and the like are instructions where the processor has them
+    common = ["-std=gnu11", "-O2", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fPIC", "-fvisibility=hidden", "-w", "-I#{cpu_dir}",
+              fmad == "1" ? "-ffp-contract=fast" : "-ffp-contract=off"]
+    if hexagon?
+      tc = env("HEXAGON_TOOLCHAIN")
+      [env("NFCXX_HEXAGON_CC", tc ? "#{tc}/bin/hexagon-clang" : "hexagon-clang"), "-m#{env("NFCXX_HEXAGON_ARCH", "v68")}", "-G0", *common]
+    else
+      [env("NFCXX_CPU_CC", "cc"), *common, *native_half]
+    end
+  end
+
+  # The processor's own conversion of halves (x86: F16C, which the kernels then need where they run; AArch64 has it always).
+  # NFCXX_CPU_NATIVE_HALF=1 asks for it, 0 for the conversion in software; the default is what this processor has.
+  def native_half
+    x86 = RbConfig::CONFIG["host_cpu"] =~ /\A(x86_64|amd64)\z/
+    case env("NFCXX_CPU_NATIVE_HALF", "auto")
+    when "0" then ["-DNFC_NATIVE_HALF=0"]
+    when "1" then x86 ? ["-mf16c"] : []
+    else x86 && (File.read("/proc/cpuinfo") rescue "") =~ /^flags\s*:.*\bf16c\b/ ? ["-mf16c"] : []
+    end
+  end
+
+  def cpu_arch = hexagon? ? "hexagon" : RbConfig::CONFIG["host_cpu"].sub(/\Aarm64\z/, "aarch64")
+
+  # the tool, and the runtime that the program links with (-lnfcxx_cudart_cpu, docs/notes/cuda-cpu.md)
+  def cpu_tools
+    ensure_tool("#{@root}/tools/pathb-c-emit", cpu_emit)
+    ensure_tool("#{@root}/tools/pathb-ptx-emit", ptx_emit)   # the embed
+    ensure_tool(cpu_dir, "#{@root}/build/libnfcxx_cudart_cpu.so")
+  end
+
+  # the image IMAGE of the IR: pathb-c-emit's C, a file for each kernel so that they compile at the same time (NFCXX_CPU_CC_JOBS
+  # of them, default 8), with the scheduler a shared object (for a DSP an object, which the runtime links), and packed
+  def cpu_image_cmds(ir, opts, image)
+    c = "#{@dev}.kernels.c"
+    half = env("NFCXX_CPU_HALF_FLOATS", "1") == "0" ? ["--half-bits"] : []   # 0: an operation on halves takes and gives bits only
+    run_cmd(cpu_emit, "--header=#{cpu_dir}/nfcxx_kernel.h", "--parts", *half, *opts, "--out=#{c}", ir)
+    run_cmd("bash", "-c", 'xargs -P "$1" -I{} "${@:3}" -c {} -o {}.o < "$2"', "bash", env("NFCXX_CPU_CC_JOBS", "8"), "#{c}.parts", *cpu_cc)
+    if hexagon?   # an object: the runtime links the program's modules with the DSP's side of it (lib/cuda/cpu/hexagon)
+      run_cmd(*cpu_cc, "-DNFC_TABLE=static", "-c", c, "-o", "#{c}.o")
+      run_cmd(cpu_cc[0], "-m#{env("NFCXX_HEXAGON_ARCH", "v68")}", "-nostdlib", "-r", "#{c}.o", "@#{c}.objs", "-o", "#{@dev}.kernels.so")
+    else
+      run_cmd(*cpu_cc, "-shared", c, "@#{c}.objs", "#{cpu_dir}/kernel_rt.c", "-o", "#{@dev}.kernels.so", "-lm")
+    end
+    run_cmd(cpu_emit, "--pack=#{image}", "--arch=#{cpu_arch}", "#{@dev}.kernels.so")
+  end
+
+  # NFCXX_CUDA_TARGET=cpu or hexagon: the same device IR, then pathb-c-emit, a C compiler, and the embed.
+  def cpu_build
+    group(fail_status: 1) { cpu_tools }
+    group(fail: front_end_message, fail_status: 2) do
+      out_to("#{@dev}.ir")
+      run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+    end
+    ir_opt("#{@dev}.ir")
+    group { cpu_image_cmds("#{@dev}.ir", @kernels.map { |k| "--kernel=#{k}" }, "#{@dev}.nck") }
+    group do
+      app_to(@copy)
+      run_cmd(ptx_emit, "--embed", "#{@dev}.nck", "#{@dev}.ir", "#{@dev}.kernels", "#{@dev}.kernels.addr")
+    end
+  end
+
+  # The image of IR (build_image), as the one group of @groups_dir. Returns false as emit_groups does.
+  def cpu_image(ir, names, opts, err: nil, any: false)
+    st = group(soft: true, err: err) do
+      cpu_tools
+      run_cmd("mkdir", "-p", @groups_dir)
+      cpu_image_cmds(ir, opts, "#{@groups_dir}/g0000.nck")
     end
     File.write("#{@groups_dir}/groups.txt", "g0000.ptx #{names.join(" ")}\n") if st == 0
     emitted?(st, err, any)
@@ -1103,6 +1238,8 @@ class CudaDevicePlan
     (args.empty? ? [""] : args).each { |a| text << " " << bash_quote(a) }
     text << "\nconst #{env("NFCXX_CUDA_MAX_CONST_BYTES", "65536")} lines #{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}\n"
     text << "inline #{env("NFCXX_INLINE_DEVICE", "1")}\n"
+    text << "inline-depth #{env("NFCXX_INLINE_DEPTH")}\n" if env("NFCXX_INLINE_DEPTH")
+    text << "inline-small #{env("NFCXX_INLINE_SMALL")}\n" if env("NFCXX_INLINE_SMALL")
     text << "promote #{promote_slots}\n" << "unroll #{unroll}\n" << "struct-slots #{struct_slots}\n"
     text << "fmad #{fmad} fast-math #{fast_math} checks #{device_checks}\n"
     text << "nc #{read_only_cache}\n" unless read_only_cache == "1"   # the default keeps the pinned keys

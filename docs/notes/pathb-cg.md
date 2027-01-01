@@ -1,4 +1,4 @@
-# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64, C-SKY and the PSP
+# Path B's own code generator, for x86-64 (Linux, macOS and Windows), 32-bit x86, arm64 (Linux and macOS), riscv64, riscv32, C-SKY and the PSP
 
 `tools/pathb-cg` makes the assembly for x86-64, arm64 and riscv64 Linux, x86-64 and arm64 macOS, x86-64 Windows, 32-bit x86 (real mode as well), bare-metal C-SKY and the PSP's Allegrex ([pathb-psp.md](pathb-psp.md)). `scripts/pathb-cc.rb` builds it into `build/pathb-cg` with the host's C++ compiler
 (`scripts/pathb-cg.rb`) at the first compile. `tools/pathb-jit` has its sources built in, to compile in process ([pathb-jit.md](pathb-jit.md)).
@@ -46,15 +46,35 @@ loop-only passes (`hoist`, `reduce`, `heads`, `vectorize`, `hoist_syms`, `hoist_
 function has no loops, and SLP (`straight`) bails out before `count_uses` when no block has a candidate store pair.
 
 1. `parse.cpp`: the IL, one definition after another, a function as instructions over numbered temporaries. The classes of the operands are checked at the function's end. A `dbgloc` is no instruction: it becomes an attribute of the
-   instructions after it, so `-g` cannot change the code.
+   instructions after it, so `-g` cannot change the code. Neither is `rare`, which pathb-cg adds to the IL: a line of a block that says the
+   block is rarely run, as one that ends in a trap is. Such a block goes behind the function's others and no value is kept in a register for it.
+   Two more lines are promises of who made the IL (mrbbc's lowering, for a function's frame of registers). `own %s` says of the
+   `alloc` %s that between two calls its memory is read and written only through addresses that are made from %s in this function
+   (a callee may read and write all of it, and so may the collector it runs; no pointer that is loaded from memory points there).
+   `dead %p, N, V` says that the N bytes (1, 2, 4 or 8) at %p are read by nothing before they are stored again, and that they
+   may hold the integer V (0 when it is left out) or any value that was stored there before. It is a store of V that no pass
+   counts on: it hides no earlier store and gives no later load its value.
 2. `opt.cpp`: reachable blocks, dominators, loops; SSA form for temporaries with several definitions; value numbering with
-   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops); what a loop computes from values made before it goes before it (`hoist`: sums, products,
+   simplifications; divisions by constants; jump threading (`jumpthread`: redirects unconditional predecessors through side-effect-free `jnz` blocks whose incoming phi or integer comparison is known along the edge, updating successor phis while preserving SSA dominance and natural loops; a predecessor that makes the comparison the phi brings takes the branch itself, and one way of a predecessor's own conditional branch is redirected as a jump is, unless the branch's other way already goes there); a block that only one block jumps to is the end of that block, and a block of nothing but phis on the way to another block's phis is left out (`merge_blocks`, in turn with the jump threading up to three times: `a || (b && c)` is then compare-and-jump with no `setcc`; `tests/pathb-cg/cases/branch-on-joined.ssa`); what a loop computes from values made before it goes before it (`hoist`: sums, products,
    shifts, extensions, conversions of ints, which cannot fail; into the one block that leads to the loop); a product of the loop's
    count gets a count of its own (`reduce`: `b + (k * 48 + j) * 8` is a pointer that 384 is added to; where the count steps by a
    number, three instructions or more go for it, three such values a loop at most).
+   Three steps before the threading take a flag that is only tested away. `thread_known`: a block that does nothing but branch on a
+   value that a block before it has branched on already (`c = a < b; if (c) x = 20; else x = 0; if (c) ...`, or the value passed by a
+   phi, read by that branch alone, to a join that tests it behind empty blocks) is left out by the block on each way of the first
+   branch, which jumps to where the second one goes for it; never into a loop from outside it. `forward_joins`: an empty block whose
+   phis are read once, by the phis of the block it jumps to, gives its predecessors to that block, so a flag that several tests
+   clear reaches the block that tests it as the constants themselves, which the threading then follows. Neither takes a loop's
+   header, a landing pad, a block of another loop or of the other kind (`rare`), or an edge that the target has already.
 3. `isel.h`: selection from the end of each block to its start, with what all targets share: calls and parameters, exceptions, copies.
    `x64-isel.cpp` and `a64-isel.cpp` say what an instruction of the machine takes in (addresses, loads, immediates, comparisons) and
    which registers the ABI gives to an argument.
+   On x86-64 a branch on a comparison with a number that another block made, or that has other readers, compares again instead of
+   testing the comparison's value. The sign of `(a ^ s) & (b ^ s)` for `s = a + b` (or of `(a ^ s) & (a ^ b)` for `s = a - b`, or the
+   same with a number taken away written as its negative added), which is how the IL asks whether a signed sum overflowed, is the
+   sum's own overflow flag when the four instructions end the block and nothing else reads the three in the middle: `add; jo`. A
+   function whose calls are all tail calls (the call ends its block and its result is returned or unread, no stack argument, no
+   `alloc`) has no frame, as one without calls: a wrapper that adds an argument is the jump alone.
 4. `regalloc.cpp`, for any `Machine` (`ir.h`: its registers, and which of them a call keeps): first which values are in registers at each point (spilling what is used furthest away, by loop depth), then
    registers in a walk over the dominator tree, with hints for calls, two-address forms and phis; moves on edges in parallel;
    slots shared by phis; constants made anew instead of spilled.
@@ -70,6 +90,12 @@ it is used as a long is extended with zeros (`find` with a class).
 
 Two `and`s with constants are one. A value that can have only one bit set (`x & 4`) and is compared with that bit is compared with 0
 instead, which the selection takes as a `test` of the bit and a jump: the tests of tags and flags have this form.
+
+The count of the zero bits below the lowest one that is set arrives as the sum of the bits of `~x & (x - 1)` where the front end has
+no instruction for it (`__builtin_ctz` in C++: 20 instructions and four constants of 64 bits). On x86-64 `bitscans` (`opt.cpp`) makes
+it `bsf` and a `cmov` that gives the width for 0, as the sum does; value numbering drops the `cmov` behind a branch that tested the
+value against 0 (a `select` whose condition a branch decided is its operand). The sum of the bits of any other value stays, and so do
+the parts of the sum that something else reads (`tests/pathb-cg/cases/bit-sum-scan.ssa`).
 
 `%r11` and `%xmm15` are never allocated. A cycle of moves holds one value in one of them; moves between two slots of the same cycle
 go through the other.
@@ -124,8 +150,18 @@ alias). Stores to an object that nothing reads go.
 - A load of a part of a wider value that was stored takes its bits (a shift and an extension). When the wide value is a copy of a structure
   one of whose fields was stored last, it takes that field's value. A copy (`blit`) passes on what is known of its source, and one of 1, 2, 4
   or 8 bytes is a load and a store from the start (`copies` in `promote.cpp`; not with 32-bit registers).
-- A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`).
+- A copy of a copy reads the first object: when a frame object was filled by a copy from another and is copied on, or returned, with no
+  store or call in the block between, the second copy reads the first's source, and the copy between them goes when nothing else reads
+  it (`forward_copies`; `tests/pathb-cg/cases/copy-of-copy.ssa`). The result object of a function that returns another's result by value
+  was 18 moves of 16 bytes in scept:re's `fill_result<2>` and is 6.
+- A copy of 16 to 64 bytes that were stored 8 bytes or less at a time reads them so too, not 16 at once (`Opt::parts`). A store of 16 bytes where
+  the copy reads 16 is no such part: a vector that is passed by value goes to the stack whole, and its callee reads it whole (two stores
+  of 8 under a load of 16 cost scept:re's scanners a fifth of their time).
 - A branch on a condition that a branch before it has decided goes (`Opt::known`).
+- A load of a local's slot that some of the ways to a block left a value in and others did not (a call on them may have written it)
+  is read at the end of each of the others, and is the phi of them all (`Opt::forward`, `PartHeld`). It stays so down the blocks
+  with one predecessor while nothing writes there. Each of the other ways must end in a jump to the block; a read on a way that
+  never comes to the load is one of the function's own slot, which is always there. Blocks of two to four predecessors.
 
 These matter beyond the instructions they save. A processor cannot forward two stores to one load: the load waits until both are in the
 cache, and with a load that misses the cache before them that is long. In `tests/mrustc/bench/hash.rs` two such loads took 5 ms of 37,
@@ -141,6 +177,25 @@ conditional moves. Only instructions that touch no memory and call nothing may f
 another store to the same bytes follows on every way on, with no load that may read them, no call and no return between,
 goes (`overwritten`): the lowering of a dynamic language writes each step of a chain to the same register of its frame.
 A back edge ends that search. (A volatile store is a call, and stays.)
+
+The stores to an `own` alloc wait (`Opt::delay`, after `overwritten`). A store to a known offset of it is taken from its
+place and made where something may read it: before a call or another instruction that is not pure, before a load that
+overlaps it (a load of all of it takes its value, and nothing is made), before a store that writes a part of it, before an
+access through an address of the alloc whose offset is not known (addresses are followed through copies, additions and
+phis; one that a call returned may be of any own alloc), and on the edge into a block that not all ways reach with the same
+store waiting, such as a loop's head. It is never made where the place is dead first: another store writes all of it, the
+function returns, or a `dead` marker follows. Where the ways to a block leave different values waiting, the value is a phi;
+a way that leaves none may be a rarely run one that goes nowhere else, which then reads the place at its end. A store is
+only taken from its place when every place it would be made at is in a rarely run block or right before a call of
+another block (the way with the call pays for it, and no way makes the store more often than before); the others stay,
+since a value that waits in a register across the function's hot code costs more than its store. So a register of a
+frame that only a slow way's call reads is stored on the slow way.
+A marker is dropped with what waits for its place only where the place holds a value that was stored: behind a call
+that follows a store to it, which the pass makes before the call at the latest, or behind the first store to it on each
+way, which then stays in its place. The collector of a callee that looks at the whole frame so finds a value the register
+had, if not its last. Other markers are taken out and change nothing. Functions with landing pads are left alone.
+On optcarrot's frames (mrbbc, 180 frames) this takes 1.5% of the instructions (44.13M to 43.48M a frame); most of a hot
+block's stores stay, as their value is read where ways meet that are not marked rare.
 
 A volatile store is a call in the IL, a volatile load an operation of its own (`vload...`, `Vload`): it is made once, in its place, also when
 nothing uses it, no other instruction takes it as its memory operand, and what is known of the memory ends at it, so a loop that waits for
@@ -289,7 +344,73 @@ the directives without a look at the offsets.
 
 QBE's `rv64` has no exceptions, and stops at some functions (moves between two spill slots, for one; `sqlite3.c` is among what it does not compile).
 
+## riscv32
+
+`-t rv32` is RV32IM and `-t rv32i` the same without the M extension, both ILP32 with soft float; `-t rv32f` and `-t rv32d` are
+RV32IM with hardware floats, ILP32F and ILP32D. All are little endian. The arch is riscv64's, whose selector and emitter have both
+widths; longs become pairs of words in `split_longs`, and the floats that the FPU does not hold become words in `soften`, as for
+C-SKY.
+
+- The calls are gcc's ILP32: words in `a0` to `a7`, then the stack; a long is two words, in an even register only when it is variadic, and on
+  8 bytes on the stack; an aggregate over 8 bytes is passed by the address of the caller's copy.
+- ILP32F and ILP32D: a float (ILP32D: and a double) goes in `fa0` to `fa7` and comes back in `fa0`, and so do aggregates of one or two
+  numbers with a float among them. A variadic float, and one that finds no float register free, goes as the words of its bits
+  (`soften`). A double moves to and from two words through a slot of the frame: RV32 has no instruction between them.
+- Thread-local variables are relative to `tp`, as gcc's are. Atomics are libatomic's and libgcc's calls (no A extension is used).
+- `rv32i`: the products and quotients that the optimizer leaves become `__mulsi3`, `__divsi3` and the rest (`libmul`), after it has run.
+- Copies of aggregates make no access wider than their alignment.
+- `--obj` writes the object with `tools/qbe-as` (`--arch=riscv32`), without the compressed instructions and the relaxation marks.
+
+### C and C++
+
+`nfcxx --target=rv32i` (and `rv32`), and `nfcc` of the same, compile with `scripts/nfcxx-rv32.rb`; the toolchain
+(`RV32_PREFIX`, default `riscv32-none-elf-`, else `riscv64-unknown-elf-` or xPack's `riscv-none-elf-` with their rv32 libraries)
+gives the headers, assembles and links. `pathb-dump` reads the source as EDG's `linux_riscv32`, with the toolchain's predefined
+macros in place of the front end's (`scripts/pathb-rv32.rb`). The start-up code is the toolchain's: a bare-metal newlib one leaves
+`tp` unset, which `thread_local` needs. `-c` takes assembly (`.S`), which the toolchain assembles; `-MD`/`-MMD`/`-MP`/`-MF` write
+dependency files with its preprocessor.
+
+- `-mabi=ilp32f` and `ilp32d` compile for `rv32f` and `rv32d`; `-march` names the machine (`rv32imafc` and `rv32imafdc` when it is
+  not given), with the M extension. A soft-float ABI takes no F or D.
+- `-flto` works as on the other targets. `NFCXX_PATHB_AS=qbe-as` assembles with `tools/qbe-as`; the default is GNU `as`, which marks
+  what the linker may relax.
+- `std::atomic` and the `__atomic_` and `__sync_` built-ins are served by `be/nfcxx_atomic32.c`, which the driver links: each
+  operation masks interrupts (`mstatus.MIE`) for its duration. That is enough for one hart in machine mode. Code that runs
+  elsewhere (user mode, several harts) defines `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` itself; the runtime's are weak.
+- `long double` is binary128, and its values are computed by the functions of `be/nfcxx_ldrt.c` and libgcc.
+  They need the toolchain's `libgcc` for the arch and ABI, and take their own copy of what they call from it: gcc's quad routines
+  are wrong with other integer helpers linked ahead of them, as a LiteX firmware links its `compiler-rt` (gcc's own code there still
+  wants `-lgcc` first).
+- Several harts: build with the A extension (`-march=rv32imac`, or the rv32f and rv32d defaults). The runtime's lock is then a
+  word that the harts take in turn as well as the interrupt mask, and function-local statics are made once
+  (`be/nfcxx_guard32.c`). Harts that share memory without A define `__nfcxx_atomic_lock` and `__nfcxx_atomic_unlock` themselves.
+  A program's startup gives each hart a stack and a thread-local block (`tp`): `tests/pathb-cg/rv32/smp` does so on qemu's virt
+  machine. Exceptions and the C library's own locks on several harts are not looked at.
+- On the board, `HARTS=2 CHECKS=1 NFCXX=1 CPU_VARIANT=minimal CLOCK=27 tests/veryl/litex/run.sh` adds a second CPU without
+  caches and a one-bit lock to the SoC and runs `harts.cpp`, which has its own lock functions and, with `NFCXX_RV32_GUARDS`,
+  the guards of local statics. A dual-core VexRiscv SMP (coherent caches, the A extension) does not fit the chip: nextpnr
+  finds no placement with the L2 cache off and TLBs of 2 entries, at 83 % of the LUTs and 363 blocks of LUT RAM.
+- Atomic loads that are not relaxed call the runtime, which fences.
+- `CHECKS=1 NFCXX=1 tests/veryl/litex/run.sh` runs `features.cpp` on a Tang Nano 20K: atomics against a timer interrupt, `long
+  double` and float arithmetic. With `CPU_TYPE=femtorv CPU_VARIANT=petitbateau` the CPU has an FPU for `float`, which rounds
+  toward zero and whose division is not exactly rounded: the test has gcc's answers there.
+- A toolchain whose gcc emulates thread-local storage (xPack's) does not share `thread_local` variables between its own objects and
+  the ones that `nfcxx` compiles.
+
+Inline assembly: `r`, `m`, `A`, `I`, `J`, `K`, `i` and tied operands, `%z`, `%i`, local register variables (`asm("a7")`), clobbers,
+and `asm goto`. An operand of 8 bytes and a flag output are refused. As on the other targets, the statement is a call of a helper
+that has the template (`Qbe.asm_block_rv32` in `scripts/pathb-ssa-qbe.rb`): the template cannot name the caller's frame or registers.
+
+`NFCXX=1 tests/veryl/litex/run.sh` builds that script's LiteX firmware with these drivers.
+
+`RV32_CC=riscv32-none-elf-gcc tests/pathb-cg/cross.sh rv32` (and `rv32i`, `rv32f`, `rv32d`) runs the tests under `qemu-riscv32`,
+the drivers' too when the front end is built. The compiler has to have newlib and libstdc++ for the arch and ABI. CI runs all four
+with xPack's toolchain (`.github/workflows/rv32.yml`).
+
 ## Loops of vectors
+
+(`vval.cpp` is another thing: the C++ front end's GNU vectors, whose plain operations arrive as calls of helpers and become `Vec` instructions on
+values before `promote`; [pathb-vectors.md](pathb-vectors.md), "Plain operations as instructions".)
 
 `-V` (the driver's default) turns `vec.cpp` on: a counted loop that works on elements of arrays gets a loop of 16-byte vectors (SSE2) in
 front of it, and the scalar loop does what is left. The head of the file has the blocks. Different from QBE's `vec.c`:
@@ -305,36 +426,50 @@ Taken:
 
 - elements of 1, 2, 4 and 8 bytes, ints and floats. With two sizes in a loop the largest fills a vector and the others are in the low part of one:
   `char` or `short` to `int`, `int` to `double`, and back. Where no value of the loop needs more than 8 or 16 bits, the lanes have 1 or 2 bytes (below);
-- add, sub, mul (not of 64 bits), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons (of 64-bit ints with `-Y`),
+- add, sub, mul (of 64 bits with `-Y`, below), div of floats, and, or, xor, shifts by constants, neg, the conversions, comparisons and signed right shifts (of 64-bit ints with `-Y`),
   the index itself as a value, several inductions;
 - `sqrt`, `fmin`, `fmax`, and `a < b ? a : b` of floats (below), and the smaller and larger of ints, also as `b ^ ((a ^ b) & -(a < b))`;
 - the reductions add, sub, and, or, xor (of floats with `-F`), the least and the greatest of ints; also under a condition;
-- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written.
+- a step of one element back, in a loop either way, and of two: one element of two is read, or both are read or written;
+- with `-Y`, bytes at every second or third place (rgb24, a halved plane), at 8 pixels a step or more: a load shuffles the bytes it needs
+  out of 8 or 16 bytes at a time (`vpshufb`), none before the first or after the last byte that the loop reads. Stores are written only when every
+  byte of a step is stored, without an access of the same array in between. `tests/vectorize/stride.sh`.
+- with `-Y`, loads of 4 bytes at computed places, `base[x]` with `x` computed from what the loop reads: a gather (`vpgatherdd`). The loop
+  has no store, or `base` is a variable of the module that is not exported, whose size is known, and C tests that no store is in it (a place
+  may be anywhere in the variable). A gather under a condition is none. `tests/vectorize/gather.sh`.
 
 Left scalar, because the vectors would touch memory that the scalar loop does not:
 
 - a store under a condition with SSE2, unless the other way stores at the same address too. To write the old value back is a write that another
   thread, or a page that is only read, sees (QBE does it all the same: `tri` in its `vec-if.ssa`, `fguard` in `vec-fif.ssa`). The same for a load under a condition whose address is not read in any case. `-Y` has
   `vpmaskmov` for elements of 4 and 8 bytes;
-- a store at every other element (QBE writes the ones between back).
+- a store at every other element (QBE writes the ones between back), and at some bytes of each two or three.
 
-And because of a lesser worth: products and signed right shifts of 64 bits, calls, loops with a second exit, an outer loop, loads by an index from an array, floats to unsigned.
+And because of a lesser worth: products and signed right shifts of 64 bits without `-Y` (two lanes are no gain), calls, loops with a second exit, an outer loop, loads of 1, 2 or 8 bytes by an index from an array, floats to unsigned.
 A loop whose body has a check left (`pathb_check`) has a second exit.
+
+**64 bits (`-Y`).** AVX2 multiplies only the low 32 bits of each 64-bit lane: `vpmuludq` without a sign, `vpmuldq` with one. `vec.cpp`
+keeps a range for each 64-bit value too (`wide`: from the 32-bit values it was extended from, through sums, products, masks and shifts; all
+of them where it could wrap) and takes one of the two where both factors are in its 32 bits. Other products are three of `vpmuludq`, and a
+signed shift is a shift, an exclusive or and a subtraction. With `-Yq` (AVX-512 DQ and VL, at 32 bytes) those are `vpmullq` and `vpsraq`.
+`tests/vectorize/wide.sh` has factors that give another result with a wrong choice.
 
 **Lanes that are as small as the values.** C computes with `int` what pixels hold in a byte. `vec.cpp` keeps a range for each value (`Rng`): from the memory it was
 loaded from, through sums, products, shifts, minima and clamps. A loop over bytes and shorts whose results are the same in 16 bits (or 8) has lanes of that size, with memory
 elements that may be smaller still: 8 or 16 pixels in a vector in place of 4 or 8. A 3x3 dilation has lanes of bytes, a box blur of 16 bits. Two forms need the high half
-of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on, and a division by a constant, whose 16-bit inverse is tried
+of a product, which `pmulhw` and `pmulhuw` give: `(x * c + r) >> k` with `k` from 16 on (and `x * y` of two values of 16 bits with the same sign, with
+no `r` below the high half: `tests/vectorize/mulh.c`), and a division by a constant, whose 16-bit inverse is tried
 for all of the dividend's values when it is chosen. SSE2 has the smaller and larger only of unsigned bytes and signed shorts; for the other two a comparison and masks do.
 
 **Floats.** `fpmath.cpp` runs before the other passes. A comparison of floats whose outcome the ranges of both sides say is a constant, so the check that a
 float fits its integer goes away behind a clamp, and no longer is a second exit. With `-M` `sqrt`, `fmin` and `fmax` (and the `f` ones) are instructions: `sqrt` where its argument cannot be
-below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN, which is what `minps` gives back. A module that defines one of
+below 0, since else it sets `errno` (`-Me`: everywhere), `fmin` and `fmax` where one argument cannot be a NaN (a converted integer, or a
+quotient of finite numbers by what is never 0), which is what `minps` gives back. A module that defines one of
 those names itself is compiled without `-M` (`scripts/pathb-ssa-build`).
 
-**Overlap.** Up to 8 pairs of arrays are compared before the loop. Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
+**Overlap.** Up to 160 pairs of arrays are compared before the loop, and a loop has up to 256 accesses (a window of 11 x 11 of two planes). Accesses to one array at several distances (`x - 3` to `x + 3`) are one range.
 
-Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of `scripts/vision_host.py`; the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
+Milliseconds for a gray 1080p frame on one thread (Ice Lake server, a shared machine), the C programs of the vision front end's compiler (`scripts/uopgen/vision/host.rb`); the pixels are the same in all columns, and gcc's options are `-O3 -march=native` with
 vectors of 64 bytes:
 
 | filter | before | now | `-mavx2` | gcc |
@@ -346,11 +481,16 @@ vectors of 64 bytes:
 | `deband` | 36 | 28 | 28 | 5.6 |
 | `rotate` | 33 | 29 | 29 | 7.3 |
 
-`deband` and `rotate` read computed places. gcc has gathers for those, and `tools/qbe-as` has no VSIB addresses yet. Their loops also have a second exit, the check of a variable shift.
+`deband` and `rotate` read computed places, bytes, which are not gathered. Their loops also have a second exit, the check of a variable shift.
+
+A subscript of an array has a check against its length (below), which is a second exit unless the index is shown to be in range. The image
+programs (`scripts/uopgen/targets/host_image.rb`) read their tables for nfcc through a pointer, `(lut + 0)[x]` (gcc's loops of that form were half as fast): the graph says that `x` is in the
+table, and then the row of table reads and arithmetic is one vector loop of gathers, instead of a loop for the places, one of `vpgatherdd`
+in inline assembly and one for the arithmetic.
 
 Measured again on 2026-12-27 on another machine (a 2.1 GHz Xeon with AVX-512, one thread, best of 1.2 s), after two changes. `lowbits`
 (`opt.cpp`) takes away an extension of a byte or half that only extensions and stores as narrow look behind, which C's arithmetic on
-`int16_t` leaves after each operation. And `vision_host.py`'s programs leave their intrinsics out for nfcc, which makes a call of
+`int16_t` leaves after each operation. And the image programs of `host_image.rb` leave their intrinsics out for nfcc, which makes a call of
 each one ([pathb-vectors.md](pathb-vectors.md)):
 
 | filter | before | now | gcc `-march=native` | gcc `-mavx2` |
@@ -369,7 +509,7 @@ The last two read computed places in loops that stay scalar.
 such values (`n < 256 ? n : 256`). `gvn` only removes a check that was made before, so a table of 1920 read in a loop to 1920 kept its
 check, which is a second way out of the loop for the vectorizer. What cannot be shown stays; `tests/pathb-cg/bounds.c` runs both kinds.
 
-The vectorizer compares two arrays in C where they could overlap, at most 8 pairs a loop. Two local arrays, or a local array and a
+The vectorizer compares two arrays in C where they could overlap, at most 32 pairs a loop. Two local arrays, or a local array and a
 symbol's, need no comparison (`object`, `vec.cpp`): nothing else is known to be apart.
 
 `slp.cpp` does the same without a loop: four stores of 4 bytes side by side, or two of 8, whose values come from the same operations of loads side by side,
@@ -383,6 +523,32 @@ lives longer, so the calls, returns and SSE instructions of the rest never meet 
 as without `-Y`. The value numbering takes no `Y` from another loop for that reason. VEX instructions have a result register of their own and
 read memory at any address, so loads become operands. The frame stays aligned on 16 bytes. A loop of a known length under one 32-byte vector, or with accesses less than that
 apart, gets 16-byte ones. One that turns out to have fewer iterations than a vector has lanes runs in the scalar code: there is no 16-byte loop between. There is no other effect: no fused multiply-add, no AVX outside of loops.
+
+**AVX2 where the processor has it (`-V -Yd`).** `-Y` says that every processor the code runs on has AVX2. `-Yd` leaves that
+to the run: `vec.cpp` looks at each loop twice (`Vectorizer::loop`). First with AVX2 and vectors of 32 bytes only; when that gives a
+loop, its entry test also reads `__pathb_avx2`, an `int` that is not 0 where the processor has AVX2 and the system saves the registers' high
+halves. Then again, without AVX2, at the scalar loop that is left: the vectors of 16 bytes come behind the wide ones, run where the
+flag is 0, and take the vectors of 16 bytes that the wide loop left (`make` gives the scalar loop one way in again for that, the
+block `E`, with the phis of all that comes from the wide loop). A loop that has no vectors of 32 bytes is as with `-V`. Everything
+of AVX is in the wide loop's own blocks, behind the test; `fpmath.cpp`'s instructions of `-Y` (`roundsd`) are not used.
+The object defines `__pathb_avx2` itself, weak and 0, so a program without a runtime links and runs the vectors of 16 bytes; mrbbc's
+runtime has the strong one, set before `main` from `cpuid` and `xgetbv` (`mrbrt.c`; `MRBBC_NO_AVX2` in the environment leaves it 0).
+On riscv64 `-V -Yd` is the V extension where the processor has it: every loop that `-V -Y` gives vectors tests `__pathb_rvv`
+before them and is the scalar loop where it is 0 (there are no other vectors to fall back to), straight code gets none, and no
+instruction of the extension is outside the tested loops. mrbbc's runtime sets the flag from the kernel's `AT_HWCAP` (`MRBBC_NO_RVV`
+leaves it 0). `tests/pathb-cg/cross.sh rv64` runs random loops with the flag 0 on a processor without the extension and with 1 on
+registers of 128 and 256 bits. On x86-64 it is ELF only; on the other targets `-Yd` is nothing, and with `-Y` too.
+
+**arm64 (`-t arm64 -V`).** Advanced SIMD is part of every arm64 processor, so there `-V` alone vectorizes and nothing is tested
+when the program runs. The vectorizer writes the operations it has for RVV (16 bytes of a register, `VMovx`, `VNarrow`, `VTurn`,
+`VSlide`, `VMinmax`), and `a64-emit.cpp` has an instruction or two for each; a vector with fewer lanes is the low bytes of the
+register, loaded and stored as `h`, `s` or `d`. A function with vectors keeps v29 and v30 for the emitter (`Ma64v`). What Advanced
+SIMD has no instruction for is refused in `plan`: a load or store of each second element or under a mask (RVV's `vlse` and masked
+`vle`), and a product of 64-bit lanes. Straight code (`slp.cpp`) gets no vectors on arm64, and Mach-O gets none at all (not run
+by a test). `tools/qbe-as` has the encodings (`tests/qbe-as/cases-arm64/simd.s`), so `--obj` works. `tests/pathb-cg/cross.sh arm64`
+runs the random loops: of 320 in each kind, 298 of the plain and 301 of the exact ones are vectorized (the same as with RVV), 137
+of the mixed ones (RVV: 191). `scripts/mrbbc-codegen` passes `-V -Yd`. `tests/pathb-cg/run.sh`
+runs random loops with the flag 1 and 0.
 
 On riscv64 `-V -Y` (`--vectorize --avx2`) is the V extension, RVV 1.0; `-V` alone does nothing there. The vectorizers are the same, with vectors of 16 bytes
 whatever the length of a register is (each `vsetivli` names the lanes), and what RVV has in place of SSE2's sequences: conversions between all
@@ -428,6 +594,9 @@ there where the condition does not hold.
 - `-A`: the address of a symbol is an immediate.
 - `-S`: no tail calls (`-fno-optimize-sibling-calls`).
 - `-N`: null checks are left to the processor (above).
+- `-z`: for size: loops are not aligned and, on x86-64, functions are aligned to 2 bytes, not 16.
+- `-f`: each function in a section of its own, `.text.NAME` (ELF), for the linker's `--gc-sections`; C-SKY has them always.
+- `-B`: no `endbr64` at the start of a function (x86-64), for a program that is not linked for indirect branch tracking.
 - `-V`, `-Y`, `-F`: loops of vectors, of 32 bytes, with sums of floats in another order.
 - `-M`, `-Me`: `sqrt`, `fmin` and `fmax` are the C library's, and may be instructions; `-Me`: `errno` does not matter.
 - `-R`: a line on the standard error output for each loop: how many elements a vector has, or why it was left scalar, with the line of the source if there is a line table.
@@ -438,7 +607,10 @@ What the drivers make of GCC's options, `nfcc` and `nfcxx` alike (`scripts/pathb
 | option | `tools/pathb-cg` |
 |---|---|
 | `-ftree-vectorize`, `-fno-tree-vectorize` | `-V` (the default), without |
-| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y`. There are no 64-byte vectors |
+| `-mavx2`, `-mavx512*`, a `-march=` with AVX2 (`haswell`, `x86-64-v3`, `znver3`, ..., and `native` where this processor has it) | `-Y` |
+| with AVX2, `-mavx512dq -mavx512vl`, or a `-march=` with them (`x86-64-v4`, `icelake-server`, `znver4`, ..., and `native`); `-mno-avx512f`, `-dq` or `-vl` against it | `-Yq` |
+| the same, with `-mprefer-vector-width=512` | `-Yz`: a loop whose largest values have 8 bytes has 8 lanes, those of 8 bytes in zmm registers (`tests/vectorize/zmm.sh`) |
+| the same, and AVX-512 BW | `-Yw`: also a loop of integers whose largest values have 1, 2 or 4 bytes, without reductions, gathers, mask loads and stores or reversed or strided elements, is built with 64, 32 or 16 lanes, all its vectors in zmm registers |
 | `-mno-avx2`, `-mno-avx`, `-mprefer-vector-width=128` | without `-Y`; the first two also against a later `-march=` |
 | `-fassociative-math` | `-F` |
 | `-ffast-math`, `-funsafe-math-optimizations` | `nfcxx`: `-F`, and the first `-Me`. `nfcc` gives such a unit to gcc |
@@ -450,7 +622,7 @@ A loop that stays scalar for want of an option says so: `root: line 14: loop not
 
 ## Checks
 
-`tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
+`tests/pathb-cg/flags/` has the branches on a value already tested, the overflow flag and the functions that only jump away, each with the forms that have to stay (a value changed or read between, a third operand, a carry, a call whose result is used or that takes an `alloc`'s address) and a C program for the values. `tests/pathb-cg/run.sh` runs the tests of the IL (`tests/il`, which are QBE's) and `cases/` through it, and random functions (`fuzz.rb`; they throw and catch as well). What those have to print,
 the C++ compiler says: `il-c.rb` writes their IL as C++, which runs on this machine, whatever the target is. It has the target's NaN and, for csky_fpu, 0 for
 a denormal float. `pads.il` has the forms of the exception tables that the emitter does not write, `swap.rb` makes
 values that change places far away in a frame, and input that is not the IL has to give the line. Random signatures (`abi.rb`) are compiled by it, twice, and by the C compiler, and each calls

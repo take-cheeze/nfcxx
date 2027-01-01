@@ -4,6 +4,7 @@
 #
 #   run    the leg's commands
 #   arm    install the Arm cross compilers and emulators first
+#   tools  nix (with arm): take them from the flake's cortexM4Tools instead of apt (the Cortex-M4 legs)
 #   cross  a leg for another target or collector (32-bit Arm, the Cortex-M4, MMTk). It checks what the host legs do not: the
 #          lowerer's output and the runtime on that target. A pull request starts it only when a path of the `mrbbc_cross`
 #          filter (ci.yml, pathb-changes) changed; pushes to main and manual runs start it always.
@@ -28,10 +29,18 @@
 - name: lowering, GC stress, C and nfcast-rb (value 8)
   run: |
     bundle exec tests/mrbbc/lower/run.sh
+    # the lowerer built with the runner image's clang++ writes the same IR (half a minute; nothing where there is no clang++)
+    bundle exec tests/mrbbc/lower/eval_order.sh
     MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c MRBBC_LOWER_FLAGS=--compact bundle exec tests/mrbbc/lower/run.sh
     MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
     RT_CFLAGS=-DMRBBC_GC_SPLIT=1 MRBBC_LOWER_FLAGS=--gc-split bundle exec tests/mrbbc/lower/run.sh
+    # worker threads (thread_ractor_*, which the runs above skip): as built, and under ThreadSanitizer where the compiler has
+    # it, where a report ends the program with a status of its own
+    RT_CFLAGS='-DMRBBC_THREADS=1 -pthread' MRBBC_LOWER_FLAGS=--thread-state MRBBC_LOWER_ONLY='thread_ractor_*' bundle exec tests/mrbbc/lower/run.sh
+    if echo 'int main(void){return 0;}' | cc -x c -fsanitize=thread -o "$RUNNER_TEMP/tsan_probe" - 2> /dev/null && "$RUNNER_TEMP/tsan_probe"; then
+      RT_CFLAGS='-DMRBBC_THREADS=1 -pthread -fsanitize=thread -g' MRBBC_LOWER_FLAGS=--thread-state MRBBC_LOWER_ONLY='thread_ractor_*' bundle exec tests/mrbbc/lower/run.sh
+    fi
     bundle exec tests/mrbbc/source_positions/run.sh
     bundle exec tests/mrbbc/rerun/run.sh
     bundle exec tests/mrbbc/backtrace/run.sh
@@ -83,6 +92,7 @@
 # on the target most (the fibers' context switch, the collector's stack scan, the 32-bit integer paths), 43 of them.
 - name: Cortex-M4 (qemu) smoke (fibers, GC, integer errors)
   arm: true
+  tools: nix
   cross: true
   pr_only: true
   run: |
@@ -92,6 +102,7 @@
 # program that keeps Time's sends)
 - name: Cortex-M4 (qemu) outlined Thumb-2
   arm: true
+  tools: nix
   cross: true
   run: |
     ruby tests/thumb-outline/test.rb
@@ -99,6 +110,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) value cases
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
@@ -106,6 +118,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors a-f
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
@@ -113,6 +126,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors g-r
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
@@ -120,6 +134,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors remaining
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |

@@ -433,6 +433,17 @@ static void entry(MV *ret) {
 #if MRBBC_VALUE == 16
     /* the 16-byte layout holds a Float inline, not on the heap: the collector does not count it */
     check(allocs1[MRB_TT_FLOAT] == 0, "a Float is inline (not counted) in the 16-byte layout");
+#elif MRBBC_FLONUM
+    /* a flonum is its word: a Float with an object of its own (here one past the flonum range) is counted */
+    {
+      MV huge = MRBBC_NIL_INIT;
+      double big = 1e300;
+      long long bits;
+      memcpy(&bits, &big, sizeof bits);
+      mrbbc_flt_new(&huge, bits);
+      mrb_gc_type_counts(&M, live1, allocs1);
+      check(allocs1[MRB_TT_FLOAT] > 0, "a Float that has an object is counted by type");
+    }
 #else
     check(allocs1[MRB_TT_FLOAT] > 0, "Floats made earlier in the run are counted by type");
 #endif
@@ -601,6 +612,34 @@ static void entry(MV *ret) {
     long missing_cell = 0;
     mrbbc_cls_word_init(&missing_cell, "NoSuchNativeClass");
     check(missing_cell == 0, "mrbbc_cls_word_init leaves unknown class cell 0");
+  }
+  {
+    /* mrb_get_args post-rest arguments ("i*i") and frame-owned 'z' C-string copies */
+    RClass *pr_cls = mrb_define_class(&M, "PostRestBox", M.object_class);
+    auto pr_fn = [](mrb_state *mrb, mrb_value) -> mrb_value {
+      mrb_int head = 0, tail = 0, rest_n = 0;
+      mrb_value *rest = NULL;
+      mrb_get_args(mrb, "i*i", &head, &rest, &rest_n, &tail);
+      mrb_int sum = head + tail;
+      for (mrb_int j = 0; j < rest_n; j++) sum += mrb_as_int(mrb, rest[j]);
+      return mrb_fixnum_value(sum * 10 + rest_n);
+    };
+    auto z_fn = [](mrb_state *mrb, mrb_value) -> mrb_value {
+      const char *a = NULL, *b = NULL;
+      mrb_get_args(mrb, "zz", &a, &b);
+      return mrb_fixnum_value((mrb_int)(strlen(a) + strlen(b)));
+    };
+    mrb_define_class_method(&M, pr_cls, "mix", pr_fn, MRB_ARGS_REQ(2) | MRB_ARGS_REST());
+    mrb_define_class_method(&M, pr_cls, "zlen", z_fn, MRB_ARGS_REQ(2));
+    mrb_value r1 = mrb_funcall(&M, mrb_obj_value(pr_cls), "mix", 2, mrb_fixnum_value(1), mrb_fixnum_value(9));
+    check(mrb_fixnum(r1) == 100, "mrb_get_args 'i*i' with empty rest");
+    mrb_value r2 = mrb_funcall(&M, mrb_obj_value(pr_cls), "mix", 4, mrb_fixnum_value(1), mrb_fixnum_value(2),
+                               mrb_fixnum_value(3), mrb_fixnum_value(9));
+    check(mrb_fixnum(r2) == 152, "mrb_get_args 'i*i' with non-empty rest and post arg");
+    mrb_value s1 = mrb_str_new_lit(&M, "hello");
+    mrb_value s2 = mrb_str_new_lit(&M, "world!");
+    mrb_value rz = mrb_funcall(&M, mrb_obj_value(pr_cls), "zlen", 2, s1, s2);
+    check(mrb_fixnum(rz) == 11, "mrb_get_args 'zz' returns valid NUL-terminated strings freed on frame pop");
   }
   *ret = mrb_nil_value();
 }

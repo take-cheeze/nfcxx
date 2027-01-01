@@ -5,7 +5,6 @@
 #include <string>
 #include <cstring>
 #include <fstream>
-#include <regex>
 #include <sstream>
 
 #include "nfcast_cmake_impl.hpp"
@@ -381,20 +380,16 @@ struct Cond {
   bool binary(const std::string& op, const ExpandedArg& a, const ExpandedArg& b) {
     if (op == "MATCHES") {
       std::string l = deref(a);
-      std::regex re;
-      try {
-        re = std::regex(regex_syntax(b.v), std::regex::ECMAScript);
-      } catch (const std::regex_error&) {
-        throw CmdError{"Regular expression \"" + b.v + "\" cannot compile"};
-      }
-      std::smatch m;
-      bool ok = std::regex_search(l, m, re);
-      for (int k = 0; k < 10; ++k) {
+      Regex re;
+      if (!re.compile(b.v)) throw CmdError{"Regular expression \"" + b.v + "\" cannot compile"};
+      Regex::Match m;
+      bool ok = re.search(l, m);
+      for (int k = 0; k < Regex::max_groups; ++k) {
         std::string n = "CMAKE_MATCH_" + std::to_string(k);
-        if (ok && k < static_cast<int>(m.size()) && m[k].matched) I.set_var(t, n, m[k].str());
+        if (ok && m.matched(k)) I.set_var(t, n, m.str(l, k));
         else if (var(n)) I.unset_var(t, n);
       }
-      I.set_var(t, "CMAKE_MATCH_COUNT", ok ? std::to_string(m.size() - 1) : "0");
+      I.set_var(t, "CMAKE_MATCH_COUNT", ok ? std::to_string(m.groups - 1) : "0");
       return ok;
     }
     if (op == "IN_LIST") {
@@ -468,6 +463,12 @@ struct Cond {
                                      "STRGREATER", "STREQUAL", "STRLESS_EQUAL", "STRGREATER_EQUAL", "VERSION_LESS",
                                      "VERSION_GREATER", "VERSION_EQUAL", "VERSION_LESS_EQUAL", "VERSION_GREATER_EQUAL",
                                      "IN_LIST", "PATH_EQUAL", "IS_NEWER_THAN"};
+    // if($ENV{UNSET} MATCHES x): nothing is left of "MATCHES", and CMake takes "MATCHES x" for false. (After NOT, AND or
+    // OR that word is the left operand, as for any binary operator.)
+    if (a.size() > 1 && kw(a[0], "MATCHES") && !(a.size() > 2 && kw(a[1], "MATCHES"))) {
+      a.erase(a.begin() + 1);
+      a[0] = res(false);
+    }
     for (std::size_t k = 0; k + 2 < a.size();) {
       const char* op = nullptr;
       for (const char* b : binaries)
@@ -508,6 +509,8 @@ struct Cond {
 };
 
 }  // namespace
+
+int compare_versions(const std::string& a, const std::string& b) { return version_cmp(a, b); }
 
 bool Impl::condition(Task& t, std::vector<ExpandedArg> args) {
   Cond c{*this, t};
@@ -636,7 +639,7 @@ std::string Impl::where(const Task& t) const {
       f[top_dir->source.size()] == '/')
     f = f.substr(top_dir->source.size() + 1);
   const Cmd& c = t.cur_code->cmds[static_cast<std::size_t>(t.cur_idx)];
-  return f + ":" + std::to_string(c.line) + " (" + c.orig + ")";
+  return f + ":" + std::to_string(c.line) + " (" + (c.shown.empty() ? c.orig : c.shown) + ")";
 }
 
 std::string Impl::stack_lines(const Task& t) const {
@@ -1030,7 +1033,7 @@ bool Impl::step(Task& t) {
   const Cmd& c = code->cmds[static_cast<std::size_t>(pc)];
   t.cur_code = code;
   t.cur_idx = pc;
-  if (!t.window.empty() || c.name == "execute_process") {
+  if (!t.window.empty() || (c.name == "execute_process" && !st->sequential)) {
     switch (gate(t, c, pc)) {
       case Gate::Run: break;
       case Gate::Done: return t.st == Task::Ready;
@@ -1340,6 +1343,12 @@ void Impl::reap_tasks() {
 }
 
 // ---- paths, directories, targets ----------------------------------------------------------------------------------
+std::string Impl::source_path(const std::string& base, const std::string& p) const {
+  std::string r = abs_path(base, p);
+  if (r.size() > 1 && r[0] == '/' && r.find("/.") != std::string::npos) r = abs_path("/", r.substr(1));
+  return r;
+}
+
 std::string Impl::abs_path(const std::string& base, const std::string& p) const {
   if (!p.empty() && (p[0] == '/' || (p.size() > 2 && p[1] == ':'))) return p;
   std::string r = base;
@@ -1447,6 +1456,7 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
   if (std::string root = cmake_root(); !root.empty()) put("CMAKE_ROOT", root);
   put("CMAKE_ROLE", "PROJECT");
   put("NFCAST_CMAKE", "1");
+  put("CMAKE_GENERATOR", "Ninja");
 #if defined(__APPLE__)
   put("APPLE", "1");
   put("UNIX", "1");
@@ -1470,11 +1480,34 @@ State::State(std::string source_dir, std::string binary_dir) : impl_(new Impl) {
 #if defined(__clang__)
   put("CMAKE_CXX_COMPILER_ID", "Clang");
   put("CMAKE_C_COMPILER_ID", "Clang");
+  put("CMAKE_C_COMPILE_FEATURES", "c_std_90;c_std_99;c_std_11;c_std_17");
+  put("CMAKE_CXX_COMPILE_FEATURES", "cxx_std_98;cxx_std_11;cxx_std_14;cxx_std_17;cxx_std_20");
+  put("CMAKE_CXX_STANDARD_DEFAULT", __clang_major__ >= 16 ? "17" : "14");
+  put("CMAKE_C_STANDARD_DEFAULT", "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__) + "." +
                                         std::to_string(__clang_patchlevel__));
 #elif defined(__GNUC__)
   put("CMAKE_CXX_COMPILER_ID", "GNU");
   put("CMAKE_C_COMPILER_ID", "GNU");
+#if !defined(__APPLE__)
+  for (const std::string lang : {"C", "CXX"}) {  // what CheckPIESupported tries
+    put(("_CMAKE_" + lang + "_PIE_MAY_BE_SUPPORTED_BY_LINKER").c_str(), "1");
+    put(("CMAKE_" + lang + "_COMPILE_OPTIONS_PIE").c_str(), "-fPIE");
+    put(("CMAKE_" + lang + "_LINK_OPTIONS_PIE").c_str(), "-fPIE;-pie");
+    put(("CMAKE_" + lang + "_LINK_OPTIONS_NO_PIE").c_str(), "-no-pie");
+  }
+#endif
+  // what the compiler offers (CMake 3.28's list for gcc 13; find modules and projects pick by it)
+  put("CMAKE_C_COMPILE_FEATURES", "c_std_90;c_function_prototypes;c_std_99;c_restrict;c_variadic_macros;c_std_11;c_static_assert;c_std_17;c_std_23");
+  put("CMAKE_CXX_COMPILE_FEATURES",
+      "cxx_std_98;cxx_template_template_parameters;"
+      "cxx_std_11;cxx_alias_templates;cxx_alignas;cxx_alignof;cxx_attributes;cxx_auto_type;cxx_constexpr;cxx_decltype;cxx_decltype_incomplete_return_types;cxx_default_function_template_args;cxx_defaulted_functions;cxx_defaulted_move_initializers;cxx_delegating_constructors;cxx_deleted_functions;cxx_enum_forward_declarations;cxx_explicit_conversions;cxx_extended_friend_declarations;cxx_extern_templates;cxx_final;cxx_func_identifier;cxx_generalized_initializers;cxx_inheriting_constructors;cxx_inline_namespaces;cxx_lambdas;cxx_local_type_template_args;cxx_long_long_type;cxx_noexcept;cxx_nonstatic_member_init;cxx_nullptr;cxx_override;cxx_range_for;cxx_raw_string_literals;cxx_reference_qualified_functions;cxx_right_angle_brackets;cxx_rvalue_references;cxx_sizeof_member;cxx_static_assert;cxx_strong_enums;cxx_thread_local;cxx_trailing_return_types;cxx_unicode_literals;cxx_uniform_initialization;cxx_unrestricted_unions;cxx_user_literals;cxx_variadic_macros;cxx_variadic_templates;"
+      "cxx_std_14;cxx_aggregate_default_initializers;cxx_attribute_deprecated;cxx_binary_literals;cxx_contextual_conversions;cxx_decltype_auto;cxx_digit_separators;cxx_generic_lambdas;cxx_lambda_init_captures;cxx_relaxed_constexpr;cxx_return_type_deduction;cxx_variable_templates;"
+      "cxx_std_17;"
+      "cxx_std_20;"
+      "cxx_std_23");
+  put("CMAKE_CXX_STANDARD_DEFAULT", __GNUC__ >= 16 ? "20" : __GNUC__ >= 11 ? "17" : "14");
+  put("CMAKE_C_STANDARD_DEFAULT", __GNUC__ >= 15 ? "23" : "17");
   put("CMAKE_CXX_COMPILER_VERSION", std::to_string(__GNUC__) + "." + std::to_string(__GNUC_MINOR__) + "." +
                                         std::to_string(__GNUC_PATCHLEVEL__));
 #elif defined(_MSC_VER)
@@ -1710,40 +1743,6 @@ void State::task_set(TaskId id, const std::string& var, const std::string& value
   auto it = impl_->tasks.find(id);
   if (it == impl_->tasks.end() || it->second->frames.empty()) return;
   impl_->set_var(*it->second, var, value);
-}
-
-std::string regex_syntax(const std::string& re) {
-  std::string out;
-  bool in_set = false;
-  for (std::size_t k = 0; k < re.size(); ++k) {
-    char c = re[k];
-    if (in_set) {
-      if (c == ']') {
-        in_set = false;
-        out += ']';
-      } else if (c == '\\') {
-        out += "\\\\";  // a literal backslash inside a set
-      } else {
-        out += c;
-      }
-      continue;
-    }
-    if (c == '\\' && k + 1 < re.size()) {
-      out += c;
-      out += re[++k];
-    } else if (c == '[') {
-      in_set = true;
-      out += c;
-      if (k + 1 < re.size() && re[k + 1] == '^') out += re[++k];
-      if (k + 1 < re.size() && re[k + 1] == ']') {  // a leading ']' is a member, not the end of the set
-        out += "\\]";
-        ++k;
-      }
-    } else {
-      out += c;
-    }
-  }
-  return out;
 }
 
 std::vector<std::string> State::split_list(std::string_view list, bool keep_empty) {

@@ -44,7 +44,7 @@ bool writeall(int fd, const std::string &s) {
   return true;
 }
 
-constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "csky", "csky_fpu", "mips_psp"};
+constexpr const char *targets[] = {"amd64_sysv", "amd64_apple", "amd64_win", "i386", "i386_regparm3", "arm64", "arm64_apple", "rv64", "rv32", "rv32i", "rv32f", "rv32d", "csky", "csky_fpu", "mips_psp"};
 
 // QBE's name for this host, the target without -t.
 const char *host_target() {
@@ -76,9 +76,16 @@ void usage(FILE *f) {
         "  -U           no unwind tables, but for functions with exception tables\n"
         "  -V           vectorize loops; -F: also sums of floats\n"
         "  -Y           with -V: vectors of 32 bytes (AVX2)\n"
+        "  -Yd          with -V: those only where __pathb_avx2 is not 0 when the loop is entered (x86-64 ELF);\n"
+        "               riscv64: the V extension's, where __pathb_rvv is not 0\n"
+        "               (arm64 Linux: -V is Advanced SIMD, which needs no test)\n"
+        "  -Yz          with -V: and of 64 bytes for 64-bit lanes (AVX-512 DQ and VL)\n"
+        "  -Yw          with -V: and for all lanes of the loops that can have them (AVX-512 BW too)\n"
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
         "  -z           optimize for code size\n"
+        "  -f           each function in a section of its own (ELF)\n"
+        "  -B           no endbr64 at the start of a function\n"
         "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
         "  -m16         i386 code for real mode\n"
         "  -n           no floating-point registers in integer code\n", f);
@@ -189,6 +196,7 @@ struct Job {
   const char *fn_pos = nullptr;
   Pool pool;
   MFn mf;
+  size_t known = 0;   // Module::known
   int label_base = 0;
   std::string code;
   std::vector<std::string> refs;
@@ -223,7 +231,10 @@ bool target(const std::string &t, Options &o) {
   for (const char *x : targets) known = known || t == x;
   o.apple = t == "arm64_apple" || t == "amd64_apple";
   o.mips = t == "mips_psp";
-  o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" ? R64 : t.compare(0, 4, "csky") == 0 ? CK : o.mips ? MP : X64;
+  o.nomul = t == "rv32i";
+  o.flen = t == "rv32f" ? 32 : t == "rv32d" ? 64 : 0;
+  o.rv32 = t == "rv32" || o.nomul || o.flen;
+  o.arch = t == "arm64" || t == "arm64_apple" ? A64 : t == "rv64" || o.rv32 ? R64 : t.compare(0, 4, "csky") == 0 ? CK : o.mips ? MP : X64;
   o.win = t == "amd64_win";
   o.regparm = t == "i386_regparm3";
   o.ia32 = t == "i386" || o.regparm;
@@ -287,9 +298,15 @@ int main(int argc, char **argv) {
     else if (a == "-p") m.opt.pic = true;
     else if (a == "-V") m.opt.vec = true;
     else if (a == "-Y") m.opt.avx = true;
+    else if (a == "-Yd") m.opt.dispatch = true;
+    else if (a == "-Yq") m.opt.avx = m.opt.avx512 = true;
+    else if (a == "-Yz") m.opt.avx = m.opt.avx512 = m.opt.zmm = true;
+    else if (a == "-Yw") m.opt.avx = m.opt.avx512 = m.opt.zmm = m.opt.zmmbw = true;
     else if (a == "-F") m.opt.assoc = true;
     else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
+    else if (a == "-f") m.opt.fnsec = true;
+    else if (a == "-B") m.opt.nocet = true;
     else if (a == "-R") m.opt.report = true;
     else if (a == "-C") ;   // (no cost model for QBE's vectorizer)
     else if (a == "-n") m.opt.nofp = true;
@@ -303,11 +320,18 @@ int main(int argc, char **argv) {
   if (code16 && !m.opt.ia32) return fputs("pathb-cg: -m16 needs an i386 target\n", stderr), 1;
   if (emit_obj && (m.opt.csky || m.opt.mips))
     return fprintf(stderr, "pathb-cg: --obj is not supported for target '%s'\n", tname.c_str()), 1;
-  m.opt.avx = m.opt.avx && (m.opt.arch == X64 || m.opt.arch == R64);
+  // (-Y says that every processor has them: nothing is left to test)
+  m.opt.dispatch = m.opt.dispatch && m.opt.vec && !m.opt.avx &&
+                   ((m.opt.arch == X64 && !m.opt.ia32 && !m.opt.apple && !m.opt.win) || (m.opt.arch == R64 && !m.opt.rv32));
+  m.opt.avx = m.opt.avx && (m.opt.arch == X64 || (m.opt.arch == R64 && !m.opt.rv32));
+  m.opt.avx512 = m.opt.avx && m.opt.avx512 && m.opt.arch == X64;
+  m.opt.zmm = m.opt.zmm && m.opt.avx512;
+  m.opt.zmmbw = m.opt.zmmbw && m.opt.zmm;
   m.opt.rvv = m.opt.avx && m.opt.arch == R64;
-  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && m.opt.rvv, m.opt.abs = false;
+  m.opt.neon = m.opt.vec && m.opt.arch == A64 && !m.opt.apple;   // (Linux: what the tests run)
+  if (m.opt.arch != X64) m.opt.vec = m.opt.vec && (m.opt.rvv || m.opt.dispatch || m.opt.neon), m.opt.abs = false;   // (riscv64 -Yd: the loops only, each behind its test)
   if (m.opt.apple || m.opt.win) m.opt.guard = 0, m.opt.pic = false;   // (as QBE: no guard; what is elsewhere says so itself)
-  if (m.opt.csky || m.opt.mips) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
+  if (m.opt.csky || m.opt.mips || m.opt.rv32) m.opt.guard = 0, m.opt.pic = m.opt.assoc = false, m.opt.nosib = true, m.opt.nofp = false;   // (as QBE's)
   if (m.opt.ia32) m.opt.guard = 0, m.opt.pic = m.opt.vec = m.opt.unwind = false, m.opt.nofp = m.opt.abs = true;   // (as QBE's code)
   std::string in;
   if (files.empty()) files.push_back({"-", 0});
@@ -347,10 +371,12 @@ int main(int argc, char **argv) {
         name = f.name;
         build_cfg(f);
         make_ssa(f);
+        vector_values(m, f);
         promote(f, m.opt.ptr());
-        if (m.opt.csky || m.opt.mips) soften(m, f);
+        if (m.opt.csky || m.opt.mips || m.opt.rv32) soften(m, f);
         if (m.opt.words()) split_longs(m, f);
         optimize(m, f);
+        if (m.opt.nomul) libmul(m, f);
         MFn mf = select(m, f, pool);
         vectors = vectors || mf.vector;
         allocate(mf);
@@ -365,6 +391,7 @@ int main(int argc, char **argv) {
           Job j;
           j.text = it.text;
           j.dbg_file = src.file;
+          j.known = m.symsize.size();
           jobs.push_back(std::move(j));
         } else {
           Input piece;
@@ -391,6 +418,7 @@ int main(int argc, char **argv) {
         Job &j = jobs[order[idx]];
         j.worker_id = wid;
         Module &wm = wmods[(size_t)wid];
+        wm.sizes = &m.symsize, wm.known = j.known;
         Input slice;
         slice.text = j.text;
         slice.file = j.dbg_file;
@@ -401,10 +429,12 @@ int main(int argc, char **argv) {
           j.fn_pos = slice.fn;
           build_cfg(j.fn);
           make_ssa(j.fn);
+          vector_values(wm, j.fn);
           promote(j.fn, wm.opt.ptr());
-          if (wm.opt.csky || wm.opt.mips) soften(wm, j.fn);
+          if (wm.opt.csky || wm.opt.mips || wm.opt.rv32) soften(wm, j.fn);
           if (wm.opt.words()) split_longs(wm, j.fn);
           optimize(wm, j.fn);
+          if (wm.opt.nomul) libmul(wm, j.fn);
           j.mf = select(wm, j.fn, j.pool);
           allocate(j.mf);
         } catch (const Error &e) {
@@ -469,6 +499,11 @@ int main(int argc, char **argv) {
   if (vectors) out = ".option arch, +v\n";
   for (size_t k = 0; k < src.files.size(); k++) out += ".file " + std::to_string(k + 1) + " " + src.files[k] + "\n";
   for (const std::string &r : refs) emit_ref(r, code, m.opt);
+  // -Yd: a definition of its own, 0, for a program without a runtime that has one (the runtime's is strong)
+  if (m.opt.dispatch) {
+    const std::string n = m.opt.arch == R64 ? "__pathb_rvv" : "__pathb_avx2";
+    code += "\t.weak " + n + "\n\t.bss\n\t.p2align 2\n\t.type " + n + ", @object\n\t.size " + n + ", 4\n" + n + ":\n\t.zero 4\n\t.text\n";
+  }
   out += data;
   out += code;
   if (!m.opt.apple && !m.opt.win) out += ".section .note.GNU-stack,\"\",@progbits\n";
@@ -479,6 +514,7 @@ int main(int argc, char **argv) {
     as.input = files[0].name;
     if (m.opt.ia32) as.arch = ::Arch::I386;
     else if (m.opt.arch == A64) as.arch = ::Arch::ARM64;
+    else if (m.opt.rv32) as.arch = ::Arch::RISCV32, as.rvc = false, as.float_abi = m.opt.flen == 64 ? 4 : m.opt.flen ? 2 : 0;   // (no compressed instructions)
     else if (m.opt.arch == R64) as.arch = ::Arch::RISCV64;
     else as.arch = ::Arch::X86_64;
     if (m.opt.win) as.format = Format::COFF;

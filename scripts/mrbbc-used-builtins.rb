@@ -31,7 +31,7 @@ DISPATCHERS = {
 }.freeze
 
 # a dispatcher's other entries in the IR (the same arguments)
-ENTRIES = { 'mrbbc_reflect_u' => 'mrbbc_reflect' }.freeze
+ENTRIES = { 'mrbbc_reflect_u' => 'mrbbc_reflect', 'mrbbc_flt_send0' => 'mrbbc_send0' }.freeze
 
 # [dispatcher, the function the call is in, the code's expression]: calls that pass on a code the dispatcher (or the
 # function that called this one with it) was given, so the code is already one of the dispatcher's
@@ -41,10 +41,13 @@ FORWARDS = [
   %w[mrbbc_send0 cpx_send0 m], # mrbbc_send0's own m (Complex's parts)
   %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
   %w[mrbbc_send0 send0_more m], # mrbbc_send0's own m (compact of an Enumerator or a Range)
+  %w[mrbbc_send0 mrbbc_flt_send0 m], # mrbbc_flt_send0's own m (FLT_CONV: the IR's entry for an unboxed Float)
   %w[mrbbc_send_more mrbbc_send_more which],
+  %w[mrbbc_send_more send_more_rest which], # mrbbc_send_more's own which (the general body behind its short way)
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
   %w[mrbbc_iter mrbbc_iter method],
+  %w[mrbbc_iter iter_slow method], # mrbbc_iter's own method (the general body behind its Array/Set#each fast path)
   %w[mrbbc_core_more mrbbc_core_more which],
   %w[mrbbc_reflect mrbbc_reflect_u which]
 ].freeze
@@ -102,13 +105,37 @@ def ir_data(ir, name)
   end
 end
 if (rows = ir_data(ir, 'mrbbc_garms'))
-  # a row: meta (32 bits), selector (16), the count of arms (8); an arm: a class and a method, and an accessor's variable
+  gmetas = ir_data(ir, 'mrbbc_gmetas')
+  # Compact format (with mrbbc_gmetas): 3-byte header (meta_idx:5 | (count-1):3, selector u16 LE) or 8-byte escape
+  # header (0xff, meta u32 LE, selector u16 LE, count u8). Legacy format: 7-byte header (meta u32, selector u16, count u8).
   i = 0
-  while i < rows.bytesize && rows.bytesize - i >= 7
-    meta, _, count = rows.byteslice(i, 7).unpack('VvC')
+  while i < rows.bytesize
+    if gmetas
+      break if rows.bytesize - i < 3
+      tag = rows.getbyte(i)
+      if tag == 0xff
+        break if rows.bytesize - i < 8
+        _, meta, _, count = rows.byteslice(i, 8).unpack('CVvC')
+        i += 8
+      else
+        meta_idx = tag & 0x1f
+        count = (tag >> 5) + 1
+        meta_bytes = gmetas.byteslice(meta_idx * 4, 4)
+        abort "#{ARGV[0]}: mrbbc_gmetas index #{meta_idx} out of range" unless meta_bytes && meta_bytes.bytesize == 4
+        meta = meta_bytes.unpack1('V')
+        i += 3
+      end
+    else
+      break if rows.bytesize - i < 7
+      meta, _, count = rows.byteslice(i, 7).unpack('VvC')
+      i += 7
+    end
     note_meta.call(meta)
-    i += 7
-    count.times { i += rows.byteslice(i + 2, 2).unpack1('v') >= 0x8000 ? 6 : 4 }
+    count.times do
+      arm_flag = rows.byteslice(i + 2, 2)
+      abort "#{ARGV[0]}: mrbbc_garms truncated arm at #{i}/#{rows.bytesize}" unless arm_flag && arm_flag.bytesize == 2
+      i += arm_flag.unpack1('v') >= 0x8000 ? 6 : 4
+    end
   end
   abort "#{ARGV[0]}: mrbbc_garms is not whole rows (#{i} of #{rows.bytesize} bytes)" unless [i, i + 1].include?(rows.bytesize)
 end
@@ -177,9 +204,9 @@ srcs.sort.each do |path|
         used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
         table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
-      elsif (fn == 'mrbbc_send1_dyn' && code =~ /\A(\w+)\[t\]\.which\z/) || (fn == 'enum_super' && code =~ /\A(iters)\[k\]\.kind\z/)
-        # a by-name table of mrbbc_send1_dyn (a send, an inject or an alias of a name known at run time) or of a super to
-        # Enumerable: the names the program has as symbols
+      elsif (%w[mrbbc_send1_dyn named_more_call].include?(fn) && code =~ /\A(\w+)\[t\]\.which\z/) || (fn == 'enum_super' && code =~ /\A(iters)\[k\]\.kind\z/)
+        # a by-name table of mrbbc_send1_dyn or named_more_call (a send, an inject or an alias of a name known at run time)
+        # or of a super to Enumerable: the names the program has as symbols
         table = text[/\b#{Regexp.last_match(1)}\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no #{Regexp.last_match(1)} table in #{fn}"
         table.scan(/\{"([^"]+)", (MRBBC_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
@@ -195,6 +222,11 @@ end
 puts "/* the builtin codes of #{File.basename(ARGV[0])} (scripts/mrbbc-used-builtins.rb) */"
 header = File.read(File.join(rt, 'mrbrt.h')).gsub(%r{/\*.*?\*/}m, '')
 sources = Dir[File.join(rt, '*.{c,h}')].map { |f| File.binread(f) }.join
+# the codes the runtime's sources compare or do arithmetic with, found in two passes over the sources (a match of each
+# code against them took 1.6 of this script's 1.9 s)
+ranged = {}
+sources.scan(/(?:[<>+]|[<>]=| -) ?(MRBBC_\w+)\b/) { |c,| ranged[c] = true }
+sources.scan(/\b(MRBBC_\w+) ?(?:[<>+]| - )/) { |c,| ranged[c] = true }
 # cycle without a block is an Enumerator the runtime makes, which runs cycle by its name later (enum_cycle)
 cycle_code = header[/enum \w+ \{\s*(MRBBC_CM_\w+\s*,.*?)\}/m, 1].to_s.split(',').map(&:strip).index('MRBBC_CM_CYCLE')
 by_name['CYCLE'] ||= dynamic['mrbbc_core_more'] || used['mrbbc_core_more'].include?(cycle_code)
@@ -209,7 +241,7 @@ DISPATCHERS.each do |name, (_, macro, prefix)|
   abort "mrbrt.h: no enum of the codes MRBBC_#{prefix}_* of #{name}, or one with values" if names.empty? || names.any? { |n| n !~ /\AMRBBC_#{prefix}_\w+\z/ }
   names.each_with_index do |code, n|
     next if codes.include?(code) || codes.include?(n.to_s) || codes.include?(n)
-    next if sources.match?(/(?:[<>+]|[<>]=| -) ?#{code}\b|\b#{code} ?(?:[<>+]| - )/)
+    next if ranged[code]
 
     puts "#define #{code} MRBBC_UNUSED_CODE(#{code.delete_prefix('MRBBC_')}, #{n})"
   end
@@ -250,6 +282,9 @@ puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
 # mrbrt.c's ENUM_MIXIN and ENUM_CONST
 puts "#define MRBBC_USED_ENUM_MIXIN #{ir.include?('"mrbbc_enum_wrap') ? 1 : 0}"
 puts "#define MRBBC_USED_ENUM_CONST #{ir.include?('"Enumerator\\000"') ? 1 : 0}"
+# mrbrt.c's CORE_ARITY table (mrbbc_core_arity.inc) answers a builtin called with a count known only at run time: a splat
+# and a send of a computed name. A program with neither links none of it.
+puts '#define MRBBC_NO_CORE_ARITY 1' unless ir =~ /&"mrbbc_(?:send_fail_n|send_fail_dyn_n|send_fail_dyn|send_core\w*|find_dyn\w*|send_splat\w*)"/
 puts '#define MRBBC_USED_BY_NAME 1'
 by_name.sort.each { |id, kept| puts "#define MRBBC_USED_BY_NAME_#{id} #{kept ? 1 : 0}" }
 # mrbbc_core_methods.inc's table, each list cut down to the program's symbols (a class keeps its line and its ancestors).

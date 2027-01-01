@@ -32,6 +32,17 @@ exit
 --- build -f d.nix --eval-store es --dry-run
 error: '--dry-run' and '--rebuild' do not go with '--eval-store'
 exit
+--- nix-instantiate, nix-build
+warning: you did not specify '--add-root'; the result might be removed by the garbage collector
+/nix/store/HASH-eb.drv
+rc 0
+/nix/store/HASH-eb
+rc 0
+D/st/nix/store/HASH-eb
+HASH-ea.drv
+HASH-eb.drv
+error: '--dry-run' and '--check' do not go with '--eval-store'
+rc 1
 === copy --profile
 --- copy --to file://D/c /nix/store/HASH-eb
 copying 2 paths to 'file://D/c'...
@@ -66,6 +77,7 @@ none: the same
 error: connecting to the roots daemon at 'D/st/nix/var/nix/gc-roots-socket/socket': No such file or directory
 exit
 "/proc/N" -> /nix/store/HASH-eb
+"D/old" -> /nix/store/HASH-eb
 "D/result" -> /nix/store/HASH-eb
 "{roots-daemon}" -> /nix/store/HASH-eb
 --- nix-store --gc --print-roots --store local?root=D/st&use-roots-daemon=true

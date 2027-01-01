@@ -24,7 +24,7 @@ int cfi_register(Asm &as) {
 			refuse("register not supported: " + std::string(n));
 		return r;
 	}
-	if (as.arch == Arch::RISCV64 && !(*as.p >= '0' && *as.p <= '9')) {
+	if (as.riscv() && !(*as.p >= '0' && *as.p <= '9')) {
 		std::string_view n = as.name();
 		int r = riscv_dwarf_register(n);
 		if (r < 0)
@@ -59,7 +59,7 @@ int cfi_register(Asm &as) {
 void Asm::cfi_directive(std::string_view d) {
 	d.remove_prefix(5);
 	const bool macho = format == Format::MACHO;
-	const bool riscv = arch == Arch::RISCV64;
+	const bool riscv = this->riscv();
 	if (d == "startproc") {
 		if (fde)
 			refuse("nested .cfi_startproc");
@@ -199,7 +199,7 @@ struct Frames {
 		relocate(type, v);
 	}
 	void pointer(const Value &v) { // relative to its place
-		if (as.arch != Arch::RISCV64)
+		if (!as.riscv())
 			return as.fixup(v, 4, R_PC32, true);
 		relocate(57, v); // R_RISCV_32_PCREL
 		as.emit(0, 4);
@@ -248,7 +248,7 @@ struct Frames {
 				as.byte(c);
 			return;
 		case OFFSET: {
-			int64_t n = i.b / (as.arch == Arch::RISCV64 ? -4 : -as.address_size());
+			int64_t n = i.b / (as.riscv() ? -4 : -as.address_size());
 			if (n < 0) {
 				as.byte(0x11);
 				uleb(as, (uint64_t)i.a);
@@ -313,7 +313,7 @@ void Asm::write_frames() {
 		refuse("both .cfi_startproc and an .eh_frame section");
 	cur = section(".eh_frame", "", 1, 2, 0);
 	cur->align = (uint64_t)address_size();
-	const bool arm64 = arch == Arch::ARM64, riscv = arch == Arch::RISCV64;
+	const bool arm64 = arch == Arch::ARM64, riscv = this->riscv();
 	Frames w{*this, arm64 ? 4u : 1u};
 	std::vector<Cie> cies;
 	size_t left = fdes.size();
@@ -625,7 +625,7 @@ void Asm::file_directive() {
 }
 
 void Asm::loc_directive() {
-	if (arch == Arch::RISCV64)
+	if (riscv())
 		refuse("directive not supported: .loc");
 	if (loc_pending)
 		line_insn();

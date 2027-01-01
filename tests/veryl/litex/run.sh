@@ -5,10 +5,16 @@
 #                                                 minute), once with matmul's copies over the bus and once over the SDRAM's port
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
+# NFCXX=1 with CPU=1 or TTY=: the firmware's C and C++ compiled by nfcc and nfcxx --target=rv32 (rv32i for the minimal CPU,
+# docs/notes/pathb-cg.md) instead of gcc. LiteX's own libraries and BIOS stay gcc's.
 # The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
 # nextpnr's. CLOCK=N is the SoC's clock on the board in MHz, 48, with CONV 63 or with CONV=4 60. COPIES=dma is for copies over the bus there;
 # sdram, a port to the SDRAM, is the default. PADS=1 puts the SDRAM's registers into the pads
 # and needs a GOWIN_PACK that can do that (docs/notes/veryl-fpga.md). CPU_VARIANT is LiteX's for the VexRiscv, standard or with CONV=4 lite and on the board minimal.
+# CHECKS=1 with TTY=: features.cpp instead, without kernels: std::atomic, long double and float arithmetic on the board's CPU.
+# CPU_TYPE is LiteX's CPU for the board then, vexriscv; CPU_TYPE=femtorv CPU_VARIANT=petitbateau has an FPU for float (NFCXX=1
+# compiles for rv32f then; LiteX downloads the CPU's Verilog into the working directory, where this leaves it).
+# HARTS=2 with CHECKS=1 and CPU_VARIANT=minimal: a second such CPU and a lock in the SoC, and harts.cpp on both.
 # MNIST=DIR with the data set, with CPU=1 or TTY=: the digit classifier of tests/veryl/onnx/mnist_model.py instead of those
 # kernels, with 8 products a cycle (LANES=4: 4), on the first IMAGES (1000 simulated, 100 on the board) of the test set. Needs
 # an $ONNX_PYTHON (default $PYTHON) with onnx, onnxruntime and numpy.
@@ -21,6 +27,7 @@
 # PAIRS=0, with CNN: each layer on its own, none in turns with the next.
 # RELAYS=0, with CONV or CNN: no groups of kernels that relieve one another (Relay in ../nvdla/driver.h).
 # If CNN has inputs.bin, labels.bin and reference.bin, those are taken, for any network (../nvdla/resnet8.py).
+# A run on the board that fails keeps what the board sent, in a file under $TMPDIR whose name it prints.
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (with CPU or on the board
 # also litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -37,7 +44,16 @@ tool=$([ -n "$tty" ] && echo "$loader" || echo verilator)
 command -v "$tool" >/dev/null || { echo "skip: no $tool"; exit 0; }
 [ -z "$tty${CPU:-}" ] || command -v riscv64-unknown-elf-gcc >/dev/null || { echo "skip: no riscv64-unknown-elf-gcc"; exit 0; }
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# What the board sent is all there is to tell why a run on it failed, and it may not happen again: that is kept.
+end() {
+  local status=$?
+  if [ $status != 0 ] && [ -s "$tmp/raw" ]; then
+    local kept
+    kept=$(mktemp "${TMPDIR:-/tmp}/veryl-board-XXXXXX.log") && cp "$tmp/raw" "$kept" && echo "what the board sent: $kept"
+  fi
+  rm -rf "$tmp"
+}
+trap end EXIT
 kernels=() parts=1 run_firmware="#include \"$here/firmware.cpp\""
 if [ -n "${MNIST:-}" ]; then
   mkdir "$tmp/model"
@@ -134,8 +150,11 @@ $(for size in "${sizes[@]}"; do echo "#define ${size/=/ }"; done)
 #include \"$here/cnn.cpp\""
   fi
 fi
+if [ -n "${CHECKS:-}" ]; then
+  run_firmware="#include \"$here/$([ "${HARTS:-1}" = 2 ] && echo harts || echo features).cpp\""
+fi
 for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
-  if [ -n "${MNIST:-}${CONV:-}" ]; then break; fi
+  if [ -n "${MNIST:-}${CONV:-}${CHECKS:-}" ]; then break; fi
   name=${k%:*}
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/$name.cpp" >"$tmp/$name.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top="$name" --depth="${k#*:}" "$tmp/$name.ir" >"$tmp/$name.veryl"
@@ -144,6 +163,17 @@ for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
   kernels+=("$dma$tmp/$name.veryl")
 done
 
+fwmake=()
+if [ -n "${NFCXX:-}" ]; then
+  target=$([ "${CPU_VARIANT:-}" = minimal ] && echo rv32i || echo rv32)
+  if [ "${CPU_VARIANT:-}" = petitbateau ]; then
+    target=rv32f
+    export NFCXX_RV32_MARCH=rv32imfc # no atomic instructions there
+  fi
+  export RV32_PREFIX=${RV32_PREFIX:-riscv64-unknown-elf-}
+  fwmake=("CC=$root/nfcc --target=$target -std=gnu99" "CX=$root/nfcxx --target=$target")
+fi
+
 # firmware SOC DIR: DIR/demo/demo.bin for the SoC built in SOC
 firmware() {
   (
@@ -151,7 +181,7 @@ firmware() {
     "$python" -m litex.soc.software.demo.demo --build-path "$1" --with-cxx # for its Makefile and linker script
     cp "$here/main.c" demo/main.c
     printf '#define RUN "%s"\n%s\n' "${run:-}" "$run_firmware" >demo/hellocpp.cpp
-    make -C demo BUILD_DIR="$1" WITH_CXX=1
+    make -C demo BUILD_DIR="$1" WITH_CXX=1 ${fwmake[@]+"${fwmake[@]}"}
   ) >"$2/log" 2>&1 || { tail -20 "$2/log"; return 1; }
 }
 

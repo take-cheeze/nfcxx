@@ -300,19 +300,19 @@ nfld_read = Dir[File.join(repo, 'tests/nfld/*.sh')].flat_map { |file| File.read(
 end
 check.call('the nfld suites name repository paths') { nfld_read.length >= 4 }
 check.call("the nfld filter covers what the suites read (#{nfld_read.reject(&nfld_matches).join(' ')})") { nfld_read.all?(&nfld_matches) }
-%w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
+%w[scripts/nfld.rb scripts/nfld-lto.rb scripts/nfld-aarch64.rb scripts/nfld-macho.rb scripts/nfld-macho-link.rb scripts/nfld-macho-partial.rb scripts/nfld-script.rb scripts/nfld-zstd.rb scripts/nfld-riscv.rb scripts/nfld-deflate.rb scripts/nfld-zstd-out.rb scripts/nfld-emit.rb scripts/nfld-debugfile.rb scripts/nfld-codec.c scripts/nfld-codec.natives scripts/nfld-codec-ruby.rb scripts/nfld-main.rb scripts/nfld-bin/ld tests/nfld/main.cpp tools/mrbbc/mrb_lower.cpp tests/mrbbc/runtime/mrbrt.c
    scripts/nfcxx-mrbbc.rb scripts/setup-mrbbc-scripts.rb scripts/pathb-qbe-emit.rb .github/workflows/ci.yml scripts/ci-scope.rb].each do |path|
   check.call("the nfld filter covers #{path}") { nfld_matches.call(path) }
 end
 %w[docs/notes/nfld.md tools/ocamlbc/ocaml_lower.cpp lib/ast/rb/a.rb].each do |path|
   check.call("the nfld filter leaves out #{path}") { !nfld_matches.call(path) }
 end
-Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu|aarch64|script|riscv|compress)\.sh\z/).each do |file| # (run.sh runs the others)
+Dir[File.join(repo, 'tests/nfld/*.sh')].map { |file| File.basename(file) }.grep_v(/\A(?:lib|options|gnu|aarch64|script|riscv|compress|emit|mold-options)\.sh\z/).each do |file| # (run.sh runs the others)
   check.call("the nfld job runs tests/nfld/#{file}") do
     ci_workflow.fetch('jobs').fetch('nfld').fetch('steps').any? { |step| step['run'].to_s.include?("tests/nfld/#{file}") }
   end
 end
-%w[options gnu aarch64 script riscv compress].each do |name|
+%w[options gnu aarch64 script riscv compress emit mold-options].each do |name|
   check.call("run.sh runs #{name}.sh") { File.read(File.join(repo, 'tests/nfld/run.sh')).include?("\"$here/#{name}.sh\"") }
 end
 
@@ -418,7 +418,7 @@ mrbbc_matrix = YAML.safe_load_file(CiScope::MRBBC_MATRIX)
 mrbbc_names = mrbbc_matrix.map { |entry| entry['name'] }
 check.call('mrbbc matrix entries have a name and a run') { mrbbc_matrix.all? { |entry| entry['name'] && entry['run'] } }
 check.call('mrbbc matrix names are unique') { mrbbc_names.uniq == mrbbc_names }
-check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm cross main_only pr_only]).empty? } }
+check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm tools cross main_only pr_only]).empty? } }
 mrbbc_cross_legs = mrbbc_matrix.select { |entry| entry['cross'] }
 check.call('there are cross-target mrbbc entries, and host ones') do
   !mrbbc_cross_legs.empty? && mrbbc_cross_legs.length < mrbbc_matrix.length

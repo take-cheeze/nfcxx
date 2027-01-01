@@ -170,6 +170,29 @@ module Bc2cppNative
     0
   end
 
+  # ATTR_LINK, as backend.rb's attr_link_args
+  def self.attr_link_args(root, sources)
+    return [] if ENV['BC2CPP_MRBBC_NO_ATTR_LINK'] == '1'
+
+    given = ENV['BC2CPP_MRBBC_ATTR_LINK'].to_s
+    return ["--attr-link=#{given}"] unless given.empty?
+    return [] unless sources.any? { |path| path.include?('/app/models/') }
+
+    dir = ENV['OUT_DIR']
+    dir = File.dirname(sources.first) if dir.nil? || dir.empty?
+    FileUtils.mkdir_p(dir)
+    list = File.join(dir, 'attr-link.sources')
+    link = File.join(dir, 'attr.link')
+    File.write(list, sources.map { |path| "#{File.expand_path(path)}\n" }.join)
+    File.delete(link) if File.file?(link)
+    ruby_cmd = ENV['RUBY']
+    ruby_cmd = 'ruby' if ruby_cmd.nil? || ruby_cmd.empty?
+    _out, errors, status = Open3.capture3(ruby_cmd, File.join(root, 'scripts/mrbbc-attr-link.rb'), "--sources=#{list}", '-o', link)
+    raise "scripts/mrbbc-attr-link.rb: #{errors}" unless status.success?
+
+    File.file?(link) ? ["--attr-link=#{link}"] : []
+  end
+
   def self.run_mrbbc(root, input, sources, emit, options, exports, cli_natives)
     unsupported = CPP_INPUTS.reject { |key| ENV[key].to_s.empty? }
     unsupported << 'BC2CPP_TYPE_CHECK_ONLY' if ENV['BC2CPP_TYPE_CHECK_ONLY'] == '1'
@@ -198,8 +221,17 @@ module Bc2cppNative
     lower_args << "--gems=#{ENV['BC2CPP_MRBBC_GEMS']}" if ENV.key?('BC2CPP_MRBBC_GEMS')
     ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).each { |g| lower_args << "--without-gem=#{g}" }
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
+    # BC2CPP_MRBBC_NO_CONST_FINAL=1: the program may reassign and remove constants (the lowerer's --no-const-final)
+    lower_args << '--no-const-final' if ENV['BC2CPP_MRBBC_NO_CONST_FINAL'] == '1'
+    # BC2CPP_MRBBC_ALLOW_CORE_REDEF=1: a program that defines a core class's method again is lowered, not refused (the
+    # lowerer's --allow-core-redef)
+    lower_args << '--allow-core-redef' if ENV['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] == '1'
+    # BC2CPP_MRBBC_NO_CONST_NARROW=1: the lowerer's --no-const-narrow (one const_get, const_set or remove_const switches every
+    # closed constant off)
+    lower_args << '--no-const-narrow' if ENV['BC2CPP_MRBBC_NO_CONST_NARROW'] == '1'
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
     lower_args << "--closed-native=#{core}" unless core.empty?
+    attr_link_args(root, input == 'ruby' ? sources : []).each { |arg| lower_args << arg }
     lower_and_emit(root, lower, lower_args + [bytecode], emit)
   end
 

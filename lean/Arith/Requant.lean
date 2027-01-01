@@ -36,7 +36,7 @@ def IsRnd (n d q : Int) : Prop :=
     ((2 * n = 2 * (q * d) - d ∨ 2 * n = 2 * (q * d) + d) → q % 2 = 0)
 
 theorem rnd_spec (n : Int) {d : Int} (hd : 0 < d) : IsRnd n d (rnd n d) := by
-  have h1 := Int.ediv_add_emod n d
+  have h1 := Int.mul_ediv_add_emod n d
   have h2 := Int.emod_nonneg n (show d ≠ 0 by omega)
   have h3 := Int.emod_lt_of_pos n hd
   rw [Int.mul_comm] at h1
@@ -95,7 +95,7 @@ theorem rnd_ge_iff (n t : Int) {d : Int} (hd : 0 < d) :
     have : (0 : Int) ≤ (if t % 2 = 0 then 0 else 1) := by split <;> omega
     have hq := a3 (Or.inr (by omega))
     by_cases ht : rnd n d + 1 = t
-    · rw [if_neg (by omega)] at h; omega
+    · rw [ite_eq_right (by omega)] at h; omega
     · have h3 := step hd (show rnd n d + 1 < t by omega)
       rw [Int.add_mul, Int.one_mul] at h3; omega
 
@@ -561,13 +561,13 @@ include hc h
 theorem cuts_exact {x : Int} (h1 : lo ≤ x) (h2 : x ≤ hi) (i : Nat) :
     c.qmin + 1 + i ≤ exact c x ↔ (cuts c lo hi i).2 ≤ x := by
   have := (exactFrom_cuts hc (show lo ≤ hi + 1 by omega) (c.qmin + 1 + i)).2.2 x h1 (by omega)
-  simpa only [decide_eq_true_eq] using this
+  simpa only [decide_eq_true_eq, cuts] using this
 
 theorem cuts_float {x : Int} (h1 : lo ≤ x) (h2 : x ≤ hi) (i : Nat) :
     c.qmin + 1 + i ≤ float c x ↔ (cuts c lo hi i).1 ≤ x := by
   obtain ⟨a, b, _⟩ := exactFrom_cuts hc (show lo ≤ hi + 1 by omega) (c.qmin + 1 + i)
   have := (floatFrom_cuts hc (show lo ≤ hi + 1 by omega) (c.qmin + 1 + i) _ a b).2.2 x h1 (by omega)
-  simpa only [decide_eq_true_eq] using this
+  simpa only [decide_eq_true_eq, cuts] using this
 
 theorem cuts_range (i : Nat) : (lo ≤ (cuts c lo hi i).1 ∧ (cuts c lo hi i).1 ≤ hi + 1) ∧
     (lo ≤ (cuts c lo hi i).2 ∧ (cuts c lo hi i).2 ≤ hi + 1) := by

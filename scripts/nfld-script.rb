@@ -12,9 +12,10 @@
 module Nfld
   class Assign
     attr_reader :name, :value, :provide, :hidden
-    attr_accessor :wanted
+    attr_accessor :wanted, :uses # (uses: the names a PROVIDE's expression has, which count when it does)
 
     def initialize(name, value, provide, hidden)
+      @uses = []
       @name = name
       @value = value
       @provide = provide
@@ -212,13 +213,15 @@ module Nfld
 
   # What a script says. An expression is an array: [:num, n], [:name, text], [:dot], [:neg, e], [:add, a, b], [:call, name, args].
   class Script
-    attr_reader :statements, :regions, :phdrs, :entry, :externs, :files, :paths, :inserts, :versions, :references
+    attr_reader :statements, :regions, :phdrs, :entry, :externs, :files, :paths, :inserts, :versions, :references, :read_paths
 
     # What OUTPUT_FORMAT, TARGET and OUTPUT_ARCH may say
-    FORMATS = { X86_64 => %w[elf64-x86-64], AARCH64 => %w[elf64-littleaarch64 elf64-aarch64] }.freeze
-    ARCHITECTURES = { X86_64 => %w[i386:x86-64 x86_64 i386:x86-64:intel], AARCH64 => %w[aarch64] }.freeze
+    FORMATS = { X86_64 => %w[elf64-x86-64], AARCH64 => %w[elf64-littleaarch64 elf64-aarch64],
+                RISCV => %w[elf64-littleriscv elf32-littleriscv] }.freeze
+    ARCHITECTURES = { X86_64 => %w[i386:x86-64 x86_64 i386:x86-64:intel], AARCH64 => %w[aarch64], RISCV => %w[riscv riscv:rv64 riscv:rv32] }.freeze
 
     def initialize(paths, machine)
+      @read_paths = [] # (the files the script was read from)
       @search = paths
       @formats = FORMATS[machine] || FORMATS[X86_64]
       @architectures = ARCHITECTURES[machine] || ARCHITECTURES[X86_64]
@@ -243,13 +246,14 @@ module Nfld
       found = @search.map { |d| File.join(d, path) }.find { |f| File.file?(f) } unless File.file?(path)
       raise Error, "cannot open linker script #{path}" if found.nil?
       @from = path
-      read_text(found, File.read(found))
+      @read_paths << found
+      read_text(found, File.binread(found)) # (bytes: a comment may be in any encoding)
     end
 
     def read_text(path, text)
       saved = [@path, @text, @at, @size]
       open_text(path, text)
-      raise Unsupported, "#{path}: a character that is not ASCII" unless text.ascii_only?
+      raise Unsupported, "#{path}: a character that is not ASCII" unless @text.ascii_only? # (comments, which are gone, may have them)
       commands
       @path, @text, @at, @size = saved
     end
@@ -422,7 +426,8 @@ module Nfld
       @depth += 1
       fail_at("INCLUDE within itself") if @depth > 10
       saved = [@path, @text, @at, @size]
-      open_text(found, File.read(found))
+      @read_paths << found
+      open_text(found, File.binread(found))
       yield
       fail_at("#{peek} is not expected") unless peek == ""
       @path, @text, @at, @size = saved
@@ -569,12 +574,18 @@ module Nfld
       end
       take(op)
       noting = @noting
-      @noting = !provide
+      references = @references
+      @noting = true
+      @references = [] if provide
       e = expression
+      uses = @references
+      @references = references
       @noting = noting
       kind = OPERATORS[op]
       e = [kind, name == "." ? [:dot] : [:name, name], e] unless kind.nil?
-      Assign.new(name, e, provide, hidden)
+      a = Assign.new(name, e, provide, hidden)
+      a.uses = uses if provide
+      a
     end
 
     # ---- SECTIONS
@@ -909,6 +920,7 @@ module Nfld
       @page_mask = @page - 1
       @script = Script.new(options.paths, @machine)
       options.scripts.each { |path| @script.read(path) }
+      @script.read_paths.each { |path| @read_files[path] = true }
       unless @script.inserts.empty?
         unless @script.statements.empty? && @script.phdrs.nil?
           raise Unsupported, "#{options.scripts.last}: commands beside those of an INSERT"
@@ -972,7 +984,6 @@ module Nfld
 
     def link
       read_all
-      raise Unsupported, "-T: not supported for riscv64" if @riscv # (its code changes its size after the layout: riscv_relax)
       raise Unsupported, "-T with link-time optimization" unless @trees.empty? # (the script has changed the options: no second link)
       make_common
       assign_defsyms
@@ -989,6 +1000,10 @@ module Nfld
       drop_discarded
       layout
       place_islands
+      if @riscv
+        riscv_relax
+        layout # (with the code's new sizes: every statement is walked again)
+      end
       define_linker_symbols
       check
       write
@@ -1029,14 +1044,22 @@ module Nfld
 
     # Which of the script's assignments count, and that their names are defined
     def take_names
-      each_assign do |a|
-        next if a.name == "."
-        s = @globals[a.name]
-        if a.provide
+      # which PROVIDEs count: those of a name that something uses, and then those of the names that theirs use
+      loop do
+        more = false
+        each_assign do |a|
+          next if !a.provide || a.wanted || a.name == "."
+          s = @globals[a.name]
           next if s.nil? ? !@references.include?(a.name) : s.kind >= WEAK
           next if !s.nil? && s.kind != UNDEF && s.weak_ref && !s.wanted && !@references.include?(a.name)
           a.wanted = true
+          @references.concat(a.uses)
+          more = true
         end
+        break unless more
+      end
+      each_assign do |a|
+        next if a.name == "." || !a.wanted
         s = global(a.name)
         @first[a.name] = [s.section, s.value] if s.kind >= WEAK && !s.linked_by_script && !@first.key?(a.name)
         s.kind = STRONG
@@ -2004,7 +2027,7 @@ module Nfld
         end
         phdr = @script.phdrs&.at(segments.index { |x| x.equal?(g) })
         at = pos + (first.addr - pos) % @page
-        with = phdr.nil? ? i == 0 && first.addr % @page >= head : phdr.file_header || phdr.headers
+        with = phdr.nil? ? !@o.magic && i == 0 && first.addr % @page >= head : phdr.file_header || phdr.headers
         if with && (phdr.nil? || i == 0)
           from = phdr.nil? || phdr.file_header ? 0 : 64
           @headers_loaded = first.addr - at if from == 0
@@ -2070,6 +2093,7 @@ module Nfld
       each = ->(g) { ph.(g.type, g.flags, g.pos, g.addr, g.load_addr, g.filesz, g.memsz, g.type == 1 ? @page : g.align) }
       unless @script.phdrs.nil?
         @segments.each { |g| each.(g) }
+        check_rwx(heads)
         return heads
       end
       one = ->(type, flags, o, align) { ph.(type, flags, o.pos, o.addr, o.addr, o.size, o.size, align) }
@@ -2097,6 +2121,7 @@ module Nfld
       ph.(0x6474e553, 4, file_pos(@property), @property.addr, @property.addr, @property.size, @property.size, 8) unless @property.nil?
       ph.(0, 0, 0, 0, 0, 0, 0, 0) while heads.bytesize < 56 * @phnum
       raise Error, "internal: #{heads.bytesize / 56} program headers, not #{@phnum}" if heads.bytesize != 56 * @phnum
+      check_rwx(heads)
       heads
     end
 
@@ -2175,7 +2200,10 @@ module Nfld
         next if s.kind >= WEAK
         name = boundary(s.name)
         out = name.nil? ? nil : @outs.find { |o| o.name == name }
-        set.(s.name, s.name.start_with?("__start_") ? out.addr : out.addr + out.size) unless out.nil?
+        unless out.nil?
+          set.(s.name, s.name.start_with?("__start_") ? out.addr : out.addr + out.size)
+          s.other = @o.start_stop_visibility unless @o.start_stop_visibility == 0
+        end
         error("undefined symbol #{s.name} (-u)") if s.kind < SHARED && !@shared && @o.undefined.include?(s.name)
       end
     end

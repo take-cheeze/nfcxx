@@ -2,7 +2,7 @@
  * methods in a lowered program (README.md next to this directory).
  *
  * A VALUE is the runtime's value word (MRBBC_VALUE 8, the default layout, only): small integers are (i << 1) | 1 as in
- * CRuby, false, nil and true are CRuby's words 0, 4 and 0x14, a symbol is (index << 2) | 2, and any other value is the
+ * CRuby, false, nil and true are CRuby's words 0, 4 and 0x14, a symbol is (index << 3) | 2 (most Floats are words too), and any other value is the
  * address of a runtime object. Floats are objects (there are no flonums). The words of the special constants are CRuby's,
  * so code that tests `if (v)` or zero-fills VALUEs reads false as CRuby's does.
  *
@@ -110,15 +110,26 @@ typedef uintptr_t ID;
 #define RB_NIL_OR_UNDEF_P(v) (NIL_P(v) || UNDEF_P(v))
 #define RB_FIXNUM_P(v) (((VALUE)(v) & 1) != 0)
 #define FIXNUM_P(v) RB_FIXNUM_P(v)
+/* a Symbol's word (mrbrt.h's MRBBC_SYM_MASK): with flonums (the default) a word ending in 110 is a Float */
+#if defined(MRBBC_FLONUM) && !MRBBC_FLONUM
 #define RB_STATIC_SYM_P(v) (((VALUE)(v) & 3) == 2)
+#else
+#define RB_STATIC_SYM_P(v) (((VALUE)(v) & 7) == 2)
+#endif
 #define STATIC_SYM_P(v) RB_STATIC_SYM_P(v)
 #define RB_SPECIAL_CONST_P(v) ((((VALUE)(v) & 3) != 0) || (VALUE)(v) <= Qtrue)
 #define SPECIAL_CONST_P(v) RB_SPECIAL_CONST_P(v)
 #define rb_special_const_p(v) (SPECIAL_CONST_P(v) ? Qtrue : Qfalse)
 #define RB_IMMEDIATE_P(v) SPECIAL_CONST_P(v)
 #define IMMEDIATE_P(v) RB_IMMEDIATE_P(v)
-#define FLONUM_P(v) 0
+/* a Float that is its word (mrbrt.h, FLONUM): an extension takes it as it takes CRuby's (a special constant that is a Float,
+ * read with RFLOAT_VALUE); the encoding is not CRuby's */
+#if defined(MRBBC_FLONUM) && !MRBBC_FLONUM
 #define RB_FLONUM_P(v) 0
+#else
+#define RB_FLONUM_P(v) (((VALUE)(v) & 7) == 6)
+#endif
+#define FLONUM_P(v) RB_FLONUM_P(v)
 
 #define RUBY_FIXNUM_MAX (LONG_MAX >> 1)
 /* CRuby 2.4 and later: Fixnum and Bignum are Integer (globals.h) */

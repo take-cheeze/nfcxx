@@ -1,4 +1,5 @@
 # `class << obj` in a class body leaves the constants of the class readable after it, in a program that names remove_const
+# no-const-final
 class Gone; end
 Object.send(:remove_const, :Gone)
 class Names

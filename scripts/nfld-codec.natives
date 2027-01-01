@@ -1,0 +1,25 @@
+# mrbbc's --module-natives table for the compiled nfld: module, method, symbol, arity (scripts/nfld-codec.c)
+# nfld is built with type flow (scripts/nfcxx-mrbbc.rb): these functions must only read their arguments and write their result.
+NfldCodec z_deflate nfld_deflate 4
+NfldCodec z_adler32 nfld_adler32 3
+NfldCodec z_zstd nfld_zstd 4
+NfldCodec sums nfld_sums 4
+NfldCodec strs_new nfld_strs_new 4
+NfldCodec strs_add nfld_strs_add 4
+NfldCodec strs_find nfld_strs_find 5
+NfldCodec strs_take nfld_strs_take 1
+NfldCodec strs_place nfld_strs_place 3
+NfldCodec syms_in nfld_syms_in 4
+NfldCodec relocs nfld_relocs 13
+NfldCodec riscv_place nfld_riscv_place 3
+NfldCodec riscv_relocs nfld_riscv_relocs 9
+NfldCodec out_map nfld_out_map 2
+NfldCodec out_copy nfld_out_copy 5
+NfldCodec out_cut nfld_out_cut 2
+NfldCodec dso_split nfld_dso_split 4
+NfldCodec dso_find nfld_dso_find 4
+NfldCodec dso_at nfld_dso_at 5
+NfldCodec read_ahead nfld_read_ahead 1
+NfldCodec names_new nfld_names_new 0
+NfldCodec names_find nfld_names_find 3
+NfldCodec names_add nfld_names_add 3

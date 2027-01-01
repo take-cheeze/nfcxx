@@ -1207,6 +1207,18 @@
 (global "_ZSt6ignore" (const (struct "_ZSt15_Swallow_assign")) 1 1 (weak) (init))
 (global "_ZSt16is_convertible_vIRKbbE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
+(global "_ZSt20is_copy_assignable_vIKbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRbRKbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRmRKmE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRKbbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRbbE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRmmE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
 (global "_ZSt18is_constructible_vIbJbEE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
 (global "_ZSt18is_constructible_vIbJRKbEE" (const bool) 1 1 (weak) (init
@@ -1244,7 +1256,23 @@
     (scalar 0 bool (const bool 0))))
 (global "_ZSt16is_convertible_vIRKSt17_Rb_tree_iteratorISt4pairIKiiEES4_E" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
+(global "_ZSt20is_copy_assignable_vIKSt17_Rb_tree_iteratorISt4pairIKiiEEE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRSt17_Rb_tree_iteratorISt4pairIKiiEERKS4_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRKSt17_Rb_tree_iteratorISt4pairIKiiEES4_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRSt17_Rb_tree_iteratorISt4pairIKiiEES4_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
 (global "_ZSt16is_convertible_vIRKSt23_Rb_tree_const_iteratorISt4pairIKiiEES4_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt20is_copy_assignable_vIKSt23_Rb_tree_const_iteratorISt4pairIKiiEEE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRSt23_Rb_tree_const_iteratorISt4pairIKiiEERKS4_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
+(global "_ZSt15is_assignable_vIRKSt23_Rb_tree_const_iteratorISt4pairIKiiEES4_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRSt23_Rb_tree_const_iteratorISt4pairIKiiEES4_E" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
 (global "_ZSt9is_same_vIA4_cSt17basic_string_viewIcSt11char_traitsIcEEE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0))))
@@ -1341,14 +1369,14 @@
     (scalar 0 bool (const bool 1))))
 (global "_ZSt16is_convertible_vIRKiiE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 1))))
-(global "_ZSt26is_default_constructible_vIKiE" (const bool) 1 1 (weak) (init
-    (scalar 0 bool (const bool 1))))
-(global "_ZSt15is_assignable_vIRKiS0_E" (const bool) 1 1 (weak) (init
-    (scalar 0 bool (const bool 0))))
 (global "_ZSt20is_copy_assignable_vIKiE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0))))
 (global "_ZSt15is_assignable_vIRKiS1_E" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0))))
+(global "_ZSt15is_assignable_vIRKiS0_E" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 0))))
+(global "_ZSt26is_default_constructible_vIKiE" (const bool) 1 1 (weak) (init
+    (scalar 0 bool (const bool 1))))
 (global "_ZSt10is_array_vISt4pairIKiiEE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0x0))))
 (global "_ZSt14is_invocable_vIRKSt4lessIiEJRKiS5_EE" (const bool) 1 1 (weak) (init
@@ -22618,6 +22646,22 @@
     (return (const bool 1)))
   (return (const bool 0x0)))
 
+(function "_ZNSt4pairIbmE13_S_assignableIRKbRKmEEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
+(function "_ZNSt4pairIbmE13_S_assignableIbmEEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
 (function "_ZNSt4pairIbmE16_S_constructibleIbmEEbv"
   (ret bool)
   (params)
@@ -28605,7 +28649,39 @@
     (return (const bool 1)))
   (return (const bool 0x0)))
 
+(function "_ZNSt4pairISt17_Rb_tree_iteratorIS_IKiiEES3_E13_S_assignableIRKS3_S7_EEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
+(function "_ZNSt4pairISt17_Rb_tree_iteratorIS_IKiiEES3_E13_S_assignableIS3_S3_EEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
 (function "_ZNSt4pairISt23_Rb_tree_const_iteratorIS_IKiiEES3_E14_S_convertibleIRKS3_S7_EEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
+(function "_ZNSt4pairISt23_Rb_tree_const_iteratorIS_IKiiEES3_E13_S_assignableIRKS3_S7_EEbv"
+  (ret bool)
+  (params)
+  (weak)
+  (block
+    (return (const bool 1)))
+  (return (const bool 0x0)))
+
+(function "_ZNSt4pairISt23_Rb_tree_const_iteratorIS_IKiiEES3_E13_S_assignableIS3_S3_EEbv"
   (ret bool)
   (params)
   (weak)
@@ -29686,13 +29762,13 @@
     (return (const bool 1)))
   (return (const bool 0x0)))
 
-(function "_ZNSt4pairIKiiE13_S_assignableIS0_iEEbv"
+(function "_ZNSt4pairIKiiE13_S_assignableIRS0_S3_EEbv"
   (ret bool)
   (params)
   (weak)
   (return (const bool 0x0)))
 
-(function "_ZNSt4pairIKiiE13_S_assignableIRS0_S3_EEbv"
+(function "_ZNSt4pairIKiiE13_S_assignableIS0_iEEbv"
   (ret bool)
   (params)
   (weak)

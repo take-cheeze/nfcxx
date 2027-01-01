@@ -107,6 +107,7 @@ require "open3"
 require "pathname"
 require "shellwords"
 require_relative "driver-state"
+require_relative "host-sys"
 require_relative "nfcxx-objname"
 require_relative "nfcxx-isa-macros"
 require_relative "nfcxx-mrbbc"
@@ -252,7 +253,7 @@ class Facts
   end
 
   def ld?(name)
-    name == "nfld" || @lds.include?(name)
+    name == "nfld" || name == "system" || @lds.include?(name)
   end
 
   def module?(path)
@@ -810,7 +811,8 @@ class Plan
     o << "-shared" if @shared
     o << "-rdynamic" if @rdynamic || @profile
     # (gcc's -fuse-ld= does not know nfld: the directory has an ld, docs/notes/nfld.md)
-    o << (@ld_name == "nfld" ? "-BROOT/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}") if @ld_name
+    # system: the host compiler's own linker, which is no option (scripts/nfcxx-default-ld.rb)
+    o << (@ld_name == "nfld" ? "-BROOT/scripts/nfld-or-ld" : "-fuse-ld=#{@ld_name}") if @ld_name && @ld_name != "system"
     o
   end
 
@@ -1074,7 +1076,7 @@ class LiveFacts < Facts
   end
 
   def ld?(name)
-    return true if name == "nfld"
+    return true if name == "nfld" || name == "system"
     ENV.fetch("PATH", "").split(":").any? do |d|
       f = File.join(d, "ld.#{name}")
       File.file?(f) && File.executable?(f)
@@ -1108,7 +1110,9 @@ class LiveFacts < Facts
 
   def probe(key)
     case key
-    when "host" then `uname -s`.chomp == "Linux" && `uname -m`.chomp == "x86_64" ? "linux-x86_64" : "other"
+    when "host"
+      # (from /proc where HostSys.uname would read it there: no process for either)
+      (HostSys.uname_proc("-s") || `uname -s`.chomp) == "Linux" && (HostSys.uname_proc("-m") || `uname -m`.chomp) == "x86_64" ? "linux-x86_64" : "other"
     when "eccp" then File.executable?(File.join(@root, "build/edg/bin/eccp")) ? "1" : "0"
     when "libc-a" then File.file?(File.join(@root, "build/edg/lib/libC.a")) ? "1" : "0"
     when "pathb-ldrt" then script_output("scripts/pathb-ldrt.rb", require_success: true)

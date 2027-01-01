@@ -1,0 +1,1 @@
+- mrbbc: `mrbbc_lower` finds the def table markers in the lowered text by two one-byte searches in place of `find_first_of`, which tested every byte of the text twice (7% of the instructions of lowering nfld); the IR is the same.

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # -fborrowck (the driver's flag; scripts/pathb-cc.rb --borrow-gate, docs/notes/pathb-borrowck.md, "Driver").
 # The checker runs before each Path B compile and ends the build on a lifetime error; a refused construct is a note,
-# and the program is built unchecked. Without the flag nothing changes. The compile cache keeps checked objects apart.
+# and the program is built unchecked. A C++ source built without the flag is checked as with -fborrowck=warn.
+# The compile cache keeps checked objects apart.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 nfcxx=./nfcxx
 tmp=$(mktemp -d)
+export XDG_CACHE_HOME="$tmp/xdg" # no result kept by an earlier run of the suite, or by the user's builds, answers a check here
 trap 'rm -rf "$tmp"' EXIT
 cases=tests/borrowck/cases
 fail=0
@@ -23,10 +25,25 @@ elif grep -q 'use-after-scope: x' "$tmp/err"; then ok "dangling pointer fails th
 if $nfcxx -fborrowck "$cases/uninit.cpp" -o "$tmp/uninit" 2>"$tmp/err"; then bad "uninitialized read was built"
 elif grep -q 'uninitialized: x' "$tmp/err"; then ok "uninitialized read fails the build"; else bad "uninitialized read: no diagnostic"; cat "$tmp/err"; fi
 
-# 4. The same dangling pointer builds without the flag (unchanged behaviour), and -fno-borrowck builds it too.
-if $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_off" 2>/dev/null && $nfcxx -fno-borrowck "$cases/dangle.cpp" -o "$tmp/dangle_no" 2>/dev/null; then
-  ok "without the flag, and with -fno-borrowck, the program builds"
-else bad "default build of dangle.cpp failed"; fi
+# 4. Without a flag a C++ source gets a warning and builds; -fno-borrowck and NFCXX_BORROWCK=0 say nothing, nor does a C source.
+if env -u NFCXX_BORROWCK $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_def" 2>"$tmp/err" && grep -q 'warning: borrow check' "$tmp/err"; then
+  ok "a C++ source is checked by default, with a warning"
+else bad "default build of dangle.cpp"; cat "$tmp/err"; fi
+printf 'int main(void) { int *p; { int x = 1; p = &x; } return *p; }\n' >"$tmp/dangle.c"
+for how in "-fno-borrowck $cases/dangle.cpp" "$tmp/dangle.c"; do
+  if env -u NFCXX_BORROWCK $nfcxx $how -o "$tmp/dangle_off" 2>"$tmp/err" && ! grep -q 'borrow check' "$tmp/err"; then ok "not checked: ${how##*/}"
+  else bad "checked: $how"; cat "$tmp/err"; fi
+done
+if NFCXX_BORROWCK=0 $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_env" 2>"$tmp/err" && ! grep -q 'borrow check' "$tmp/err"; then ok "NFCXX_BORROWCK=0 turns it off"
+else bad "NFCXX_BORROWCK=0"; cat "$tmp/err"; fi
+# NFCXX_BORROWCK_NOTES=1 names a checker that runs under CRuby.
+if NFCXX_BORROWCK_NOTES=1 NFCXX_MRB_BACKEND=auto $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/note.o" 2>"$tmp/err"; then
+  if [ -n "$(NFCXX_MRB_BACKEND=auto ruby scripts/mrb.rb --which scripts/pathb-borrowck.rb)" ]; then
+    grep -q 'ran under CRuby' "$tmp/err" && bad "a CRuby note with a native checker" || ok "no CRuby note with a native checker"
+  else
+    grep -q 'ran under CRuby' "$tmp/err" && ok "a checker under CRuby is named" || { bad "no CRuby note"; cat "$tmp/err"; }
+  fi
+else bad "ok.cpp"; cat "$tmp/err"; fi
 
 # 5. The -c route checks each compile: the separate object fails, the program with no error builds.
 if $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/dangle.o" 2>"$tmp/err"; then bad "-c of dangling pointer was built"
@@ -43,18 +60,41 @@ else bad "call without a contract did not build"; cat "$tmp/err"; fi
 printf 'int g(int);\nint *h(int);\nint main(int c, char **) { return *h(g(c)); }\n' >"$tmp/apart.cpp"
 if ! $nfcxx -fborrowck -c "$tmp/apart.cpp" -o "$tmp/apart.o" 2>"$tmp/err"; then bad "calls that reach no local did not build"; cat "$tmp/err"
 elif grep -q 'partly checked' "$tmp/err"; then bad "calls that reach no local: a note"; cat "$tmp/err"; else ok "calls that reach no local leave the function checked whole"; fi
-# A checker that the kernel kills for lack of memory: a note, and the build goes on.
+# A checker that the kernel kills for lack of memory: a note, and the build goes on. (The checker's command names its script
+# under scripts/mrb.rb and its native build when the driver starts that itself.)
 mkdir -p "$tmp/shim"
-printf '#!/bin/sh\ncase "$*" in *pathb-borrowck.rb*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
+printf '#!/bin/sh\ncase "$*" in *pathb-borrowck*) kill -9 $$;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
 chmod +x "$tmp/shim/timeout"
 if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -c "$cases/ok.cpp" -o "$tmp/killed.o" 2>"$tmp/err" && grep -q 'borrow check not run: the checker was killed' "$tmp/err"
 then ok "a checker that is killed is a note and the program builds"; else bad "a killed checker"; cat "$tmp/err"; fi
+# A front end that runs over --timeout for the check alone: a note too. (-fopenmp: the check parses by itself.)
+printf '#!/bin/sh\ncase "$*" in *"--borrow --ir-loc"*) exit 124;; esac\nexec "%s" "$@"\n' "$(command -v timeout)" >"$tmp/shim/timeout"
+if PATH="$tmp/shim:$PATH" $nfcxx -fborrowck -fopenmp -c "$cases/ok.cpp" -o "$tmp/slow.o" 2>"$tmp/err" && grep -q 'borrow check not run: the front end ran over' "$tmp/err"
+then ok "a front end over the time limit is a note and the program builds"; else bad "a slow front end"; cat "$tmp/err"; fi
 if NFCXX_BORROWCK_ASSUME=0 $nfcxx -fborrowck -c "$cases/refused.cpp" -o "$tmp/refused.o" 2>"$tmp/err" && grep -q 'borrow check not run (refused)' "$tmp/err"
 then ok "refused construct is a note and the program builds"; else bad "refused construct: no note"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/opaque_ok.cpp" "$cases/opaque_callee.cpp" -o "$tmp/opaque" 2>"$tmp/err" && "$tmp/opaque" && ! grep -q 'borrow check not run' "$tmp/err"
 then ok "valid programs with calls that have no contract build"; else bad "opaque_ok.cpp"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck -c "$cases/large_local_error.cpp" -o "$tmp/large.o" 2>"$tmp/err"; then bad "a dangling pointer next to a large local was built"
 elif grep -q 'borrow check error' "$tmp/err"; then ok "a function with a large local is checked"; else bad "large_local_error.cpp"; cat "$tmp/err"; fi
+
+# A test asked twice (a call of a function that writes nothing, a read through a pointer) is one test until something is written.
+if $nfcxx -fborrowck "$cases/paths_again_ok.cpp" -o "$tmp/again" 2>"$tmp/err" && "$tmp/again"; then ok "a test asked twice goes with itself"
+else bad "paths_again_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -c "$cases/paths_again_bad.cpp" -o "$tmp/again.o" 2>"$tmp/err"; then bad "paths_again_bad.cpp was built"
+else
+  n=$(grep -c 'use-after-scope: k' "$tmp/err" || true)
+  if [ "$n" = 11 ]; then ok "a test asked again after a write is another test (11 functions)"; else bad "paths_again_bad.cpp: $n of 11"; cat "$tmp/err"; fi
+fi
+
+# A container moved into a std::optional, or pushed into a vector of vectors, has it as the new owner of its elements.
+if $nfcxx -fborrowck "$cases/moved_held_ok.cpp" -o "$tmp/opt" 2>"$tmp/err" && "$tmp/opt"; then ok "elements moved into a living owner"
+else bad "moved_held_ok.cpp"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck -c "$cases/moved_held_bad.cpp" -o "$tmp/opt.o" 2>"$tmp/err"; then bad "moved_held_bad.cpp was built"
+else
+  n=$(grep -cE '^_Z[^:]*: (use-after[a-z-]*|inactive-loan):' "$tmp/err" || true)
+  if [ "$n" = 6 ]; then ok "a pointer into an owner that dropped its elements (6 functions)"; else bad "moved_held_bad.cpp: $n of 6"; cat "$tmp/err"; fi
+fi
 
 # The CI gate (scripts/pathb-borrowck-gate.sh) counts what became of each function: a clean file passes, and an error fails it.
 if scripts/pathb-borrowck-gate.sh -o "$tmp/gate" -f "$cases/ok.cpp" > "$tmp/err" 2>&1 && grep -q '^PASS .*checked ([1-9][0-9]* functions, 0 refused' "$tmp/err"
@@ -135,6 +175,17 @@ else bad "vector_ok.cpp did not build and run"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err"; then bad "an invalidated element pointer was built"
 elif grep -q 'loan-conflict: xs' "$tmp/err"; then ok "an element pointer used after push_back fails the build"
 else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
+# 14b. The same where a function of the program does the push_back (ElementMoves; docs/notes/pathb-borrowck.md, "A callee that
+#      gives a container a new array"): each caller of regrow_bad.cpp is reported, and none of regrow_ok.cpp, which runs.
+if $nfcxx -fborrowck "$cases/regrow_bad.cpp" -o "$tmp/regrow" 2>"$tmp/err"; then bad "a pointer used after a callee's push_back was built"
+else
+  for want in '_Z6directi: loan-conflict: v ' '_Z6nestedi: loan-conflict: v ' '_Z6memberi: loan-conflict: b ' '_Z4texti: loan-conflict: s ' '_Z6secondi: loan-conflict: v '; do
+    grep -q "^$want" "$tmp/err" && ok "regrow_bad.cpp: ${want%%:*}" || { bad "regrow_bad.cpp: no $want"; cat "$tmp/err"; }
+  done
+fi
+if $nfcxx -fborrowck "$cases/regrow_ok.cpp" -o "$tmp/regrow_ok" 2>"$tmp/err" && "$tmp/regrow_ok"; then
+  if grep -q 'borrow check' "$tmp/err"; then bad "regrow_ok.cpp: a note or an error"; cat "$tmp/err"; else ok "regrow_ok.cpp is checked in full and runs"; fi
+else bad "regrow_ok.cpp did not build and run"; cat "$tmp/err"; fi
 
 # 15. std::map, std::set and std::runtime_error through scripts/pathb-stdlib.effects; a pointer to a mapped value used
 #     after clear() (which frees the node) fails the build.
@@ -286,6 +337,18 @@ $nfcxx -fborrowck -c "$cases/dangle.cpp" -o "$tmp/keep/x.o" 2>/dev/null && bad "
 if [ "$(cat "$tmp/keep/x.o")" = old ] && [ "$(ls "$tmp/keep")" = x.o ]; then ok "a failed check leaves the output as it was"
 else bad "a failed check changed the output"; ls -l "$tmp/keep"; fi
 
+# Where they are kept when no directory is named: the user's cache directory, from which old versions of the checker go.
+printf 'int global;\nint *pick(int *p) { return *p ? &global : nullptr; }\n' > "$tmp/own.cpp"
+own="$tmp/own-cache/nfcxx/borrowck"
+mkdir -p "$own/0123456789abcdef" "$own/fedcba9876543210" "$own/not-a-version"
+touch -d '30 days ago' "$own/0123456789abcdef" "$own/not-a-version"
+XDG_CACHE_HOME="$tmp/own-cache" NFCXX_BORROWCK_CACHE= NFCXX_CACHE= $nfcxx -fborrowck -c "$tmp/own.cpp" -o "$tmp/own.o" 2>"$tmp/err" || { bad "cache: default directory"; cat "$tmp/err"; }
+if [ "$(find "$own" -type f | wc -l)" -gt 0 ]; then ok "cache: kept in the user's cache directory by default"; else bad "cache: nothing kept by default"; fi
+if [ ! -e "$own/0123456789abcdef" ] && [ -d "$own/fedcba9876543210" ] && [ -d "$own/not-a-version" ]; then ok "cache: only old versions are removed"
+else bad "cache: the wrong directories were removed"; ls "$own"; fi
+XDG_CACHE_HOME="$tmp/no-cache" NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/own.cpp" -o "$tmp/own.o" 2>"$tmp/err"
+[ ! -e "$tmp/no-cache" ] && ok "cache: NFCXX_BORROWCK_CACHE=0 keeps nothing" || bad "cache: NFCXX_BORROWCK_CACHE=0 wrote results"
+
 # Kept results (--cache=DIR, NFCXX_BORROWCK_CACHE): the caller's text is the same in both programs, what its callee returns is not, so
 # neither may be judged by what was kept of the other. Lines before a function change nothing.
 kept="$tmp/kept"
@@ -306,6 +369,65 @@ NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_ok.cpp" -o "$tmp/keep
 # (a damaged entry is not used)
 find "$kept" -type f -exec sh -c 'for f; do tail -c +2 "$f" > "$f.x"; mv "$f.x" "$f"; done' sh {} +
 NFCXX_BORROWCK_CACHE=$kept $nfcxx -fborrowck -c "$tmp/keep_bad.cpp" -o "$tmp/keep.o" 2>"$tmp/err" && bad "cache: damaged entries hide an error" || ok "cache: damaged entries are not used"
+
+# What a callee does with the elements of a container is no part of its summary (TakesBuffer finds it in the bodies): the caller's text
+# and the summary of hand are the same in both programs, so the key of the caller has that fact too. Each program gets the answer it
+# gets with nothing kept, whichever of them filled the directory.
+takes="$tmp/takes"
+hand='#include <vector>\n__attribute__((noinline)) void hand(std::vector<int> &to, std::vector<int> &from, int n) { if (n > 100) throw 1; %s }\nint caller(int n) { std::vector<int> v(3, n); std::vector<int> k; int *q = v.data(); hand(k, v, n); return *q; }\n'
+printf "$hand" 'to = std::move(from);' > "$tmp/take_mv.cpp"
+printf "$hand" 'to = from; from.clear(); from.shrink_to_fit();' > "$tmp/take_cp.cpp"
+for name in take_mv take_cp; do NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/$name.plain" || true; done
+for round in cold kept; do
+  for name in take_mv take_cp; do
+    NFCXX_BORROWCK_CACHE=$takes $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/take.o" 2>"$tmp/err" || true
+    if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round): $name is judged by what its own callee moves"
+    else bad "cache ($round): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+  done
+done
+
+# And whether a callee gives a container a new array (ElementMoves) is no part of its summary either.
+regrows="$tmp/regrows"
+fill='#include <vector>\n__attribute__((noinline)) void fill(std::vector<int> &v, int n) { if (n > 100) throw 1; %s }\nint caller(int n) { std::vector<int> v(3, n); int *q = v.data(); fill(v, n); return *q; }\n'
+printf "$fill" 'v.push_back(n);' > "$tmp/fill_push.cpp"
+printf "$fill" 'v.back() = n;' > "$tmp/fill_set.cpp"
+for name in fill_push fill_set; do NFCXX_BORROWCK_CACHE=0 $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/fill.o" 2>"$tmp/$name.plain" || true; done
+grep -q 'loan-conflict: v' "$tmp/fill_push.plain" && ! grep -q 'borrow check' "$tmp/fill_set.plain" && ok "cache: the two callees differ with nothing kept" \
+  || { bad "cache: fill_push and fill_set"; cat "$tmp/fill_push.plain" "$tmp/fill_set.plain"; }
+for order in "fill_set fill_push" "fill_push fill_set"; do
+  rm -rf "$regrows"
+  for round in cold kept; do
+    for name in $order; do
+      NFCXX_BORROWCK_CACHE=$regrows $nfcxx -fborrowck -c "$tmp/$name.cpp" -o "$tmp/fill.o" 2>"$tmp/err" || true
+      if cmp -s "$tmp/$name.plain" "$tmp/err"; then ok "cache ($round, $order): $name is judged by what its own callee does to the vector"
+      else bad "cache ($round, $order): $name got another program's answer"; diff "$tmp/$name.plain" "$tmp/err"; fi
+    done
+  done
+done
+
+# The same for the walk that looks for released memory (HeapUse): the caller's text does not change, what its callee releases does.
+heapcache="$tmp/heapkept"
+# (only the walk of a large function is kept: HeapUse::KEPT_FORMS)
+pad=$(for i in $(seq 60); do printf 'sink += %s; ' "$i"; done)
+heap_caller="int main() { $pad int *p = new int(1); drop(p); return *p; }"
+printf 'int sink;\nvoid drop(int *p) { %s sink += *p; }\n%s\n' "$pad" "$heap_caller" > "$tmp/heap_ok.cpp"
+printf 'int sink;\nvoid drop(int *p) { delete p; }\n%s\n' "$heap_caller" > "$tmp/heap_bad.cpp"
+member_caller="int main() { $pad Box b{new int(1)}; int *p = b.p; drop(&b); return *p; }"
+printf 'struct Box { int *p; };\nint sink;\nvoid drop(Box *b) { %s sink += *b->p; }\n%s\n' "$pad" "$member_caller" > "$tmp/member_ok.cpp"
+printf 'struct Box { int *p; };\nint sink;\nvoid drop(Box *b) { delete b->p; }\n%s\n' "$member_caller" > "$tmp/member_bad.cpp"
+# (and only where it is asked for: the same compile keeps more with it than without)
+for heap in 0 1; do
+  NFCXX_BORROWCK_HEAP_CACHE=$heap NFCXX_BORROWCK_CACHE="$tmp/heap$heap" $nfcxx -fborrowck -c "$tmp/heap_ok.cpp" -o "$tmp/heap.o" 2>"$tmp/err" || { bad "heap cache: a valid program"; cat "$tmp/err"; }
+done
+if [ "$(find "$tmp/heap1" -type f | wc -l)" -gt "$(find "$tmp/heap0" -type f | wc -l)" ]; then ok "heap cache: walks are kept only when asked for"
+else bad "heap cache: NFCXX_BORROWCK_HEAP_CACHE changed nothing"; fi
+for name in heap member; do
+  for round in cold kept; do
+    NFCXX_BORROWCK_HEAP_CACHE=1 NFCXX_BORROWCK_CACHE=$heapcache $nfcxx -fborrowck -c "$tmp/${name}_ok.cpp" -o "$tmp/heap.o" 2>"$tmp/err" || { bad "$name cache ($round): a valid program"; cat "$tmp/err"; }
+    if NFCXX_BORROWCK_HEAP_CACHE=1 NFCXX_BORROWCK_CACHE=$heapcache $nfcxx -fborrowck -c "$tmp/${name}_bad.cpp" -o "$tmp/heap.o" 2>"$tmp/err"; then bad "$name cache ($round): a released pointer was used"
+    elif grep -q 'use-after-free' "$tmp/err"; then ok "$name cache ($round): the callee's release is seen"; else bad "$name cache ($round): no diagnostic"; cat "$tmp/err"; fi
+  done
+done
 
 # The checker gives the same answer with a cache that other programs filled (their functions have the same names) and with several
 # processes (--jobs): a program large enough for them, with one error in it.

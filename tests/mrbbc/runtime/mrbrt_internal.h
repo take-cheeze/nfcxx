@@ -640,6 +640,9 @@ typedef struct MClass {
   uint8_t gone : 1;             /* remove_const took its constant: no lookup by name finds it (class_remove) */
   uint8_t kwinit : 2;           /* Struct.new's keyword_init: 0 not given (or nil), 1 true, 2 false */
   uint8_t is_packed : 1;        /* a class made by Struct.packed, or a subclass: its instances keep the members as bytes (MClassX's pk) */
+  /* mrbbc_alloc found that an instance is a plain object (obj_new): no core class or subclass of one, no module, Set or
+   * host handle, and `new` of it is no builtin's (mrbbc_new_kind). All of that is the class's ancestry, which never changes. */
+  uint8_t alloc_plain : 1;
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* IVAR_DIRECT: the number the lowering gave the class's static layout (mrbbc_ivl_family), 0 for a class without one: the
@@ -690,6 +693,10 @@ typedef struct MObj {
   unsigned char kept : 1;   /* a call site's cell may hold this very object (SendIC, OpIC): its first extend ends them (extend_native) */
   IvSlot slot[];
 } MObj;
+/* A call site keeps o. kept shares its byte with pk_ref, so a store to it is a store to that byte: an object that several
+ * threads send to (a ThreadRactor block's self, a shareable object) has the bit set before the threads run (ractor_new,
+ * ractor_share), and a site that keeps it again only reads it. ThreadSanitizer saw eight Ractors store it for the main object. */
+#define OBJ_KEEP(o) do { if (!(o)->kept) (o)->kept = 1; } while (0)
 /* PACKED_STRUCT: what a view (an instance of a packed class whose members' bytes are in another object) and a packed array
  * (Klass.array) have in place of inline slots. The object's nslot is 1 and its pk_ref set: slot[0] is the owner of the bytes,
  * a String no one writes through its own methods (a frozen one, or an array's own buffer, which the program never sees), whose
@@ -717,13 +724,14 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
        BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_KEY_ERROR, BC_STOP_ITERATION, BC_SIGNAL_EXCEPTION, BC_INTERRUPT,
-       BC_CLOSED_QUEUE_ERROR,
+       BC_CLOSED_QUEUE_ERROR, BC_RACTOR,
        BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
  * the class of self, which is the object it was defined on) */
 enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
+enum { DM_UM_PLAIN = 3 }; /* MDef.dm_kind of an entry with no block: define_method of an UnboundMethod of a plain def (UM_PLAIN) */
 
 /* the collector and the Integer helper that the value accessors below use */
 RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
@@ -775,7 +783,7 @@ static inline MV sym_value(long index) { return make_value(MRBBC_SYM, index); }
 static inline long sym_index(const MV *v) { return (long)v->i; }
 #else
 /* A word: an integer in the small range is (i << 1) | 1, a symbol (index << 2) | 2, nil, false and true the constants of
- * mrbrt.h, and anything else the address of an object (8-aligned), whose header has its tag. An integer outside the small
+ * mrbrt.h (a flonum, mrbrt.h: a Float in the word, and then a Symbol (index << 3) | 2), and anything else the address of an object (8-aligned), whose header has its tag. An integer outside the small
  * range is a boxed one (an object of tag MRBBC_INT), so the integers are exact to 64 bits in every layout. */
 typedef MRBBC_SWORD SWord;
 #define SMALL_BITS (MRBBC_VALUE * 8 - 1)
@@ -788,7 +796,11 @@ static inline int tag_of(const MV *v) __attribute__((always_inline));
 static inline int tag_of(const MV *v) {
   MRBBC_WORD w = v->w;
   if (w & 1) return MRBBC_INT;
+#if MRBBC_FLONUM
+  if ((w & 3) == 2) return (w & 7) == 2 ? MRBBC_SYM : MRBBC_FLT;
+#else
   if ((w & 3) == 2) return MRBBC_SYM;
+#endif
   if (w == MRBBC_W_NIL) return MRBBC_NIL;
   if (w == MRBBC_W_FALSE) return MRBBC_FALSE;
   if (w == MRBBC_W_TRUE) return MRBBC_TRUE;
@@ -817,19 +829,54 @@ static inline MV int_value(int64_t i) {
   if (i >= SMALL_MIN && i <= SMALL_MAX) return word_value(((MRBBC_WORD)i << 1) | 1);
   return int_boxed(i);
 }
-/* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
+/* FLONUM (mrbrt.h): the word of d, or 0 when d needs an object (a flonum's word is never 0) */
+#if MRBBC_FLONUM
+static inline MRBBC_WORD flonum_word(double d) {
+  uint64_t b, t;
+  memcpy(&b, &d, sizeof b);
+  t = b - MRBBC_FLONUM_BIAS;
+  if (t & 0x7000000000000000ull) return 0;
+  return (t << 4) | (t >> 60) | 6;
+}
+static inline int word_is_flonum(MRBBC_WORD w) { return (w & 7) == 6; }
+#else
+static inline int word_is_flonum(MRBBC_WORD w) {
+  (void)w;
+  return 0;
+}
+#endif
+/* a Float is a flonum word or a boxed double (the collector traces the box as a leaf) */
 static inline double flt_of(const MV *v) {
   double d;
+#if MRBBC_FLONUM
+  if (word_is_flonum(v->w)) {
+    const uint64_t b = ((v->w >> 4) | (v->w << 60)) + MRBBC_FLONUM_ADD;
+    memcpy(&d, &b, sizeof d);
+    return d;
+  }
+#endif
   memcpy(&d, (const void *)(uintptr_t)v->w, sizeof d);
   return d;
 }
-static inline MV flt_value(double d) {
+/* whether a word is a boxed Float, with no test of the other kinds (the short ways of the Float builtins) */
+static inline int word_is_flt(MRBBC_WORD w) {
+  if (word_is_flonum(w)) return 1;
+  return (w & 7) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_FLT;
+}
+static inline MV flt_box_value(double d) {
   double *b = gc_alloc(GC_FLT, sizeof *b);
   *b = d;
   return ptr_value(MRBBC_FLT, b);
 }
-static inline MV sym_value(long index) { return word_value(((MRBBC_WORD)index << 2) | 2); }
-static inline long sym_index(const MV *v) { return (long)(v->w >> 2); }
+static inline MV flt_value(double d) {
+#if MRBBC_FLONUM
+  const MRBBC_WORD w = flonum_word(d);
+  if (__builtin_expect(w != 0, 1)) return word_value(w);
+#endif
+  return flt_box_value(d);
+}
+static inline MV sym_value(long index) { return word_value(((MRBBC_WORD)index << MRBBC_SYM_SHIFT) | 2); }
+static inline long sym_index(const MV *v) { return (long)(v->w >> MRBBC_SYM_SHIFT); }
 #endif
 
 /* whether nil is a value of zero bytes (memory gc_alloc zeroed holds nils): it is in every layout */
@@ -944,8 +991,8 @@ static inline MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 struct MTime;
 int mrbbc_truthy_ptr(const void *v); /* mrbrt.h has it for C++ only */
 #if MRBBC_SEPARATE_GEMS
-extern RT_SHARED int unwind_break;
-extern RT_SHARED MV *unwind_home;
+extern RT_SHARED RT_TLS int unwind_break;
+extern RT_SHARED RT_TLS MV *unwind_home;
 #endif
 RT_SHARED void *alloc(size_t n);
 RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);
@@ -1016,7 +1063,12 @@ RT_SHARED int prelude_core(MV *dst, const MV *recv, const char *name, const MV *
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
+#ifndef MRBBC_NO_WORLD_IMAGE
+#define MRBBC_NO_WORLD_IMAGE MRBBC_SMALL_SYMBOLS
+#endif
+#if !MRBBC_NO_WORLD_IMAGE
 RT_SHARED int random_default_used(void);
+#endif
 RT_SHARED long str_char_span(const MStr *s, long i);
 RT_SHARED int str_by_char(const MStr *s);
 #if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS

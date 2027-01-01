@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "nfcast_cmake_regex.hpp"
 
 #include "nfcast_cmake.hpp"
 
@@ -30,6 +31,7 @@ struct Arg {
 struct Cmd {
   std::string name;  // lower case
   std::string orig;  // as written
+  std::string shown;  // the name messages give, if not orig (a command of a script a builtin wrote)
   std::vector<Arg> args;
   int line = 0;
   // Flow control, resolved by the parser: if/elseif/else -> the next branch of the chain; foreach/while/function/macro/
@@ -141,6 +143,7 @@ struct InstallRule {
   std::string rename;  // FILES, PROGRAMS: RENAME name (one file only): the installed name
   bool files_matching = false;                 // DIRECTORY FILES_MATCHING: only the files of the PATTERNs
   std::vector<std::string> include_patterns, exclude_patterns;  // (PATTERN p, PATTERN p EXCLUDE)
+  std::vector<std::string> include_regexes, exclude_regexes;    // (REGEX r, REGEX r EXCLUDE): against the file's path
   std::string unsupported;  // a form the generator does not write: generate_ninja fails with this message
   std::string code;  // CODE: the script text, written to item (the script file) at generate; SCRIPT: empty
 };
@@ -153,6 +156,7 @@ struct Dir {
   std::vector<Target*> targets;
   std::map<std::string, Props> sources;  // absolute path -> properties
   std::map<std::string, Props> tests;
+  std::vector<std::string> test_order;  // the names, as add_test() added them
   std::vector<CustomCmd> custom;  // add_custom_command(OUTPUT ...)
   std::vector<InstallRule> install;  // install()
   ScopeP scope;  // the directory's variable layer
@@ -167,6 +171,33 @@ struct Target {
   std::string alias_of;
   std::vector<CustomCmd> custom;  // add_custom_target(), and add_custom_command(TARGET ...)
 };
+
+// The file of an imported target for a build of CONFIG (CMAKE_BUILD_TYPE, may be empty), as CMake picks it: the
+// configurations MAP_IMPORTED_CONFIG_<CONFIG> names, else CONFIG's own, else the unsuffixed property, else any of
+// IMPORTED_CONFIGURATIONS (a package installed by CMake sets only the suffixed ones).
+inline std::string imported_location(const Target& tg, std::string config) {
+  auto upper_of = [](std::string s) {
+    for (char& c : s)
+      if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return s;
+  };
+  auto prop = [&](const std::string& name) {
+    auto it = tg.props.find(name);
+    return it == tg.props.end() ? std::string() : it->second;
+  };
+  auto of = [&](const std::string& c) { return prop("IMPORTED_LOCATION_" + (c.empty() ? std::string("NOCONFIG") : upper_of(c))); };
+  config = upper_of(config);
+  if (const std::string mapped = prop("MAP_IMPORTED_CONFIG_" + config); !mapped.empty()) {
+    for (const std::string& c : State::split_list(mapped, true))
+      if (const std::string at = c.empty() ? prop("IMPORTED_LOCATION") : of(c); !at.empty()) return at;
+    return std::string();
+  }
+  if (const std::string at = of(config); !at.empty()) return at;
+  if (const std::string at = prop("IMPORTED_LOCATION"); !at.empty()) return at;
+  for (const std::string& c : State::split_list(prop("IMPORTED_CONFIGURATIONS")))
+    if (const std::string at = of(c); !at.empty()) return at;
+  return std::string();
+}
 
 struct CacheEntry {
   std::string value, type, doc;
@@ -298,10 +329,16 @@ struct Impl {
   std::unordered_map<std::string, Builtin> builtins;
   std::unordered_map<std::string, Command> host_cmds;
   std::map<std::string, std::string> policies;
+  struct PolicyScope {  // what cmake_policy(PUSH) keeps
+    std::map<std::string, std::string> set;
+    std::optional<std::string> version, cmp0128;
+  };
+  std::vector<PolicyScope> policy_stack;
   // export(TARGETS ... NAMESPACE ns FILE f): the build-tree export file, written at generation
   struct BuildExport {
     std::string file, ns;
     std::vector<std::string> targets;
+    std::string set;  // export(EXPORT <set>): the targets of the install(TARGETS ... EXPORT <set>) rules
   };
   std::vector<BuildExport> build_exports;
   // file(GENERATE OUTPUT f CONTENT|INPUT ...): the text (genex not yet expanded), written at generation
@@ -377,6 +414,8 @@ struct Impl {
   Dir* find_dir(Dir* from, const std::string& path);
   Target* find_target(const std::string& name);
   std::string abs_path(const std::string& base, const std::string& p) const;
+  // A source file's full path without "." and "..", which is how sources and their properties are matched.
+  std::string source_path(const std::string& base, const std::string& p) const;
   std::optional<std::string> prop_get(int scope, Dir* d, const std::string& obj, const std::string& name, bool inherit);
   bool inherited(int scope, const std::string& name) const;
   std::optional<std::string> dir_prop(Dir* d, const std::string& name);
@@ -418,10 +457,8 @@ void register_process_builtins(Impl& I);
 std::string lower(std::string s);
 std::string upper(std::string s);
 bool is_off(std::string_view v);  // CMake's false constants
+int compare_versions(const std::string& a, const std::string& b);
 std::optional<double> number(const std::string& s);
-// A CMake regular expression in ECMAScript syntax: inside [...] a backslash is an ordinary character, as in CMake's own
-// regex, and a ']' right after '[' or '[^' is a member (std::regex rejects "[/\\]", CMake accepts it).
-std::string regex_syntax(const std::string& re);
 
 }  // namespace cmake
 }  // namespace nfcast

@@ -1,6 +1,7 @@
 // Work-group statics of kernels that never run together share local memory, as ggml-sycl's fattn-tile instances need: each
-// of the six kernels below declares a 48 KB syclex::work_group_static, 288 KB in all, more local memory than a work-group
-// gets (128 KB on an Arc B60). Each kernel alone fits, so each must build and launch, and share its values through its buffer:
+// of the six kernels below declares a 24 KB syclex::work_group_static, 144 KB in all, more local memory than a work-group
+// gets (128 KB on an Arc B60). Each kernel alone fits (within the 32 KB of
+// lavapipe too), so each must build and launch, and share its values through its buffer:
 // work-item 0 writes, the group barriers, work-item 1 reads. Expected output: "wgs_disjoint ok".
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/work_group_static.hpp>
@@ -11,7 +12,7 @@ namespace syclex = sycl::ext::oneapi::experimental;
 template <int K> struct tag;
 
 template <int K> float run(sycl::queue &q, float *out) {
-    constexpr int n = 48 * 1024 / sizeof(float);
+    constexpr int n = 24 * 1024 / sizeof(float);
     q.parallel_for<tag<K>>(sycl::nd_range<1>(sycl::range<1>(2), sycl::range<1>(2)), [=](sycl::nd_item<1> it) {
         syclex::work_group_static<float[n]> lsm;
         float *shared = (float *) &lsm;

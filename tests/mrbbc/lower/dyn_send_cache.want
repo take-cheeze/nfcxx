@@ -1,0 +1,19 @@
+["lda/1", "sta/2", :nop, "lda/1", "sta/2", :nop, "lda/1", "sta/2", :nop]
+1
+6
+"arity"
+"no method"
+:again
+:again
+:again
+:single
+:LOUD
+:single
+"private"
+3
+"lda/1"
+1
+:LOUD
+:single
+"undefined"
+0

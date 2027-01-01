@@ -36,13 +36,17 @@ module MonomirParallel
     mine, *others = bins
     children = others.map do |bin|
       reader, writer = IO.pipe
-      pid = fork do
-        reader.close
-        out = share.call(bin)
-        writer.binmode
-        writer.write(Marshal.dump([out, $unknown_intrinsics, asm_cache && asm_cache.states, lowered && lowered.counts]))
-        writer.close
-        exit!(0)
+      begin
+        pid = fork do
+          reader.close
+          out = share.call(bin)
+          writer.binmode
+          writer.write(Marshal.dump([out, $unknown_intrinsics, asm_cache && asm_cache.states, lowered && lowered.counts]))
+          writer.close
+          exit!(0)
+        end
+      rescue SystemCallError
+        pid = nil # (no more processes: this one does the share)
       end
       writer.close
       [reader, pid, bin]
@@ -52,8 +56,8 @@ module MonomirParallel
     children.each do |reader, pid, bin|
       data = reader.binmode.read
       reader.close
-      Process.wait(pid)
-      if $?.success? && !data.empty?
+      Process.wait(pid) if pid
+      if pid && $?.success? && !data.empty?
         out, unknown, states, counts = Marshal.load(data)
       else   # (from what the child began with, for the same lines)
         $array_types = noted.dup
@@ -89,15 +93,27 @@ module MonomirParallel
   def self.each(count, work)
     return false unless Process.respond_to?(:fork)
 
-    pids = (0...count - 1).map do |g|
-      fork do
-        work.call(g)
-        exit!(0)
-      rescue StandardError
-        exit!(1)
+    here = [count - 1]
+    pids = []
+    done = false
+    begin
+      (0...count - 1).each do |g|
+        pids << fork do
+          work.call(g)
+          exit!(0)
+        rescue StandardError => e
+          $stderr.write("monomir-parallel: a worker failed: #{e.class}: #{e.message}\n")
+          exit!(1)
+        end
+      rescue SystemCallError
+        here << g # (no process to be had: this one does it)
       end
+      here.each { |g| work.call(g) }
+      done = true
+    ensure
+      # (waited for even when this process's own share raised)
+      ok = pids.map { |pid| Process.wait2(pid)[1].success? }.all?
     end
-    work.call(count - 1)
-    pids.map { |pid| Process.wait2(pid)[1].success? }.all?
+    done && ok
   end
 end

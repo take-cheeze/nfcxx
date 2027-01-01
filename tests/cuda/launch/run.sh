@@ -302,4 +302,15 @@ if "$root/nfcxx" -c -I"$cuda/include" device_define.cu -o "$out/ddm.o" > "$out/d
 else
   echo "FAIL device_define mutant: not caught"; fail=1
 fi
+# Recursion in device code (self, mutual, and frames with a local array), against the same functions on the host.
+pass recursion.cu "recursion: no error, 0 mismatches"
+# Mutant: the kernel's parity term looks at the next element, so the check must see mismatches.
+if "$root/nfcxx" -c -I"$cuda/include" -DMUTANT recursion.cu -o "$out/recm.o" > "$out/recm.log" 2>&1 \
+   && "$root/nfcxx" "$out/recm.o" -L"$cuda/lib64" -lcudart -o "$out/recm" >> "$out/recm.log" 2>&1 \
+   && run=$(LD_LIBRARY_PATH="$cuda/lib64:/usr/lib/x86_64-linux-gnu" "$out/recm" || true) \
+   && [[ "$run" == *"no error"*"mismatches"* && "$run" != *" 0 mismatches"* ]]; then
+  echo "mutant recursion: caught: $run"
+else
+  echo "FAIL recursion mutant: not caught"; fail=1
+fi
 exit $fail

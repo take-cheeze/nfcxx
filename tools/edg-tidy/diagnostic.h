@@ -18,6 +18,7 @@ struct FixIt {
   size_t offset = 0;
   size_t length = 0;
   std::string replacement;
+  std::string file = {}; /* empty: the diagnostic's own file */
 };
 
 struct Diagnostic {
@@ -28,6 +29,10 @@ struct Diagnostic {
   std::string message;
   std::vector<FixIt> fixes;
   bool is_error = false;
+  const char *not_alias = nullptr; /* an alias whose own options would not report this one */
+  const char *only_alias = nullptr; /* an alias that reports this one when the check itself does not */
+  bool typed = false;             /* the message was chosen from the types */
+  std::string hint;               /* what the fix writes, from the types */
 };
 
 inline bool glob_match(std::string_view pat, std::string_view str) {
@@ -218,7 +223,7 @@ class SourceBuffer {
 
 inline size_t apply_fixes(std::string &text, std::vector<FixIt> fixes) {
   if (fixes.empty()) return 0;
-  std::sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) {
+  std::stable_sort(fixes.begin(), fixes.end(), [](const FixIt &a, const FixIt &b) {
     if (a.offset != b.offset) return a.offset < b.offset;
     return a.length < b.length;
   });
@@ -228,10 +233,6 @@ inline size_t apply_fixes(std::string &text, std::vector<FixIt> fixes) {
   for (const auto &f : fixes) {
     if (f.offset > text.size() || f.offset + f.length > text.size()) continue;
     if (have_prev && f.offset < last_end) continue;
-    if (have_prev && f.offset == last_end && f.length == 0 && non_overlapping.back().length == 0 &&
-        f.replacement == non_overlapping.back().replacement) {
-      continue;
-    }
     non_overlapping.push_back(f);
     last_end = f.offset + f.length;
     have_prev = true;

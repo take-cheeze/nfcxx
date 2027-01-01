@@ -218,8 +218,9 @@ class LiveFacts < Facts
 
   def probe(key)
     case key
-    when "uname" then Open3.capture2("uname", "-s", err: File::NULL).first.chomp
-    when "machine" then Open3.capture2("uname", "-m", err: File::NULL).first.chomp
+    # (from /proc where HostSys.uname would read it there: no process for either)
+    when "uname" then HostSys.uname_proc("-s") || Open3.capture2("uname", "-s", err: File::NULL).first.chomp
+    when "machine" then HostSys.uname_proc("-m") || Open3.capture2("uname", "-m", err: File::NULL).first.chomp
     when "cxx-clang" then HostSys.dialect == "clang" ? "1" : "0"
     when "clang-version" then HostSys.clang_version
     when "gnu-dump"
