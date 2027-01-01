@@ -1471,8 +1471,8 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    # the slowest leg is the value 8 runtime suite: about 20 minutes (27 on a slow runner)
-    timeout-minutes: 45
+    # the slowest leg is the value 8 runtime suite: 33 to 39 minutes, past 45 on a slow runner
+    timeout-minutes: 60
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
