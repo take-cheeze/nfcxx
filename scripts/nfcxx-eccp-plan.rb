@@ -13,7 +13,7 @@
 #
 # RECORDS: NUL-separated. "k NAME" starts a group; "v VALUE" adds a value to the group (an empty value is "v").
 # The groups: eccp (the EDG driver), std, dialect, out (the -o name), extra, inst_opts, modopts, diag_opts, userinc, sys_inc,
-# hosted_libs, keep_static, profile_opts, eh_unwind, picopts, cobjs, preinc (the forced includes: their pre_opts are planned from them),
+# hosted_libs, optlvl, keep_static, profile_opts, eh_unwind, picopts, cobjs, preinc (the forced includes: their pre_opts are planned from them),
 # cuda_opts, eflist, shim, vlart, rtlib. The scalars (eccp, std, dialect, out) have one value. An absent group is empty.
 #
 # Standard output: NUL-separated records, then the end marker "z":
@@ -44,10 +44,16 @@ module NfcxxEccpPlan
     [scalar.call("eccp"), *std, "--#{scalar.call("dialect")}", "--wdir", "/",
      *g.call("extra"), *g.call("inst_opts"), *g.call("modopts"), *g.call("diag_opts"), *g.call("userinc"),
      *g.call("sys_inc"), *g.call("hosted_libs"),
-     "--c_to_obj_option", "-O2", "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
+     "--c_to_obj_option", optlvl(g), "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
      *g.call("keep_static"), *g.call("profile_opts"), *g.call("eh_unwind"), "--c_to_obj_option", "-fgnu89-inline",
      *g.call("picopts"), *g.call("cobjs"), *g.call("pre_opts"), *g.call("cuda_opts"), *g.call("eflist"),
      *g.call("shim"), *g.call("vlart"), *g.call("rtlib"), "-o", scalar.call("out")]
+  end
+
+  # the -O level of the C compile (the loop's optlvl; -O2 when no optlvl group is given, as before)
+  def optlvl(g)
+    values = g.call("optlvl")
+    values.empty? || values[0].empty? ? "-O2" : values[0]
   end
 
   # the --preinclude options of the forced includes (the bash's pre_opts, with the same values). With moves (the call runs in a

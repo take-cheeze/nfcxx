@@ -31,7 +31,7 @@ module NfcxxBody
   EDG_DEFAULT = File.join(ROOT, "build", "edg")
   SCALARS = %w[std out outset emit_c emit_hip backend backend_explicit path_b ir_opt ir_opt_set eh_unwind_on eh_shim_on
                cache_dir cache_log_file keep_intermediates time_log instantiate promote_slots unroll struct_slots pathb_c
-               ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr
+               ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr optlvl
                sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
                ncpp nobj system_paths vec_assoc vec_pb].freeze
   ARRAYS = %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].freeze
@@ -352,6 +352,9 @@ module NfcxxBody
     @a = {}
     SCALARS.each { |n| @v[n] = ls.public_send(n).to_s }
     ARRAYS.each { |n| @a[n] = ls.public_send(n).map(&:to_s) }
+    # the -O forms stay in the loop's files (as the bash left them), but optlvl carries the level: drop them here, so the
+    # eccp call's explicit --c_to_obj_option (nfcxx-eccp-plan.rb) is the only -O the C compiler sees
+    @a["files"] = @a["files"].reject { |x| x == "-O" || x.match?(/\A-O[0-4sG]\z/) }
     # the macros of the -m options (scripts/nfcxx-isa-macros.rb: those gcc predefines with them, __AVX2__, __LZCNT__, ...) are
     # -D options of the front end, ahead of the user's own -D and -U, as gcc's predefined macros are
     # (both of the loop's lists of a -D: files for the eccp route, cflags for Path B's)
@@ -819,7 +822,7 @@ module NfcxxBody
       else
         # the profiler runtime (lib/prof) is not instrumented: --profile's -finstrument-functions is left off its compiles
         cflags = File.dirname(File.expand_path(c)) == File.join(ROOT, "lib", "prof") ? a("cflags") - ["-finstrument-functions"] : a("cflags")
-        cmd = [gcc_cc, "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *a("asan_c"), *flags_pic, *PathbOptions.c_options(a("diag_opts")), *cflags, c, "-o", o]
+        cmd = [gcc_cc, "-c", v("optlvl").empty? ? "-O2" : v("optlvl"), "-fwrapv", "-fno-strict-aliasing", *a("asan_c"), *flags_pic, *PathbOptions.c_options(a("diag_opts")), *cflags, c, "-o", o]
         st = run_cmd(*cmd, env: @env)
         raise Exit.new(st) unless st == 0
       end
@@ -1200,6 +1203,7 @@ module NfcxxBody
     state_put(out, "root", ROOT)
     state_put(out, "files", a("files"))
     state_put(out, "compile_only", v("compile_only"))
+    state_put(out, "optlvl", v("optlvl"))
     %w[sys_inc hosted_libs keep_static profile_opts eh_unwind picopts cobjs pre_opts cuda_opts shim vlart rtlib].each { |n| state_put(out, n, a(n)) }
     state_put(out, "moves", moves)
     state_records(out)
