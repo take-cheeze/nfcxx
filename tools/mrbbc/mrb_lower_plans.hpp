@@ -3881,7 +3881,9 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     const std::string eo = let("(ptr long)", "(offset " + e + " 8)");
     o << "  (store long " << eo << " " << old << ")\n";
     const std::string n1 = let("long", "(wadd long " + n + " (const long 1))");
-    o << "  (store long " << cp << " " << n1 << ")\n  (store long " << addr << " " << word << ")\n";
+    o << "  (store long " << cp << " " << n1 << ")\n";
+    logged.push_back({from, o.size(), at_insn});
+    o << "  (store long " << addr << " " << word << ")\n";
   };
   // slot j of the object at p = the word: as emit_setiv_direct, when the object is not frozen and the variable is set already
   auto set_slot = [&](const std::string &p, long j, const std::string &word) {
@@ -4055,6 +4057,8 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
   // One instruction's fast code; false: the fast code has none for it. Such an instruction leaves (the body's own code runs it),
   // as a failed test does, so a body keeps its fast code for the ways that do not reach it (`Fiber.yield if @target <= @clock`).
   std::vector<char> left(insns.size(), 0);
+  std::vector<std::pair<std::size_t, std::size_t>> span(insns.size(), {0, 0});  // (each instruction's text)
+  std::map<std::size_t, std::size_t> path_end;  // (a write whose way ends before its instruction's text does)
   auto step = [&](std::size_t i) -> bool {
     const mrb::Insn &in = insns[i];
     const auto &x = in.args;
@@ -4295,6 +4299,8 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             const std::string e = let("(ptr long)", "(offset " + items + " " + let("long", "(wmul long " + len + " (const long 8))") + ")");
             o << "  (store long " << e << " " << reg(a + 1) << ")\n";
             put(lp, let("long", "(wadd long " + len + " (const long 1))"));
+            // (the push's way goes from here to the instruction's end: what follows in the text is the shift's)
+            path_end[logged.back().from] = o.size();
             if (exact) return true;
             o << "  (goto " << push_done << ")\n  (label " << shift << ")\n";
           }
@@ -4399,6 +4405,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             const int cid = ty_is_inst_x(k) ? inst_x_id(k) : (k - kTyObj) / 2;
             const std::string before = o.str();
             const bool was = writes;
+            const std::size_t entries = logged.size();
             if (or_nil) to_bail(let("bool", "(ne long " + reg(a) + " (const long 4))"));
             const std::string p = deref(reg(a));
             const std::string clp = let(P, "(load " + P + " " + let("(ptr " + P + ")", "(offset " + p + " 0)") + ")");
@@ -4406,6 +4413,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             o.str(before);
             o.seekp(0, std::ios_base::end);
             writes = was;
+            logged.resize(entries);
           }
         }
         const auto arms = recv_guard_arms(sh, name, n);
@@ -4425,6 +4433,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
           o << "  (goto " << next << ")\n  (label " << here << ")\n";
           const std::string before = o.str();
           const bool was = writes;
+          const std::size_t entries = logged.size();
           if (run(arm.first, p, clp, arm.second)) {
             o << "  (goto " << done << ")\n";
             any = true;
@@ -4432,6 +4441,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             o.str(before);
             o.seekp(0, std::ios_base::end);
             writes = was;
+            logged.resize(entries);
             o << "  " << bail << "\n";
           }
           o << "  (label " << next << ")\n";
@@ -4572,6 +4582,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       else if (jump || read) settle(r);
     }
   };
+  std::size_t last = 0;
   for (std::size_t i = 1; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (targets.count(in.pc) != 0) {
@@ -4580,6 +4591,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         if (open && raw_live[i][r]) settle(r);
         rawreg[r] = 0;
       }
+      if (last != 0) span[last].second = o.size();  // (the values settled here are the falling way's)
       o << "  (label " << label(in.pc) << ")\n";
       open = true;
     }
@@ -4587,6 +4599,9 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     if (!open && in.op != mrb::OP_STOP) continue;  // (after a return or a jump, with no label)
     const std::streampos mark = o.tellp();
     const bool was = writes;
+    const std::size_t entries = logged.size();
+    at_insn = i;
+    last = i;
     raw_prep(i);
     // (what the instruction writes is a value, but a slot's word that its own code reads: slot marks it)
     for (const std::uint32_t r : raw_use(in).def) {
@@ -4598,9 +4613,65 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
       o.str(kept);
       o.seekp(0, std::ios_base::end);
       writes = was;
+      logged.resize(entries);
       o << "  " << bail << "\n";
       open = false;
       left[i] = 1;
+    }
+    span[i] = {static_cast<std::size_t>(mark), o.size()};
+  }
+  if (g_fe_last_write && !standalone && !logged.empty()) {
+    // (from the last write to the first: an entry that goes takes its own way out, the log's room, with it)
+    const std::string &t = o.text();
+    std::map<std::size_t, std::size_t> cut;  // from -> to
+    auto leaves = [&](std::size_t from, std::size_t to) {
+      for (std::size_t at = t.find(bail, from); at != std::string::npos && at < to; at = t.find(bail, at + 1)) {
+        const auto c = cut.upper_bound(at);
+        if (c == cut.begin() || std::prev(c)->second <= at) return true;
+      }
+      return false;
+    };
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < insns.size(); ++i) at[insns[i].pc] = i;
+    for (auto w = logged.rbegin(); w != logged.rend(); ++w) {
+      const auto own = path_end.find(w->from);
+      if (leaves(w->to, own != path_end.end() ? own->second : span[w->insn].second)) continue;
+      std::vector<char> seen(insns.size(), 0);
+      std::vector<std::size_t> work;
+      auto follow = [&](std::size_t i) {
+        const mrb::Insn &in = insns[i];
+        if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+            in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE || in.op == mrb::OP_STOP)
+          return;
+        if (in.op == mrb::OP_JMP) {
+          work.push_back(at.at(jump_target(in, s16(in.args.at(0)))));
+          return;
+        }
+        if (cond_jump(in.op)) work.push_back(at.at(jump_target(in, s16(in.args.at(1)))));
+        work.push_back(i + 1);
+      };
+      follow(w->insn);
+      bool kept = false;
+      while (!kept && !work.empty()) {
+        const std::size_t i = work.back();
+        work.pop_back();
+        if (i >= insns.size() || seen[i]) continue;
+        seen[i] = 1;
+        kept = left[i] != 0 || leaves(span[i].first, span[i].second);
+        if (!kept) follow(i);
+      }
+      if (!kept) cut[w->from] = w->to;
+    }
+    if (!cut.empty()) {
+      std::string text;
+      std::size_t done = 0;
+      for (const auto &c : cut) {
+        text.append(t, done, c.first - done);
+        done = c.second;
+      }
+      text.append(t, done, std::string::npos);
+      o.str(std::move(text));
+      o.seekp(0, std::ios_base::end);
     }
   }
   // (fast code that leaves on every way to a return would only cost: some return is reached past no such instruction)

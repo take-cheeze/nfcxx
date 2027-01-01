@@ -231,6 +231,9 @@ struct LowerOptions {
   // FE_SELF_SITE off (--no-fe-self-site): a method's fast code in place at a call on self (FE_INLINE) tests the class and the
   // slot count of its receiver again, as at any other call, though the body's IVAR_DIRECT guard has tested that object
   bool no_fe_self_site = false;
+  // FE_LAST_WRITE off (--no-fe-last-write): fast code that writes keeps an undo entry for every write, also for one past
+  // which no way through the code leaves.
+  bool no_fe_last_write = false;
   // ATTR_SELF_SITE off (--no-attr-self-site): a call on self of no argument whose name the program has a reader for has
   // no ATTR_SITE cell: it looks the method up (its inline cache is of one receiver object, not of a class)
   bool no_attr_self_site = false;

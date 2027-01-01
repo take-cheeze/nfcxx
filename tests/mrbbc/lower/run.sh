@@ -2340,6 +2340,18 @@ reader|none|v.to_f|class B; attr_reader :to_f; end
 TABLE
 fi
 
+# FE_LAST_WRITE: fast_entry_last_write.rb's fast code has no undo entry for a write past which nothing leaves (the program
+# itself checks that the entries that matter are there), and --no-fe-last-write has one for every write
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry_last_write == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/felw.rite" "$dir/fast_entry_last_write.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/felw.rite" 2> /dev/null | grep -c '(const long 16)))')
+  off=$("$work/lower" --value="$VALUE" --no-fe-last-write "$work/felw.rite" 2> /dev/null | grep -c '(const long 16)))')
+  if [ "$on" -lt 1 ] || [ "$off" -le "$on" ]; then
+    echo "FAIL fe_last_write: $on undo entries in fast_entry_last_write, $off with --no-fe-last-write (some, and more with the switch, expected)"
+    fail=1
+  fi
+fi
+
 # UNPACK_KINDS: what a multiple assignment reads from an Array literal or a frozen constant Array has the element's kind;
 # not when the Array may be changed, is not one literal, or an index is past its end, and not with --no-unpack-kinds
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_unpack == $MRBBC_LOWER_ONLY ]]; then

@@ -7413,6 +7413,15 @@ program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a 
 - **`RAW_SLOT`**: fast code keeps a slot's word as it read it (8: a Float kept unboxed, 12: unset) while the uses are tests that
   leave on both anyway (a small integer's, an object's kind) or the truth of a word nothing reads again. Any other use, a
   jump and a label settle the word first (`settle`: 8 leaves, 12 becomes nil); the liveness is `arrs_liveness`'s.
+- **`FE_LAST_WRITE`** (`--no-fe-last-write` turns it off): a write of fast code past which no way through it leaves has no
+  entry in the undo log, since nothing takes the log back then (`ary << v` at the end of a method is the common one). Only at
+  a call site's own copy and in a method's own fast entry: a `mrb_mN_fe` function logs every write, as its caller may leave
+  after it returns. `fast_entry_last_write.rb` is the program that needs the entries that stay; the block of optcarrot's
+  scanline is 0.65 million instructions a frame shorter.
+- **No solid read before the first store**: a variable the flow proves set (`ivar_solid_id`) is read with no test for an
+  unset slot, but not in a body an `initialize` runs, at a read that may come before the store (`g_flow.init_read`; any
+  reader there too). The fast code once gave the unset slot's raw word there, which crashed
+  (`fast_entry_init_unset.rb`).
 - **`CONST_SITE`**: a constant read in a lexical scope (`mrbbc_getconst_lex`) has a 32-byte cell that names the entry of the
   runtime's constant cache that answered it and the method epoch then. The lowered code takes the entry's value while the
   epoch is the cell's and the entry still has the cell's keys; `mrbbc_getconst_lex_c` fills the cell. Every definition and

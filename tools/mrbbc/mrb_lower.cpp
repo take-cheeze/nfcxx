@@ -1444,6 +1444,7 @@ bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_attr_clear = true;  // ATTR_CLEAR (LowerOptions::no_attr_clear)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
+bool g_fe_last_write = true;  // FE_LAST_WRITE (LowerOptions::no_fe_last_write)
 bool g_attr_self_site = true;  // ATTR_SELF_SITE (LowerOptions::no_attr_self_site)
 // CALL_INLINE (emit_inline_call; bc2cpp's tools/bc2cpp/codegen_call_inline.rb): a direct-bound call of a straight-line
 // callee is lowered as its body, in the caller's frame
@@ -7687,6 +7688,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_attr_site = !options.no_attr_site;
   g_attr_clear = !options.no_attr_clear;
   g_fe_self_site = !options.no_fe_self_site;
+  g_fe_last_write = !options.no_fe_last_write;
   g_attr_self_site = !options.no_attr_self_site;
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
@@ -9059,6 +9061,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_attr_site = !options.no_attr_site;
   g_attr_clear = !options.no_attr_clear;
   g_fe_self_site = !options.no_fe_self_site;
+  g_fe_last_write = !options.no_fe_last_write;
   g_attr_self_site = !options.no_attr_self_site;
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;

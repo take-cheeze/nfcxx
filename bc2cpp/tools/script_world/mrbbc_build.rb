@@ -111,7 +111,7 @@ module ScriptWorldMrbbcBuild
                          'BC2CPP_MRBBC_NO_CONST_NARROW',
                          'BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS',
                          'BC2CPP_MRBBC_NO_STRUCT_FLOW',
-                         'BC2CPP_MRBBC_NO_UNPACK_KINDS'))
+                         'BC2CPP_MRBBC_NO_UNPACK_KINDS', 'BC2CPP_MRBBC_NO_FE_LAST_WRITE'))
     env['BC2CPP_MRBBC_NO_CONST_FINAL'] = '1' unless const_final
     env['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] = '1' if allow_core_redef
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
