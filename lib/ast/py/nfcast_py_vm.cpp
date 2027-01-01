@@ -2448,18 +2448,18 @@ St VM::run() {
               }
               break;
             }
+            // Profile the iterator kind before inlining: 0 range, 1 list/tuple sequence, -1 other
+            // (dict, str, zip, ... stay generic). This execution still goes through iter_native.
+            int kind = itr->ik == I_RANGE && is_kind(itr->src, K_RANGE) ? 0
+                       : itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE)) ? 1 : -1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_ITER_RANGE || q.aux == Q_ITER_LIST)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = kind == 0 ? Q_ITER_RANGE : Q_ITER_LIST;
+            }
             Value out;
             bool done;
             if (!I->iter_native(it, out, done)) ERR;
-            if (!done && q.aux == Q_NONE) {
-              if (itr->ik == I_RANGE && is_kind(itr->src, K_RANGE)) {
-                q.aux = Q_ITER_RANGE;
-                I->S->stats.quickened++;
-              } else if (itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE))) {
-                q.aux = Q_ITER_LIST;
-                I->S->stats.quickened++;
-              }
-            }
             if (done) {
               pop();
               f->pc = in.arg;
@@ -2671,15 +2671,23 @@ St VM::run() {
           Value k = pop(), o = pop();
           Instr& q = code->code[f->pc - 1];
           Value out;
-          if (q.aux == Q_SUBSCR_SEQ || q.aux == Q_NONE) {
+          if (q.aux == Q_SUBSCR_SEQ || q.aux == Q_NONE || q.aux == Q_PROFILE) {
             int r = seq_subscr(o, k, out);
             if (r == 0) {
-              if (q.aux == Q_NONE) { q.aux = Q_SUBSCR_SEQ; I->S->stats.quickened++; }
               push(out);
               break;
             }
-            if (q.aux == Q_SUBSCR_SEQ && r == 1) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
-            // r == -1 (out of bounds) and first-sight misses fall through to the generic form
+            if (q.aux != Q_SUBSCR_SEQ) {
+              // r == -1 (out of bounds: still a sequence) profiles as cacheable; r == 1 gives up.
+              bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+              if (attr_profile(q, r != 1, false)) {
+                if (was_profile) I->S->stats.quickened++;
+                q.aux = Q_SUBSCR_SEQ;
+              }
+            } else if (r == 1) {
+              attr_profile(q, false, true);  // wrong kind at a specialized site: deopt and re-profile
+            }
+            // misses fall through to the generic form
           }
           int r = getitem_builtin(I, o, k, out);
           if (r == 1) ERR;
@@ -2823,20 +2831,21 @@ St VM::run() {
           if (!I->setattr(o, code->names[in.arg], v)) ERR;
           if (is_kind(o, K_INST)) {
             Inst* x = static_cast<Inst*>(o.o);
-            if (!x->type->is_exc && x->type->base == I->t_object) {
+            bool cacheable = !x->type->is_exc && x->type->base == I->t_object;
+            if (cacheable) {
               Value own = I->dict_get_str(x->type->dict, code->names[in.arg]);
               Value base = I->dict_get_str(I->t_object->dict, code->names[in.arg]);
-              bool is_prop = (is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) ||
-                             (is_kind(base, K_WRAP) && static_cast<Wrap*>(base.o)->wk == W_PROPERTY);
-              if (!is_prop) {
-                if (q.aux == Q_STORE_INST && q.cache_ok) I->S->stats.deopts++;
-                else if (q.aux == Q_NONE) I->S->stats.quickened++;
-                q.aux = Q_STORE_INST;
-                q.cache_ok = true;
-                q.cache_key = x->type;
-                q.ver[0] = x->type->dict->version;
-                q.ver[1] = I->t_object->dict->version;
-              }
+              cacheable = !((is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) ||
+                            (is_kind(base, K_WRAP) && static_cast<Wrap*>(base.o)->wk == W_PROPERTY));
+            }
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (attr_profile(q, cacheable, q.aux == Q_STORE_INST)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_STORE_INST;
+              q.cache_ok = true;
+              q.cache_key = x->type;
+              q.ver[0] = x->type->dict->version;
+              q.ver[1] = I->t_object->dict->version;
             }
           }
           break;

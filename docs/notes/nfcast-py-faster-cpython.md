@@ -84,14 +84,10 @@ changes, dropped generators), `callkw.py`, `attrcache.py`.
 
 ### Not done in Stage 1
 
-- **Feedback for assignments and the other quickened forms.** Call sites and attribute
-  loads profile now (`CALL`/`CALL_KW`/`CALL_EX` record callee kind; `LOAD_ATTR` records
-  cacheability, re-profiling on a guard failure). Attribute stores and the remaining
-  quickened forms (`BINARY_SUBSCR`, `FOR_ITER`) still specialize on first sight. `ast.md` says the same of
-  its own engine ("no feedback for calls, methods or assignments to them").
-- **Feedback for the other quickened forms** (`BINARY_SUBSCR`, `FOR_ITER`, the
-  attribute and call caches): they deopt on a guard failure and re-take the cache
-  on the next generic pass, rather than profiling.
+- **Feedback for the remaining quickened forms.** All of them profile now: `CALL`/`CALL_KW`/`CALL_EX`
+  record callee kind, `LOAD_ATTR`/`STORE_ATTR`/`BINARY_SUBSCR` record cacheability, `FOR_ITER` records
+  iterator kind (range/sequence/other). `LOAD_GLOBAL` is the exception: its dict-version guard already
+  invalidates on the change, so profiling would only delay the cache.
 - **A Tier 0/1 split.** There is one tier: module and class bodies run in the same
   loop as functions, and cold code (module bodies, error handlers) pays the same
   dispatch as hot code.
@@ -197,7 +193,7 @@ eligible for anything longer than a single call.
 - [x] Small ints as tagged immediates; exception tables; heap frames
 - [ ] Generational/incremental GC; small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
-- [x] Feedback for `CALL`/`CALL_KW`/`CALL_EX` call sites and `LOAD_ATTR`. Still first-sight: `STORE_ATTR` and the other quickened forms
+- [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
 - [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
