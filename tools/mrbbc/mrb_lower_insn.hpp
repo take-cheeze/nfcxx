@@ -5370,7 +5370,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                 (static_cast<unsigned long>(pr.rest & 1) << 18) |
                                 (static_cast<unsigned long>(pr.kd & 1) << 19) |
                                 (strict_f << 20) |
-                                (fast_f << 21);
+                                (fast_f << 21) |
+                                // KW_REC: of a body with keyword parameters, which has no fast bit: its keyword register
+                                // may be a record, so a call without keywords needs no Hash (mrbbc_bind)
+                                ((method && kw_rec_on() && kw_direct_body(irep) ? 1UL : 0UL) << 21);
     if (vrest.on) {
       // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
       c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
@@ -5477,6 +5480,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (!reqkw.empty()) {
       add_data(sh, "mrbbc_reqkw_names", reqkw);
       c.line("(eval (call void &\"mrbbc_reqkw\" @\"mrbbc_reqkw_names\"))");
+    }
+    const std::string kwd = kw_direct_table(sh);  // KW_REC: the methods that take their keywords from a record
+    if (!kwd.empty()) {
+      add_data(sh, "mrbbc_kw_direct_names", kwd);
+      c.line("(eval (call void &\"mrbbc_kw_direct\" @\"mrbbc_kw_direct_names\"))");
     }
     if (!sh.cslot_id.empty()) {
       // STATIC_CONST: the slots of the constants (mrbbc_getconst_ds), zeroed: nothing is defined yet
@@ -5969,6 +5977,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.line("(let " + pd + " (ptr unsigned_char) (offset $\"rdata\" 0))");
     oc.line("(let " + pe + " (ptr unsigned_char) (offset $\"rerr\" 0))");
     oc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    pblk_region_drop(oc);  // (a record of the region's function is gone)
     // mrbbc_protect returns 1 when the region completed and 0 when it raised (its error is in rerr)
     oc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
     oc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
@@ -6049,6 +6058,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     pc.line("(let " + eword + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + std::to_string(errw) + "))");
     pc.line("(store (ptr unsigned_char) " + eword + " " + pe + ")");
     pc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    pblk_region_drop(pc);
     pc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
     pc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
     if (r.ens) {
@@ -7984,13 +7994,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ " << g_pointer_bytes << ")\n";
-    // (a region's calls take the fast code of methods that write too: an undo log of its own, fe_wrap; and a call of the
-    // region that passes Float arguments unboxed gives them in a slot of the region's function, spec_farg_call: the slot is
-    // read by the callee's entry only, so it lives as long as that call)
-    for (const auto &s : rc.raw_slots) {
-      if (s.first == "felog" || s.first.compare(0, 4, "farg") == 0)
-        rfn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
-    }
+    // (a site's record in this region's code, pblk_block; a region's calls take the fast code of methods that write too:
+    // an undo log of its own, fe_wrap's felog; and a call of the region that passes Float arguments unboxed gives them
+    // in a slot of the region's function, spec_farg_call)
+    for (const auto &rs : rc.raw_slots) rfn << "  (slot \"" << rs.first << "\" (struct \"MV\") " << rs.second << " 8)\n";
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? carrier_size : rec_size) << " 8)\n";

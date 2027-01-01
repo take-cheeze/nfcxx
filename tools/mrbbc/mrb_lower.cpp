@@ -1131,6 +1131,11 @@ struct Ctx {
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  // KW_REC: the keyword Hash that emit_kwargs last built: its instruction, where its code is in the body and that code, the
+  // argument vector it went to, the register of the first pair and the count of pairs (kw_rec_send)
+  std::size_t kw_pc = SIZE_MAX, kw_at = 0;
+  std::string kw_code, kw_argv;
+  unsigned kw_idx = 0, kw_k = 0;
   // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
   // is set: the record's address, and the member's accessor (lower_send's prologue)
   std::size_t elem_pc = SIZE_MAX;
@@ -1426,6 +1431,10 @@ bool g_inline_calls = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+bool g_blk_rec_wide = true;  // LowerOptions::no_blk_rec_wide off: records at sites in block bodies and in bodies with a catch table (BLK_REC_WIDE)
+bool g_kw_rec = true;  // LowerOptions::no_kw_rec off: literal keywords of a compact send are a record (KW_REC)
+bool g_blk_rec_dyn = true;  // LowerOptions::no_blk_rec_dyn off: a literal block of a compact send is a record (BLK_REC_DYN)
+bool g_frame_reuse = true;  // LowerOptions::no_frame_reuse off: a heap frame is handed back at the function's exit (FRAME_REUSE)
 bool g_thread_state = false;  // --thread-state
 // A cell that is a cache of one site (an ivar's, a send's, an operator's, a Symbol's): with --thread-state each thread has its
 // own, zeroed, so no thread reads a cell another is writing. (A cell that holds a value of the program, a literal's String or
@@ -1457,6 +1466,8 @@ bool g_compact = false;
 bool g_big_endian = false;  // LowerOptions::big_endian: a word of a String is read byte by byte (emit_str_word)
 bool g_case_guard = true;  // CASE_GUARD (--no-case-guard turns it off)
 bool g_jump_thread = true;  // LowerOptions::jump_thread
+bool g_kw_rebuild_elide = true;  // LowerOptions::kw_rebuild_elide
+void elide_kw_rebuild(const mrb::Irep &irep, std::vector<mrb::Insn> &insns);
 bool g_cmp_direct = true;   // LowerOptions::cmp_direct (off with COMPACT)
 // The program has the closed-world prelude's __utf8_strings: the length and the indices of a String count its characters, which
 // only the runtime does (mrbrt.c, str_by_char), so no site reads them from the object.
@@ -3521,6 +3532,7 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.name = mrb::op_name(in.op);
     in.kernel = true;
   }
+  if (g_kw_rebuild_elide) elide_kw_rebuild(irep, insns);
   if (g_jump_thread) thread_jumps(irep, insns);
   BodyNotes notes;
   for (const mrb::Insn &in : insns) {
@@ -6722,12 +6734,151 @@ void hint_const_attr_names(Shared &sh) {
 bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i);
 
 // The rest of the lowering, in the order it is defined: one translation unit, so a part sees everything above it.
+bool kw_rec_on();  // KW_REC (defined with KW_REBUILD below)
+std::string kw_direct_table(const Shared &sh);
+bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names = nullptr, std::size_t *nreq = nullptr);
 #include "mrb_lower_passes.hpp"
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_plans.hpp"
 #include "mrb_lower_vec.hpp"
 #include "mrb_lower_type_flow.hpp"
+
+// KW_REBUILD. A body with named keywords and no `**` parameter ends its keyword prologue, after KEYEND, by building a Hash
+// of the keywords' values and moving it into the keyword register (codegen.c; mrbc_rb's method_keywords): a LOADSYM and a
+// MOVE per keyword into temporaries, HASH, MOVE. vm.c reads that register for a zsuper; the lowering's ARGARY builds the
+// Hash a zsuper passes from the keywords' registers themselves, and nothing in the source can name the register (a body
+// without a `**` parameter cannot write `**`). So each call allocated a Hash that nothing reads.
+// The instructions become NOPs when no instruction of the body reads the register (by each opcode's reads, reg_use; an
+// opcode that table does not model keeps the Hash, but for the ones known to read only their operands) and no block in the
+// body's subtree reaches it (GETUPVAR or SETUPVAR of that register at any level, an ARGARY, a call of binding). This is a
+// property of the body's own bytecode: it assumes nothing about the rest of the program. --no-kw-rebuild-elide keeps them.
+static bool kw_rebuild_reached_below(const mrb::Irep &irep, unsigned dict) {
+  for (const mrb::Irep &child : irep.reps) {
+    for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+      if (in.op == mrb::OP_ARGARY) return true;
+      if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.size() >= 2 && in.args[1] == dict) return true;
+      if (is_send(in.op) && in.args.size() >= 2 && (in.args[1] >= child.syms.size() || child.syms[in.args[1]] == "binding"))
+        return true;
+    }
+    if (kw_rebuild_reached_below(child, dict)) return true;
+  }
+  return false;
+}
+
+void elide_kw_rebuild(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
+  const std::size_t n = insns.size();
+  std::size_t first = n, last = n;
+  unsigned dict = 0;
+  for (std::size_t i = 0; i < n && first == n; ++i) {
+    if (insns[i].op != mrb::OP_KEYEND) continue;
+    // the pairs, HASH base k, MOVE dict base
+    std::size_t j = i + 1;
+    unsigned base = 0, k = 0;
+    for (; j + 1 < n && insns[j].op == mrb::OP_LOADSYM && insns[j + 1].op == mrb::OP_MOVE; j += 2, ++k) {
+      if (k == 0) base = insns[j].args[0];
+      if (insns[j].args[0] != base + 2 * k || insns[j + 1].args[0] != base + 2 * k + 1) return;
+    }
+    if (k == 0 || j + 1 >= n || insns[j].op != mrb::OP_HASH || insns[j].args[0] != base || insns[j].args[1] != k) return;
+    if (insns[j + 1].op != mrb::OP_MOVE || insns[j + 1].args[1] != base) return;
+    dict = insns[j + 1].args[0];
+    if (base < irep.nlocals || dict == 0 || dict >= irep.nlocals) return;
+    first = i + 1;
+    last = j + 1;
+  }
+  if (first == n) return;
+  for (std::size_t i = 0; i < n; ++i) {
+    const mrb::Insn &in = insns[i];
+    if (i >= first && i <= last) continue;
+    // no jump lands inside the run (it is straight-line code of the prologue)
+    if (is_jump_op(in.op)) {
+      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+      const std::size_t t = jump_target(in, s16(off));
+      if (t > insns[first].pc && t <= insns[last].pc) return;
+    }
+    switch (in.op) {
+      // the keyword prologue itself; the opcodes reg_use does not model that read no register but their operands
+      case mrb::OP_KEY_P: case mrb::OP_KARG: case mrb::OP_KEYEND: case mrb::OP_BLKPUSH: case mrb::OP_DEBUG:
+        continue;
+      case mrb::OP_EXCEPT: case mrb::OP_RAISEIF:
+        if (in.args.at(0) == dict) return;
+        continue;
+      case mrb::OP_RESCUE:
+        if (in.args.at(0) == dict || in.args.at(1) == dict) return;
+        continue;
+      default: break;
+    }
+    if (is_send(in.op) && in.args.size() >= 2 && (in.args[1] >= irep.syms.size() || irep.syms[in.args[1]] == "binding")) return;
+    const RegUse u = reg_use(in);
+    if (u.all) return;
+    for (unsigned r : u.use) {
+      if (r == dict) return;
+    }
+  }
+  if (kw_rebuild_reached_below(irep, dict)) return;
+  for (std::size_t i = first; i <= last; ++i) {
+    insns[i].op = mrb::OP_NOP;
+    insns[i].name = mrb::op_name(mrb::OP_NOP);
+    insns[i].args.clear();
+  }
+}
+// KW_REC (docs/notes/mrbbc-pathb.md, "Keywords without a Hash"). Whether a method's body reads its keyword register only by
+// KEY_P, KARG and KEYEND: named keywords, no `**` parameter, and no other read of the register in the body (by each
+// opcode's reads, as KW_REBUILD asks: the rebuild after KEYEND is gone, or nothing reads what it wrote) nor from a block
+// below it. Such a body takes the keywords of a call as a record of the caller's registers (mrbrt.c's kwrec_*), and an
+// empty record for a call without keywords, where bind made a Hash. This is a property of the body's own bytecode. names
+// gets the keywords, the required ones first, and nreq their count.
+bool kw_rec_on() {
+  return g_kw_rec && compact_sends() && g_value_bytes == 8 && g_pointer_bytes == 8 && !g_rc_counts;
+}
+bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names, std::size_t *nreq) {
+  Params p;
+  if (!body_params(body, p) || p.kd == 0 || p.kdict || nokey_body(body)) return false;
+  const unsigned dict = static_cast<unsigned>(p.len() + 1);
+  bool keyend = false;
+  std::vector<std::string> opt;
+  for (const mrb::Insn &in : decode_lowered(body)) {
+    switch (in.op) {
+      case mrb::OP_KEYEND:
+        keyend = true;
+        continue;
+      case mrb::OP_KEY_P: {
+        const std::string &name = sym_at(body, in.args[1], in.pc);
+        if (std::find(opt.begin(), opt.end(), name) == opt.end()) opt.push_back(name);
+        continue;
+      }
+      case mrb::OP_KARG: case mrb::OP_BLKPUSH: case mrb::OP_DEBUG:
+        continue;
+      case mrb::OP_EXCEPT: case mrb::OP_RAISEIF:
+        if (in.args.at(0) == dict) return false;
+        continue;
+      case mrb::OP_RESCUE:
+        if (in.args.at(0) == dict || in.args.at(1) == dict) return false;
+        continue;
+      default: break;
+    }
+    if (is_send(in.op) && in.args.size() >= 2 && (in.args[1] >= body.syms.size() || body.syms[in.args[1]] == "binding")) return false;
+    const RegUse u = reg_use(in);
+    if (u.all) return false;
+    for (unsigned r : u.use) {
+      if (r == dict) return false;
+    }
+  }
+  if (!keyend || kw_rebuild_reached_below(body, dict)) return false;
+  std::vector<std::string> all = required_keywords(body);
+  const std::size_t req = all.size();
+  all.insert(all.end(), opt.begin(), opt.end());
+  if (all.empty() || all.size() > 64) return false;
+  std::set<std::string> once(all.begin(), all.end());
+  if (once.size() != all.size()) return false;
+  for (const std::string &n : all) {
+    if (n.empty() || n.size() > 200 || n.find_first_of(",;:") != std::string::npos) return false;
+  }
+  if (names != nullptr) *names = all;
+  if (nreq != nullptr) *nreq = req;
+  return true;
+}
+
 #include "mrb_lower_summ.hpp"
 #include "mrb_lower_insn.hpp"
 
@@ -7237,8 +7388,13 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_attr_site = !options.no_attr_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
+  g_kw_rebuild_elide = options.kw_rebuild_elide;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_frame_reuse = !options.no_frame_reuse;
+  g_blk_rec_dyn = !options.no_blk_rec_dyn;
+  g_blk_rec_wide = !options.no_blk_rec_wide;
+  g_kw_rec = !options.no_kw_rec;
   g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -8564,8 +8720,13 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_attr_site = !options.no_attr_site;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
+  g_kw_rebuild_elide = options.kw_rebuild_elide;
   g_cmp_direct = options.cmp_direct && !g_compact;
   g_rt_direct = !options.no_rt_direct;
+  g_frame_reuse = !options.no_frame_reuse;
+  g_blk_rec_dyn = !options.no_blk_rec_dyn;
+  g_blk_rec_wide = !options.no_blk_rec_wide;
+  g_kw_rec = !options.no_kw_rec;
   g_thread_state = options.thread_state;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -8970,6 +9131,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   // (a class of the program with an attr_accessor of its own makes every call of that name a lookup, whose miss is the runtime's)
   if (sh.dyn_attr_send || own_attr_call(sh)) dyn_attr_ids(sh);
   if (sh.param_shapes) param_shapes_data(sh);
+  yield_only_data(sh);
   if (sh.sinit_used && g_no_sym_names) {
     for (const auto &e : sh.sinits) {
       for (const std::string &name : e.second.names) sym_id_register(sh, name);

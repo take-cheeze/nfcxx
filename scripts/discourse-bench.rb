@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 # Reproducible Discourse closed-world benchmark & static-resolution harness.
 #
-# Compares mrbbc builds (default pathb-cg, Clang C backend, Clang -O3 -flto=thin,
+# Compares mrbbc builds (default pathb-cg, the same with the lowering's static paths off, as the Discourse world is built,
 # or GCC-free nfcc Path B + nfld) against CRuby (plain, --yjit, --zjit when available)
 # on three pinned Discourse workloads:
 #   - discourse_app:        150k Wizard::Field + Choice + DiscourseEvent + ConfigurableUrls
@@ -11,11 +11,10 @@
 #
 # Usage:
 #   bundle exec ruby scripts/discourse-bench.rb
-#   bundle exec ruby scripts/discourse-bench.rb --only=discourse_app,onpdiff --modes=default,clang,clang-lto
+#   bundle exec ruby scripts/discourse-bench.rb --only=discourse_app,onpdiff --modes=default,dynamic,world
 #   bundle exec ruby scripts/discourse-bench.rb --modes=default,nfcc --ruby=build/ruby-4.1/bin/ruby --runs=3
 #   bundle exec ruby scripts/discourse-bench.rb --stats-only
 
-require 'benchmark'
 require 'fileutils'
 require 'open3'
 require 'optparse'
@@ -39,12 +38,19 @@ opts = {
 OptionParser.new do |o|
   o.banner = 'Usage: bundle exec ruby scripts/discourse-bench.rb [options]'
   o.on('--only=LIST', 'Comma-separated workloads: discourse_app,onpdiff,production_cache_key') { |v| opts[:only] = v.split(',') }
-  o.on('--modes=LIST', 'Comma-separated mrbbc modes: default,clang,clang-lto,nfcc') { |v| opts[:modes] = v.split(',') }
+  o.on('--modes=LIST', 'Comma-separated mrbbc modes: default,dynamic,world,nfcc') { |v| opts[:modes] = v.split(',') }
   o.on('--runs=N', Integer, 'Timing repetitions per config (best-of-N, default 3)') { |v| opts[:runs] = v }
   o.on('--ruby=PATH', 'CRuby executable for reference comparison (auto-detects build/ruby-4.1/bin/ruby or current ruby)') { |v| opts[:ruby] = v }
   o.on('--no-stats', 'Skip static vs dynamic method resolution counts') { opts[:stats] = false }
   o.on('--stats-only', 'Only print static vs dynamic method resolution counts') { opts[:stats_only] = true }
 end.parse!
+
+# (not realtime: benchmark is no default gem from Ruby 4.0, and the Gemfile does not have it)
+def realtime
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  yield
+  Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+end
 
 def resolve_ruby(explicit)
   return explicit if explicit && File.executable?(explicit)
@@ -66,14 +72,26 @@ def ruby_supports_flag?(ruby_bin, flag)
   st.success?
 end
 
+DYNAMIC_FLAGS = %w[--no-direct-static-sends --no-recv-guards --no-top-direct --no-type-flow --no-static-const
+                   --no-closed-consts --no-inline-calls].freeze
+
+WORLD_FLAGS = %w[--sym-names --compact --source-positions --no-static-mixins --no-const-final --no-static-const
+                 --no-closed-consts].freeze
+WORLD_ENV = { 'MRBBC_LOWER_UNKNOWN_SENDS' => '1', 'MRBBC_LOWER_LENIENT' => '1', 'MRBBC_CLOSED_REQUIRES' => '1' }.freeze
+
+# A script that runs the lowerer with more flags (and environment): the build takes the lowerer's path, not its flags.
+def lower_wrapper(mode, flags, env = {})
+  path = File.join(Dir.tmpdir, "mrbbc-lower-#{mode}-#{Process.pid}.sh")
+  File.write(path, "#!/bin/sh\n#{env.map { |k, v| "#{k}=#{v} " }.join}exec #{File.join(ROOT, 'build/mrbbc/mrbbc_lower')} \"$@\" #{flags.join(' ')}\n")
+  File.chmod(0o755, path)
+  at_exit { File.delete(path) if File.exist?(path) }
+  path
+end
+
 def mode_env(mode)
   case mode
   when 'default'
     [{}, '']
-  when 'clang'
-    [{ 'MRBBC_BACKEND' => 'c', 'CC' => 'clang', 'MRBBC_C_CFLAGS' => '-O2 -fno-strict-aliasing' }, '']
-  when 'clang-lto'
-    [{ 'MRBBC_BACKEND' => 'c', 'CC' => 'clang', 'MRBBC_C_CFLAGS' => '-O3 -fno-strict-aliasing -flto=thin' }, '-O3 -fno-strict-aliasing -flto=thin']
   when 'nfcc'
     [
       {
@@ -83,8 +101,16 @@ def mode_env(mode)
       },
       "-B#{File.join(ROOT, 'scripts/nfld-bin')}",
     ]
+  when 'dynamic'
+    # The default build with the lowering's static paths off: every send, constant and call through the runtime, as most
+    # of them are in the pinned Discourse world, where few names have one definition and const_missing is defined.
+    [{ 'BC2CPP_MRBBC_LOWER' => lower_wrapper(mode, DYNAMIC_FLAGS) }, '']
+  when 'world'
+    # The lowering and the runtime as the whole pinned Discourse world is built (compact code, source positions, no
+    # static constants or mixins): what one of these workloads costs once it is a part of that world.
+    [{ 'BC2CPP_MRBBC_LOWER' => lower_wrapper(mode, WORLD_FLAGS, WORLD_ENV) }, '-DMRBBC_SOURCE_POSITIONS=1 -DMRBBC_GC_CONSERVATIVE=1']
   else
-    raise ArgumentError, "unknown mode: #{mode} (expected default, clang, clang-lto, or nfcc)"
+    raise ArgumentError, "unknown mode: #{mode} (expected default, dynamic, world, or nfcc; the host route through a C compiler is gone)"
   end
 end
 
@@ -221,17 +247,17 @@ Dir.mktmpdir('discourse-bench-') do |dir|
     req_flags = spec[:sources].map { |s| "-r#{s}" }
     ref_out = nil
     t_cruby = (1..opts[:runs]).map do
-      Benchmark.realtime { ref_out = unbundled_capture(ruby_bin, '--disable-gems', *req_flags, spec[:entry]).strip }
+      realtime { ref_out = unbundled_capture(ruby_bin, '--disable-gems', *req_flags, spec[:entry]).strip }
     end.min
-    t_yjit = has_yjit ? (1..opts[:runs]).map { Benchmark.realtime { unbundled_capture(ruby_bin, '--disable-gems', '--yjit', *req_flags, spec[:entry]) } }.min : nil
-    t_zjit = has_zjit ? (1..opts[:runs]).map { Benchmark.realtime { unbundled_capture(ruby_bin, '--disable-gems', '--zjit', *req_flags, spec[:entry]) } }.min : nil
+    t_yjit = has_yjit ? (1..opts[:runs]).map { realtime { unbundled_capture(ruby_bin, '--disable-gems', '--yjit', *req_flags, spec[:entry]) } }.min : nil
+    t_zjit = has_zjit ? (1..opts[:runs]).map { realtime { unbundled_capture(ruby_bin, '--disable-gems', '--zjit', *req_flags, spec[:entry]) } }.min : nil
 
     puts "=== #{spec[:label]} (out=#{ref_out}) ==="
     opts[:modes].each do |mode|
       env_map, rt_cf = mode_env(mode)
       exe = nil
       t_build = with_env(env_map) do
-        Benchmark.realtime do
+        realtime do
           exe = ScriptWorldMrbbcBuild.build(
             sources: spec[:sources] + [spec[:entry]],
             output: File.join(dir, "#{name}_#{mode.gsub(/\W+/, '_')}"),
@@ -242,7 +268,7 @@ Dir.mktmpdir('discourse-bench-') do |dir|
       end
       got_out = nil
       t_run = (1..opts[:runs]).map do
-        Benchmark.realtime do
+        realtime do
           out, err, st = Open3.capture3(exe)
           raise "#{name} (#{mode}) exited #{st.exitstatus || "sig #{st.termsig}"}: #{err}" unless st.success?
           got_out = out.strip

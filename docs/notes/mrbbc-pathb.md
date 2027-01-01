@@ -2308,6 +2308,13 @@ rules drop that. None of them assumes anything about the program, so `--module` 
 - JUMP_THREAD (`thread_jumps`, `--no-jump-thread`): a `JMPIF` or `JMPNOT` whose target tests the same register again goes where
   that test leads. The register has not changed on that edge, so the second test's answer is known. Only forward, and only where
   both jumps and the new target are in the same catch ranges.
+- KW_REBUILD (`elide_kw_rebuild`, `--no-kw-rebuild-elide`; not a rule about comparisons, but made at the same place, where a body's
+  instructions are decoded): a body with named keywords and no `**` parameter builds, after `KEYEND`, a Hash of the keywords and
+  moves it into the keyword register, which vm.c reads for a zsuper. The lowering's `ARGARY` builds a zsuper's Hash from the
+  keywords' registers, so nothing reads that one: its instructions become NOPs when no instruction of the body reads the register
+  (`reg_use`; an opcode that table does not model keeps the Hash) and no block below it has a `GETUPVAR` or `SETUPVAR` of the
+  register, an `ARGARY` or a call of `binding`. It reads only the body's own bytecode, so it holds with `--module` too
+  (`kw_names_cached.rb`, `kw_rebuild_read.rb`, and the counts in `tests/mrbbc/lower/run.sh`).
 - CMP_DIRECT (`cmp_direct`, `emit_cmp_direct`, `--no-cmp-direct`): an operator `== < <= > >=` whose operands are loaded just for it
   and whose result the next jump tests. Two small Integers are compared where they are and the code goes to the jump's edge; the
   Boolean is stored only on an edge where something still reads its register. Any other operands (and so a program's own operator)
@@ -2562,6 +2569,23 @@ singleton, an alias, `define_method`, and `--module`).
 
 `MRBBC_GC_STATS=2` adds a line of the objects allocated by kind (`str`, `ary`, `obj`, `ivar`, `clo`, `flt`, ...; `vec`
 is a heap frame or a buffer of values) to `MRBBC_GC_STATS=1`'s report. It shows which allocations a change removes.
+
+### Marking on several threads (MARK_PAR)
+
+A build with the conservative collector on Linux or macOS (the pool's bit maps: a program with C extensions, the Discourse
+world) shares the walk from the gray objects among the program's thread and helper threads once the heap has 32 MB of live
+objects. The program is stopped as before and the roots are marked by its own thread; each thread then walks from a list
+of its own, gives half of a long list to a common pool when that is empty, and takes from the pool when it has nothing. A
+mark bit and an object's cover bits are set in one atomic step, so each object has one thread, and nothing else of the heap
+is written. A foreign object's mark callback (a C extension's) is set aside and run by the program's thread when the walk
+is over. There is one helper per processor beyond the first, two at most; `MRBBC_GC_THREADS=n` asks for `n` at any size of
+heap (`0`: none), and `-DMRBBC_NO_GC_THREADS` builds without it. On the Discourse world (about one million live objects,
+134 MB) the walk of a collection fell from about 74 ms to about 39 ms with one helper and 29 ms with two. The sweep is not
+shared, but half of it was `free` of the dead Strings', Arrays' and Hashes' buffers (about 190,000 objects a collection
+there): with helpers the sweep lists those buffers and one helper frees them while the program runs on (the next collection
+waits for it first), which took the sweep from about 38 ms to about 27 ms.
+`tests/mrbbc/runtime/cruby_compat/test/run.sh` runs every extension's program a second time with
+`MRBBC_GC_THREADS=2 MRBBC_GC_THRESHOLD=100000`.
 
 #### Array arguments read by index
 
@@ -3485,6 +3509,86 @@ Not done:
 - A site in a caller with a catch table, a site in a block (depth 2), and a block that makes closures or has `&b`.
 - `yield` in a protected region of the callee takes the usual path; so does a block number no site passes.
 - The record is cleared whole (`memset` of about 500 bytes); the block's own frame setup and bind remain per yield.
+
+#### Heap frames handed back (FRAME_REUSE)
+
+A function with a block literal that is not a builtin iterator's has its frame on the heap (`mrbbc_gc_enter_heap`), because
+a closure it makes may outlive the call. Whether one does is known only when the call ends: the BLOCK may be on a path not
+taken, or a record of "Blocks given to program methods" that was never promoted. The runtime sets a bit in the frame's
+header (`GCHdr.fitems` of its `GC_VEC`) whenever a closure takes the frame as an owner (`own_store`, and the copy a
+promotion makes, `clo_copy`). At its exit, before the record is unlinked, such a function calls `mrbbc_frame_done`: a frame
+without the bit, when no exception is passing, goes on a list by its number of values, and `mrbbc_gc_enter_heap` takes the
+next frame of that size from it and makes it nil. The frames on the lists are unreachable objects, so the lists are good
+for one count of collections, as a class's pool of dead instances is. Region functions (rescue, ensure) do not call it: they
+run inside their function's frame. `--no-frame-reuse` leaves the call out.
+
+In the pinned Discourse world a round of 32 pages makes about 101,000 heap frames (13.6 MB of the 53 MB it allocates) and
+about 60,000 of them end with no closure.
+
+#### Records for callees found at run time (BLK_REC_DYN)
+
+"Blocks given to program methods" makes a record only where the lowering finds a method of the name that keeps no reference
+to its block. With compact sends the callee is found at run time, so the site makes the record whenever its call may be a
+compact send (`mrbbc_send_ic_blk`), and the runtime decides: the lowering emits `mrbbc_yield_only`, one character per method
+number, '1' for a body that only yields its block (`pblk_body`, with no `&b` parameter). The send keeps the record for such
+a method, and moves it to the heap (`mrbbc_blk_promote`) before any other method, `method_missing`, or a core method it
+calls itself. When no method answers and the site runs the name's builtins, the record is still one: the lowering puts a
+promotion before every statement of that code that names the block register or calls anything (`blk_rec_dyn_code`), except
+before `mrbbc_int_times` and `mrbbc_hash_fetch_blk`, which only yield, and before `mrbbc_iter`, where
+`mrbbc_blk_promote_iter` keeps the record for a plain Array or a Hash (not for `chunk` and `slice_when`) and promotes for
+any other receiver (a lazy Enumerator keeps the block). A site whose code has another shape promotes before its call, as
+before. A method defined at run time has no '1', and a redefinition replaces the number, so the table needs no guard.
+`--no-blk-rec-dyn` turns the rule off, and it is off without compact sends (`--module` included).
+
+In the pinned Discourse world a round of 32 pages made about 51,000 closures and 60,000 heap frames before the rule and
+33,000 and 45,000 with it (44 MB allocated in place of 48.5 MB).
+
+#### Records in block bodies and beside rescue (BLK_REC_WIDE)
+
+Two kinds of site made no record. A body with a catch table had none because the code of a protected region is a function
+of its own (`mrb_m<n>_r...`), which had no slot for the record, and because the block register, which is in the body's
+frame and a root, would still name that slot after the region's function returned or a raise left it by `longjmp`. Now a
+region's function declares the slots its code asked for, and after every `mrbbc_protect` call of such a body the block
+registers of its sites are made nil when they hold a record (`pblk_region_drop`, `mrbbc_blk_rec_drop`). That is before
+anything can allocate: `protect_run` allocates nothing after the jump lands. No record of the body is live at a protect
+call, since a site's BLOCK is the instruction before its call and a region's edge at either makes it no site
+(`landing_pcs`), and no register of a body with sites holds another function's record (a body that is handed a record as
+its block has no block literal, `pblk_body`).
+
+A block body had no sites because a second entry calls its block with the caller's frame as frame, home and disp, which is
+a block of depth 1 only. A site in a block body is therefore a compact send's site only (BLK_REC_DYN, no methods of its
+own), and its record is filled as `mrbbc_block_nested` fills a closure: the creator's frame and disp, and, when the block's
+own frame is on the heap, the owners `mrbbc_clo_own_nested` gives (`mrbbc_block_rec_nested`; the record's slot has room
+for the disp of `--max-depth`). A promotion copies all of it (`clo_copy`). The bodies of `define_method` are left out.
+
+`--no-blk-rec-wide` turns both off, and so does `--module`.
+#### Keywords without a Hash (KW_REC)
+
+A call with literal keywords, `o.f(x, a: 1, b: y)`, built a Hash of the pairs at the site, which the callee's prologue
+took apart again (KARG removes each key, KEYEND reports what is left), and a method with keyword parameters called without
+any got a new empty Hash from the bind. With compact sends, in the 8-byte word layout:
+
+- The lowering lists the methods whose body reads its keyword register only by KEY_P, KARG and KEYEND
+  (`kw_direct_body`: named keywords, no `**` parameter, no other read of the register in the body or from a block below
+  it, as KW_REBUILD asks). The main program hands the list to the runtime (`mrbbc_kw_direct`, "ID:R:names;": the method's
+  number, the count of required keywords, the names with the required ones first). Such a body's shape has bit 21 set
+  (the fast bit of a body without keyword parameters), and `mrbbc_bind` leaves the empty record, the Integer 0, in its
+  keyword register for a call without keywords.
+- A compact send whose Hash this instruction's `emit_kwargs` built, with nothing between that code and the send that
+  calls, branches or names the vector, takes the code out and becomes `mrbbc_send_ic_kw`, which gets the address of the
+  pairs in the caller's registers and their count (up to 7). The runtime looks the method up first. For a method of the
+  list whose names hold every key of the call, once, with every required one given, argv[n + 1] is a record: an Integer
+  holding the pairs' address and count. KEY_P and KARG find a key in the pairs, and KEYEND has nothing to report. For
+  any other callee (a `**rest` body, a method without keyword parameters, method_missing, a define_method body, a
+  native, the site's own builtins when nothing answers) and any call the check refuses (an unknown or a missing
+  keyword, a key that is no Symbol), the runtime builds the Hash as the site did and goes on as `mrbbc_send_ic_blk`
+  does, so every error reads as before.
+
+The record is sound because only a listed body ever sees one and such a body cannot hand its keyword register to
+anything; the pairs are the call's own registers, above the locals, which nothing writes while the callee runs; and a
+method defined at run time is not in the list. A Hash is never an Integer, so the three readers tell the two apart, and a
+listed body called any other way (a static call, `send`, a splat) still gets a Hash. `--no-kw-rec` turns the rule off;
+the runtime keeps to the Hash with counted references, a moving collector or small symbols.
 
 #### Floats across calls
 
@@ -6617,6 +6721,28 @@ the lookup is the one every other site uses. A block record, an array or an obje
 to the heap before the call, as at any site whose branches are not written. A module (`--module`) is never compact, and
 `--no-ic` and `--no-sym-names` programs keep their sends.
 
+The calls a compact program makes most have their common case first, with no call inside it (a function that calls
+saves registers on every entry):
+
+- `mrbbc_alloc` remembers a class whose instance is a plain object (`MClass.alloc_plain`: no core class or subclass of one,
+  no module, Set, Struct.packed class or host handle, and no class `mrbbc_new_kind` builds itself). That is the class's
+  ancestry, which never changes; a program with static layouts has `ivl_fam` for the same test.
+- `mrbbc_setiv_ic` sets the cell's own object, or an object of the cell's class whose slot is set already or is the next
+  one an `initialize` fills, before anything else; `setiv_ic_slow` is the rest (a packed member, a subclass, a frozen
+  object, a variable on the list).
+- `mrbbc_getiv_i` (an accessor's body, a Struct member's reader) keeps the slot the last read of a name found in a class
+  with a learned layout (`getiv_memo`, 256 entries). An entry is used only where the object's class's layout names the
+  same symbol in that slot, so nothing has to end one. Not with worker threads, whose layouts are read atomically.
+- `mrbbc_block_enter_bind4` binds a yield of exactly the block's required parameters itself, as
+  `mrbbc_method_enter_bind4` does a method's plain call.
+- `mrbbc_getconst_i`, `mrbbc_getconst_lex_i` and `mrbbc_getmcnst_i` (a program without static constant slots:
+  `--no-static-const`, or one that defines `const_missing`) find the constant cache's hit themselves (`cc_hit`), with the
+  names read in place; a miss is the read by name, which alone fills the cache.
+
+With source positions, a raise keeps the places it was at as one String of records (`"btraw"`, `raise_bt_set`) and
+`exc_bt_force` makes the Array of `"file:line"` when `backtrace`, `backtrace_locations` or `set_backtrace` first asks:
+most exceptions are rescued and never asked.
+
 For a binary to keep, link what `scripts/pathb-qbe-split.rb` builds ("Splitting the IL", below) with
 `-fuse-ld=lld -Wl,--gc-sections,-z,pack-relative-relocs,-s`.
 
@@ -6835,6 +6961,16 @@ tens of thousands of pairs of a class and a name, misses included.
   the builtin runs on a value, the program's method is hidden from that value (`alias_skips`), which a cell read in place does not ask.
   Such a method, and an alias of a builtin (`blank?` for `empty?`), is an answer that fills no cell (`cell` 0): the sites ask
   `alias_skips` before they look.
+- `yield_symbol` (YIELD_SYMS) keeps what a Symbol block's Symbol was last found to be for a kind of receiver, in a table of 16 by
+  the Symbol and the kind: a builtin of `mrbbc_send0` or a case mapping of `mrbbc_str_mut` for a plain value of a core class (its
+  tag), or the program's method for the plain instances of a class (no singleton methods, no extend; only a method whose call sets
+  no pending value, `def_plain`). An entry holds for a method epoch and is not looked at within a `__core__` call or an alias of a
+  builtin, where a lookup may skip the program's method. Before, only the builtins were kept, in one entry, so
+  `words.map(&:upcase)` and `users.map(&:name)` searched the name tables for every element (`sym_block_answers.rb`).
+- `kw_sym` (KW_NAMES) finds the Symbol of a keyword parameter's name (`mrbbc_key_p`, `mrbbc_karg`) and of a literal Symbol in a run
+  of literals (`mrbbc_lit_run`) by the name's address, with its text compared at a hit. The names are the lowered program's
+  strings, not the symbol table's own, so the pointer cache of `intern` never had them and every call searched the table. The few
+  keys of a call's keywords are compared in place (`kw_index`): a Symbol is its own identity.
 - `mrbbc_find_ic` takes a fast cell for another plain object of the cell's class without leaving its frame, as `mrbbc_find_ic_self` does
   (the objects of a list, one after the other).
 - `ancestor_answers` keeps `has_ancestor`'s walks by the two classes for one `meth_epoch`: the tests of what a value is (a Mutex, a Queue,

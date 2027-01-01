@@ -131,6 +131,9 @@ struct LowerOptions {
   // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
   bool jump_thread = true;
   bool cmp_direct = true;
+  // --no-kw-rebuild-elide: a body with named keywords and no `**` keeps the Hash of them that the bytecode rebuilds into the
+  // keyword register after KEYEND, though nothing reads it (KW_REBUILD, mrb_lower.cpp's elide_kw_rebuild).
+  bool kw_rebuild_elide = true;
   // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
   // ver_loops). --no-ver-loops keeps one copy.
   bool ver_loops = true;
@@ -245,6 +248,18 @@ struct LowerOptions {
   // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
   // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
   bool no_rt_direct = false;
+  // --no-frame-reuse: FRAME_REUSE off; a function with a heap frame does not hand it back at its exit (mrbbc_frame_done), so
+  // every heap frame waits for a collection
+  bool no_frame_reuse = false;
+  // --no-blk-rec-dyn: BLK_REC_DYN off; a literal block given to a compact send whose name has no method that the lowering
+  // proved to only yield is a closure of the heap at once, not a record the runtime's send may keep on the stack
+  bool no_blk_rec_dyn = false;
+  // --no-blk-rec-wide: BLK_REC_WIDE off; a literal block is a record only at a site of a method's or the main program's
+  // body without a catch table, not in a block body or a body with rescue or ensure
+  bool no_blk_rec_wide = false;
+  // --no-kw-rec: KW_REC off; a compact send with literal keywords builds their Hash at the site as before, and a body that
+  // only binds its keywords gets a new empty Hash for a call without any
+  bool no_kw_rec = false;
   // --thread-state: the runtime's state of one thread of execution is thread-local (a runtime built with MRBBC_THREADS=1): the
   // lowered code declares the names it reaches so (the frame chain, the alias owner, the pending exit, the Float return's
   // request), and keeps reaching them by name. The epochs stay the process's.

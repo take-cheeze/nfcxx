@@ -916,11 +916,22 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
     return;
   }
   const std::string h = "kwhash" + std::to_string(c.pc);
+  const std::size_t kw_at = static_cast<std::size_t>(c.body.tellp());
   c.add_slot(h, kV());
   c.line("(eval (call void &\"mrbbc_hash_lit\" $\"" + h + "\" $\"" + h + "\" " + c.reg(kidx) + " (const long " + num(k) + ")))");
   std::string p = c.fresh();
   c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * (static_cast<long long>(n) + 1)) + "))");
   c.line("(copy " + vsize() + " " + p + " $\"" + h + "\")");
+  // KW_REC: where this code is, for a compact send that takes the pairs themselves (kw_rec_send)
+  c.kw_pc = SIZE_MAX;
+  if (g_report == nullptr && kw_at <= c.body.size() && static_cast<std::size_t>(c.body.tellp()) == c.body.size()) {
+    c.kw_pc = c.pc;
+    c.kw_at = kw_at;
+    c.kw_code = c.body.text().substr(kw_at);
+    c.kw_argv = argv;
+    c.kw_idx = kidx;
+    c.kw_k = k;
+  }
 }
 
 // IVAR_MODULE (module_slot_hint, defined with the layouts): the slot a module's instance method or accessor reads its
@@ -4622,7 +4633,15 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     const std::string mname = sh.method_names.at(&body);
     const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
-    c.line(def_rows_call(c, sh, 0, rows, "$\"visibility\""));
+    // (static_dm_body checked the counts and the flags; the method's number is known only now, and a program with more
+    // than a row's 14 bits of methods defines it as a def in a class body does: mrbbc_def_in_mode)
+    if (def_row_fits(rows[0])) {
+      c.line(def_rows_call(c, sh, 0, rows, "$\"visibility\""));
+    } else {
+      c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, mname) +
+             " (const int " + num(rows[0].id) + ") (const long " + num(rows[0].min) + ") (const long " + num(rows[0].max) +
+             ") (const int " + num(rows[0].flags) + ") $\"visibility\"))");
+    }
     c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_str_arg(sh, mname) + "))");
     return;
   }

@@ -533,6 +533,15 @@ void mrbbc_aref_any(MV *dst, MV *argv, long argc);
 /* A heap frame of n values (see mrbbc_frame_alloc in mrbrt.c): its owner, whose data are the frame. mrbbc_clo_own records the
  * owners a block value keeps: its frame and home and its disp frames (nd). */
 void *mrbbc_frame_alloc(long n);
+/* FRAME_REUSE: at the exit of a function whose frame is on the heap (mrbbc_gc_enter_heap), before its record is unlinked: a
+ * frame that no closure took goes to the next heap frame of its size. */
+void mrbbc_frame_done(MrbbcGCFrame *f);
+void mrbbc_blk_promote_iter(MV *blk, const MV *recv, int method);
+void mrbbc_block_rec_nested(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
+                            long nd, int own);
+void mrbbc_blk_rec_drop(MV *reg);
+void mrbbc_kw_direct(const char *table);
+int mrbbc_send_ic_kw(long meta, const MV *self, MV *ret, MV *argv, MV *blk, const char *name, void *cell, const MV *pairs, long k);
 void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp_o, long nd);
 void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max);
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);

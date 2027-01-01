@@ -3421,7 +3421,12 @@ VALUE rb_str_export_to_enc(VALUE str, rb_encoding *enc) { return rb_str_conv_enc
 VALUE rb_str_conv_enc(VALUE str, rb_encoding *from, rb_encoding *to) {
   (void)from;
   if (to == NULL || rb_enc_get_index(str) == to->index) return str;
-  return rb_funcall(str, rb_intern("encode"), 1, rb_utf8_str_new_cstr(to->name));
+  /* (as CRuby: the bytes of an ASCII string, and of any string taken as binary, stay as they are, in a copy that has the
+   * encoding; pg and oj ask this of every US-ASCII string they pass on, and the call of encode by name cost far more) */
+  if (to == rb_ascii8bit_encoding() || rb_enc_str_asciionly_p(str)) return rb_enc_associate(rb_str_dup(str), to);
+  /* (bytes that are not ASCII have no conversion between the runtime's three encodings: CRuby returns the string itself when
+   * the conversion fails) */
+  return str;
 }
 int rb_enc_asciicompat(rb_encoding *enc) {
   (void)enc;
