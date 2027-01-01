@@ -2136,6 +2136,9 @@ def wide_reborrow(expr, place, p, types, locals, params, param_reg, stmts, regi)
   end
   stmts << "(let %#{regi} (ptr unsigned_long) (offset #{addr} 8))"
   stmts << "(let %#{regi + 1} unsigned_long (load unsigned_long %#{regi}))"
+  # The temporary lives for the one statement that copies it out: its loan must not outlive that.
+  stmts << "(decl $\"#{slot}\" val)"
+  ($stmt_temps ||= []) << slot
   stmts << "(store (ptr #{fe}) $\"#{slot}\" #{value})"
   stmts << "(let %#{regi + 2} (ptr unsigned_long) (offset $\"#{slot}\" 8))"
   stmts << "(store unsigned_long %#{regi + 2} %#{regi + 1})"
@@ -5765,11 +5768,18 @@ lower_one = lambda do |fn|
   # object of the call, without a field).
   zst_locals = {}
   zst_slots = {}
+  empty_arrays = {}   # a `[T; 0]` local that has that room => its bytes
   locals.each do |n, t|
     sz, al = type_size_align(t, types)
     if $borrow && (sz == 0 || rust_type_to_pathb(t, types) == "void")
       zst_locals[n] = true
       zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} 1 1)" if types[t.strip]
+      # A borrowed `[T; 0]` is lent as a slice, which the checker models by one element: room for that one.
+      if (elem = t.strip[/\A\[(.*); 0\]\z/, 1])
+        esz, eal = type_size_align(elem, types)
+        zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} #{[esz, 1].max} #{[eal, 1].max})"
+        empty_arrays[n] = [esz, 1].max
+      end
       # (A function item's value is lowered as the function's address.)
       zst_slots[n] = "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} 8 8)" if fn_item?(t)
       next
@@ -6055,6 +6065,7 @@ lower_one = lambda do |fn|
           end
           regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
         end
+        stmts << "(zero-fill #{empty_arrays[place]} $\"#{place}\")" if empty_arrays[place]
         if $borrow
           mir_move_copies(stmts, from, mir_moved_operands(rhs), types, locals, params, drop_inside)
           # The value is complete: the obligations inside the place are owed from here.
@@ -6083,6 +6094,8 @@ lower_one = lambda do |fn|
             stmts.concat(drop_ids.call(bm[1]).select { |id| variant_unit[id] }.map { |id| "(drop-maybe #{id.inspect})" })
           end
         end
+        ($stmt_temps || []).each { |t| stmts << "(scope-end $\"#{t}\")" }
+        $stmt_temps = nil
       elsif ln.start_with?("APPROX")
         stmts << "(approximate #{ln[/\d/]})"
       elsif ln.start_with?("SETFLAG")
