@@ -43,10 +43,13 @@ paths = MrbbcHarness.map(jobs) do |rb, i|
   end
   base = File.join(out, File.basename(rb, '.rb'))
   run.call(*ruby, mrbc, '-o', "#{base}.rite", rb, to: nil)
-  run.call(lower, '--value=8', '--pointer=8', "#{base}.rite", to: "#{base}.ir")
+  # (a program that defines a core method again asks for it in its NAME.flags; the closed world refuses it otherwise)
+  flags_file = rb.sub(/\.rb\z/, '.flags')
+  redef = File.file?(flags_file) ? File.read(flags_file).split.grep('--allow-core-redef') : []
+  run.call(lower, '--value=8', '--pointer=8', *redef, "#{base}.rite", to: "#{base}.ir")
   next ["#{base}.ir"] unless (i % 24).zero? || BYTE_STORES.include?(File.basename(rb, '.rb'))
 
-  run.call(lower, '--value=4', '--pointer=4', '--no-ic', '--sym-ids', "#{base}.rite", to: "#{base}.p4.ir")
+  run.call(lower, '--value=4', '--pointer=4', '--no-ic', '--sym-ids', *redef, "#{base}.rite", to: "#{base}.p4.ir")
   # (the world compares a refusal with CRuby's refusal, so it is caught here)
   run.call(*ruby, File.join(root, 'scripts/pathb-c-emit.rb'), "#{base}.p4.ir", to: "#{base}.p4.c")
   ["#{base}.ir", "#{base}.p4.ir"]

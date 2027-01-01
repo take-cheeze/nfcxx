@@ -191,3 +191,5 @@ struct_wide is CRuby's run (the pinned mruby has no Struct).
 int_short_ways is CRuby's run (the pinned mruby has no clamp).
 ret_fact_builtin is written by hand (Struct.packed is this runtime's; the values are the ones the layout gives).
 attr_site_rest is CRuby's run (kept beside attr_site's).
+
+attr_self_site is CRuby's run (the pinned mruby has no Struct).

@@ -50,7 +50,9 @@ Dir.mktmpdir('mrbbc-discourse-batch6') do |dir|
   end
 
   %w[8 4 16].each do |value|
-    exe = ScriptWorldMrbbcBuild.build(sources: [*sources, entry], output: File.join(dir, "batch6-#{value}"), value: value)
+    # batch6_fixtures.rb has an Enumerable stand-in that defines core methods again (--allow-core-redef)
+    exe = ScriptWorldMrbbcBuild.build(sources: [*sources, entry], output: File.join(dir, "batch6-#{value}"), value: value,
+                                      allow_core_redef: true)
     [nil, '1'].each do |threshold|
       groups.each_with_index do |group, index|
         out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, group)

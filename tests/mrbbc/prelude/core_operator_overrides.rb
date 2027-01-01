@@ -1,4 +1,5 @@
 # operators that a program defines on Time, String, Array, Hash and Range (Active Support's Time#+ of a Duration)
+# allow-core-redef
 class Dur; end
 class Time
   def plus_with_duration(other)

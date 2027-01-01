@@ -1279,6 +1279,7 @@ UB_KIND = { trap: 0, overflow: 1, divzero: 2, shift: 3, bounds: 4, null: 5, unre
 
 # One function body. Statements are emitted into body; registers and slots into allocs.
 class Fn
+  attr_reader :fl_run
   attr_accessor :mod, :name, :ret_ty, :body, :allocs, :inits, :returns_twice, :dead, :regs, :slots, :nslot,
                 :breaks, :conts, :case_labels, :abort_used, :nvla, :sret_buf, :loc, :escaped, :slot_sizes,
                 :sp_safe, :cur_let, :sp_extra, :all_forms
@@ -1310,6 +1311,14 @@ class Fn
     @slot_sizes = {}        # IR slot name -> size in bytes
     @sp_safe = {}           # safe pointers: registers that are in-bounds offsets of a slot, used only for accesses in it
     @cur_let = nil          # the register the (let ...) being emitted assigns
+    # Range facts of doubles (r_cf2i): in a run of statements without a label, a loop or a (set ...) (@fl_run counts the
+    # runs), the registers that are a constant double, the bool registers that compare a double register with one, and the
+    # tests that hold in the then-arms being emitted.
+    @fl_run = 0
+    @fl_next = 0            # the last run's number (a run that an else-arm's goto ends gives way to the one before it)
+    @fl_const = {}          # register -> [run, Float]
+    @fl_cmp = {}            # bool register -> [run, double register, :gt or :lt, Float]
+    @fl_facts = []          # [run, double register, :gt or :lt, Float]
     @sp_extra = []          # [QBE temporary, size]: frame storage that is not a slot (by-value parameters, the C sret buffer)
     @no_escape = false
   end
@@ -1648,6 +1657,60 @@ class Fn
     t = tmp
     emit("#{t} =#{cls} #{MEM_LOAD[cls]} %r#{n}")
     Val.new(t, cls, ty)
+  end
+
+  # Range facts of doubles: see @fl_run. A (let ...) of an exact constant double:
+  def fl_const_let(f)
+    @fl_const["%#{@cur_let}"] = [@fl_run, f] unless @cur_let.nil?
+  end
+
+  # a (let ...) of `a < b` on doubles, one of them such a constant of this run and the other a register
+  def fl_cmp_let(a, b)
+    return if @cur_let.nil? || !reg?(a) || !reg?(b)
+    ca = @fl_const[a]
+    cb = @fl_const[b]
+    if !ca.nil? && ca[0] == @fl_run
+      @fl_cmp["%#{@cur_let}"] = [@fl_run, b, :gt, ca[1]]
+    elsif !cb.nil? && cb[0] == @fl_run
+      @fl_cmp["%#{@cur_let}"] = [@fl_run, a, :lt, cb[1]]
+    end
+  end
+
+  # the then-arm of a test of such a register begins (the fact, or nil) and ends
+  def fl_then(c)
+    f = reg?(c) ? @fl_cmp[c] : nil
+    return nil if f.nil? || f[0] != @fl_run
+    @fl_facts << f
+    f
+  end
+
+  def fl_end(f)
+    return if f.nil?
+    i = @fl_facts.rindex { |g| g.equal?(f) }
+    @fl_facts.delete_at(i) unless i.nil?
+  end
+
+  def fl_new_run
+    @fl_next += 1
+    @fl_run = @fl_next
+  end
+
+  def fl_keep(run, f)
+    @fl_run = run
+    @fl_facts << f
+  end
+
+  # whether the double register d is above -2^63 and below 2^63 here, by the tests of this run that hold
+  def fl_in_long?(d)
+    return false unless reg?(d)
+    lo = false
+    hi = false
+    @fl_facts.each do |f|
+      next if f[0] != @fl_run || f[1] != d
+      lo = true if f[2] == :gt && f[3] >= -9223372036854775808.0
+      hi = true if f[2] == :lt && f[3] <= 9223372036854775808.0
+    end
+    lo && hi
   end
 
   def set_reg(n, v)
@@ -2064,20 +2127,30 @@ def r_divrem(op)
     cls = arith_cls(ty, x)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
-    c = fn.tmp
-    fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
-    fn.trap_if(c, :divzero)
     if int_is_signed(ty)
-      lo = int_range(ty)[0]
-      c2 = fn.tmp
-      c3 = fn.tmp
-      c4 = fn.tmp
-      fn.emit("#{c2} =w ceq#{cls} #{a.t}, #{lo}")
-      fn.emit("#{c3} =w ceq#{cls} #{b.t}, -1")
-      fn.emit("#{c4} =w and #{c2}, #{c3}")
-      fn.trap_if(c4, :div_overflow)
+      # One compare on the way through: b + 1 is above 1 (unsigned) exactly when b is neither 0 nor -1, the only two
+      # divisors a signed division checks more for.
+      rare = fn.newlab
+      ok = fn.newlab
+      n = fn.tmp
+      c = fn.tmp
+      fn.emit("#{n} =#{cls} add #{b.t}, 1")
+      fn.emit("#{c} =w cule#{cls} #{n}, 1")
+      fn.jnz(c, rare, ok)
+      fn.label(rare)
+      z = fn.tmp
+      fn.emit("#{z} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(z, :divzero)
+      o = fn.tmp
+      fn.emit("#{o} =w ceq#{cls} #{a.t}, #{int_range(ty)[0]}")
+      fn.trap_if(o, :div_overflow) # b is -1 here
+      fn.jmp(ok)
+      fn.label(ok)
       qop = op == "div" ? "div" : "rem"
     else
+      c = fn.tmp
+      fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(c, :divzero)
       qop = op == "div" ? "udiv" : "urem"
     end
     t = fn.tmp
@@ -2191,6 +2264,7 @@ def r_cmp(op)
     cls = qcls(ty)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
+    fn.fl_cmp_let(x[2], x[3]) if op == "lt.f" && cls == "d"
     if CMP_INT.key?(op)
       raise Refused, "#{op} on non-integer type" if ty[0] != "int" && ty[0] != "ptr"
       name = CMP_INT[op] + cls
@@ -2283,7 +2357,16 @@ def r_i2f(fn, x)
   if v.t.is_a?(String) && v.t.match?(/\A-?\d{1,9}\z/) && (signed || !v.t.start_with?("-"))
     t = fn.tmp
     fn.emit("#{t} =#{qcls(dst)} copy #{qcls(dst)}_#{v.t}")
+    fn.fl_const_let(v.t.to_i.to_f) if dst[1] == 8
     return Val.new(t, qcls(dst), dst)
+  end
+  # (and so is a larger signed one that a double holds exactly: the bounds of a range test)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{10,19}\z/) && signed && dst[1] == 8 && v.cls == "l" &&
+     v.t.to_i.abs < (1 << 63) && v.t.to_i.to_f.to_i == v.t.to_i
+    t = fn.tmp
+    fn.emit("#{t} =d copy d_#{py_float_repr(v.t.to_i.to_f)}")
+    fn.fl_const_let(v.t.to_i.to_f)
+    return Val.new(t, "d", dst)
   end
   op = { ["w", true] => "swtof", ["l", true] => "sltof", ["w", false] => "uwtof", ["l", false] => "ultof" }[[v.cls, signed]]
   t = fn.tmp
@@ -2316,6 +2399,12 @@ def r_cf2i(fn, x)
   if v.cls == "s"
     d = fn.tmp
     fn.emit("#{d} =d exts #{v.t}")
+  end
+  # the tests around this conversion already keep the double inside a long (fl_in_long?): no trap to test for
+  if v.cls == "d" && dst[1] == 8 && int_is_signed(dst) && fn.fl_in_long?(x[2])
+    t = fn.tmp
+    fn.emit("#{t} =l dtosi #{d}")
+    return fn.narrow(Val.new(t, "l", dst), dst)
   end
   lo, hi = cf2i_bounds(dst)
   c1 = fn.tmp
@@ -2760,6 +2849,7 @@ def s_let(fn, x)
 end
 
 def s_set(fn, x)
+  fn.fl_new_run
   n = x[1].byteslice(1, x[1].bytesize - 1).to_i
   v = fn.opnd(x[2])
   fn.set_reg(n, v)
@@ -3151,12 +3241,17 @@ def s_if(fn, x)
     fn.jnz(c.t, lt, other)
   end
   fn.label(lt)
+  fact = fn.fl_then(x[1])
   fn.stmts(hint.(then_, "likely") || hint.(then_, "unlikely") ? then_.drop(1) : then_)
+  fn.fl_end(fact)
   fn.jmp(lend)
   unless els.nil?
+    run = fn.fl_run
     fn.label(le)
     fn.stmts(hint.(els, "likely") || hint.(els, "unlikely") ? els.drop(1) : els)
     fn.jmp(lend)
+    # `(if c (then) (else ... (goto L)))`: what follows runs only when c holds, in the run the test is in
+    fn.fl_keep(run, fact) if then_.empty? && !fact.nil? && head_of(els[-1]) == "goto"
   end
   fn.label(lend)
 end
@@ -3178,6 +3273,7 @@ def s_loop(fn, x)
   head = fn.newlab
   lstep = fn.newlab
   lexit = fn.newlab
+  fn.fl_new_run
   fn.label(head)
   fn.breaks << lexit  # a do-while test in step may break too, so the target covers body and step
   fn.conts << lstep
@@ -3306,6 +3402,7 @@ def s_goto(fn, x)
 end
 
 def s_label(fn, x)
+  fn.fl_new_run
   fn.label(fn.lab_for(pstr(x[1])))
 end
 

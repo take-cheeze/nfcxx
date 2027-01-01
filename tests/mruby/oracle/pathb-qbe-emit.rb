@@ -6,7 +6,10 @@
 # register or of an array length accepts only what Python's int() accepts (the production script is lenient); a
 # decimal with a leading zero, which int(x, 0) refuses, is an error here. One later change is ported here from the
 # production script, so both differ from the original alike: a switch of more than SWITCH_LINEAR_MAX cases dispatches
-# by binary search on the case values (the original compares them one by one).
+# by binary search on the case values (the original compares them one by one). So is a second: i2f of an integer
+# constant that the float holds exactly is a copy of that float (the original converts at run time). The production
+# script's range facts of doubles (a cf2i whose operand the tests around it keep inside a long has no trap test) are
+# not here: no IR of the comparison has that shape.
 #
 # Path B stage 3: emit QBE IL from the nfcxx mid-level IR text (docs/notes/pathb-stage2.md, sections 6 and 7).
 #
@@ -1908,20 +1911,30 @@ def r_divrem(op)
     cls = arith_cls(ty, x)
     a = fn.opnd(x[2], cls)
     b = fn.opnd(x[3], cls)
-    c = fn.tmp
-    fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
-    fn.trap_if(c, :divzero)
     if int_is_signed(ty)
-      lo = int_range(ty)[0]
-      c2 = fn.tmp
-      c3 = fn.tmp
-      c4 = fn.tmp
-      fn.emit("#{c2} =w ceq#{cls} #{a.t}, #{lo}")
-      fn.emit("#{c3} =w ceq#{cls} #{b.t}, -1")
-      fn.emit("#{c4} =w and #{c2}, #{c3}")
-      fn.trap_if(c4, :div_overflow)
+      # One compare on the way through: b + 1 is above 1 (unsigned) exactly when b is neither 0 nor -1, the only two
+      # divisors a signed division checks more for.
+      rare = fn.newlab
+      ok = fn.newlab
+      n = fn.tmp
+      c = fn.tmp
+      fn.emit("#{n} =#{cls} add #{b.t}, 1")
+      fn.emit("#{c} =w cule#{cls} #{n}, 1")
+      fn.jnz(c, rare, ok)
+      fn.label(rare)
+      z = fn.tmp
+      fn.emit("#{z} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(z, :divzero)
+      o = fn.tmp
+      fn.emit("#{o} =w ceq#{cls} #{a.t}, #{int_range(ty)[0]}")
+      fn.trap_if(o, :div_overflow) # b is -1 here
+      fn.jmp(ok)
+      fn.label(ok)
       qop = op == "div" ? "div" : "rem"
     else
+      c = fn.tmp
+      fn.emit("#{c} =w ceq#{cls} #{b.t}, 0")
+      fn.trap_if(c, :divzero)
       qop = op == "div" ? "udiv" : "urem"
     end
     t = fn.tmp
@@ -2112,6 +2125,18 @@ def r_i2f(fn, x)
   src = v.ty
   raise Refused, "i2f from #{tyrepr(src)}" if src.nil? || src[0] != "int"
   signed = int_is_signed(src) && !src[3]
+  # (ported from the production script: a constant that the float holds exactly is that float, with no conversion at run time)
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{1,9}\z/) && (signed || !v.t.start_with?("-"))
+    t = fn.tmp
+    fn.emit("#{t} =#{qcls(dst)} copy #{qcls(dst)}_#{v.t}")
+    return Val.new(t, qcls(dst), dst)
+  end
+  if v.t.is_a?(String) && v.t.match?(/\A-?\d{10,19}\z/) && signed && dst[1] == 8 && v.cls == "l" &&
+     v.t.to_i.abs < (1 << 63) && v.t.to_i.to_f.to_i == v.t.to_i
+    t = fn.tmp
+    fn.emit("#{t} =d copy d_#{py_float_repr(v.t.to_i.to_f)}")
+    return Val.new(t, "d", dst)
+  end
   op = { ["w", true] => "swtof", ["l", true] => "sltof", ["w", false] => "uwtof", ["l", false] => "ultof" }[[v.cls, signed]]
   t = fn.tmp
   fn.emit("#{t} =#{qcls(dst)} #{op} #{v.t}")

@@ -397,6 +397,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     }
     Region *here = region_at(in.pc);
     Ctx &c = here != nullptr ? *here->ctx : oc;
+    // (ITER_RANGE_TEMP: the site after a RANGE that began its loop took the answer)
+    if (c.range_temp_argc.count(in.pc) != 0) throw std::runtime_error("internal: a Range that was not made has no loop");
     // (PACKED_ELEM: the read must take the record at once, in the same function: R[a] holds the array until it does)
     if (c.elem_pc != SIZE_MAX ? in.pc != c.elem_pc : oc.elem_pc != SIZE_MAX)
       throw Refused("refused: internal: a packed record's read was not lowered as one");
@@ -702,6 +704,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     // Call facts run second: recv_direct binds the one method with no lookup, and facts only narrow a candidate set.
     if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
+    Unboxed fround_keep;  // (FLT_ROUND: abs's result, when its reader takes it unboxed)
     if (const auto u = unboxed.find(x[0]); u != unboxed.end() && in.pc != pend_leave) {
       if (const int code = fconv_code(sh, irep, in); code >= 0) {  // (FLT_CONV)
         fnew_done = done_label(c);
@@ -725,6 +728,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         c.line("(eval (call void &\"mrbbc_flt_send0\" " + c.reg(x[0]) + " " + u->second.d + " (const int " + num(code) +
                "))) (goto " + fnew_done + ")))");
+        unboxed.erase(u);
+      } else if (const int rk = fround_kind(sh, irep, in); rk != 0) {  // (FLT_ROUND)
+        fnew_done = done_label(c);
+        if (rk == 1 && float_unbox(idx)) {
+          fround_keep = Unboxed{c.fresh(), c.fresh()};
+          c.line("(let " + fround_keep.d + " double (i2f double (const " + wty() + " 0)))");
+          c.line("(let " + fround_keep.flag + " bool (const bool 0))");
+        }
+        const Unboxed from = u->second;
+        emit_fround(c, rk, x[0], from, fround_keep.d.empty() ? nullptr : &fround_keep, fnew_done);
         unboxed.erase(u);
       }
     }
@@ -1507,8 +1520,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(let " + none + " bool (eq int " + got + " (const int 0)))");
           c.line("(if " + none + " (then");
         }
+        // ITER_RANGE_TEMP: the loop of the each two instructions on begins here, from the bounds; bounds it does not take
+        // (not two Integers, or too many values) make the Range for that site's other path
+        std::string temp_no;
+        if (idx + 2 < insns.size()) {
+          const auto ts = iter_sites.find(insns[idx + 2].pc);
+          if (ts != iter_sites.end() && ts->second.range_temp && !sliced) {
+            const std::string slot = "it" + std::to_string(ts->second.block_pc), argc = c.fresh();
+            temp_no = c.fresh();
+            c.line("(let " + argc + " long (call long &\"mrbbc_it_begin_range\" $\"" + slot + "\" " + c.reg(x[0]) + " " +
+                   c.reg(x[0] + 1) + " " + c.reg(0) + " (const int " + num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
+            c.line("(let " + temp_no + " bool (eq long " + argc + " (const long 0)))");
+            c.range_temp_argc[insns[idx + 2].pc + insns[idx + 2].len] = argc;
+            c.line("(if " + temp_no + " (then");
+          }
+        }
         c.line("(eval (call void &\"mrbbc_range_new\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
                " (const int " + num(in.op == mrb::OP_RANGE_EXC ? 1 : 0) + ")))");
+        if (!temp_no.empty()) c.line("))");
         if (sliced) c.line("))");
         break;
       }
@@ -1592,8 +1621,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::string &mname = fuse.name;
           sh.shadow.insert(mname);
           if (mname == "min" || mname == "max") {
+            std::string mm_done;
+            if (n == 2 && num_short()) {
+              mm_done = done_label(c);
+              emit_minmax_short(c, c.reg(x[0]), c.reg(src), c.reg(src + 1), mname == "max", mm_done);
+            }
             c.line("(eval (call void &\"mrbbc_vals_minmax\" " + c.reg(x[0]) + " " + c.reg(src) + " (const long " + num(n) +
                    ") (const int " + num(mname == "max" ? 1 : 0) + ")))");
+            if (!mm_done.empty()) c.line("(label " + mm_done + ")");
           } else if (mname == "sum") {
             c.line("(eval (call void &\"mrbbc_vals_sum\" " + c.reg(x[0]) + " " + c.reg(src) + " (const long " + num(n) + ")))");
           } else if (mname == "first" || mname == "last") {
@@ -3757,6 +3792,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::string id = c.fresh();
           const std::string blk =
               in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
+          std::string attr_self_done;  // (ATTR_SELF_SITE: the label the cell's read goes to, behind the call's code)
           if (direct_m >= 0) {
             // (the proof of direct_static_target: the method is the one this name is, so the branches test a constant)
             c.line("(let " + id + " int (const int " + num(direct_m) + "))");
@@ -3771,6 +3807,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             }
           } else {
             const std::string ic = send_ic(sh), sym = sym_ns_arg(sh, name);  // (in this order: EVAL_ORDER)
+            // ATTR_SELF_SITE: a call on self of no argument that may be a reader's has ATTR_SITE's cell and read before its
+            // lookup, as a send with a receiver has (lower_send): the lookup's own cache is of one object, so a method that
+            // runs on many objects (a Struct's own method reading its members) looked the reader up at every call. The cell
+            // learns a public reader of a plain object of the class (mrbbc_attr_site_learn), which a call on self finds too.
+            // Only SSEND0: a destructured SSEND (mret_site) reads its spread flag after the call, which the cell's read jumps over.
+            if (g_attr_self_site && in.op == mrb::OP_SSEND0 && (kind == Kind::Method || kind == Kind::Block) && c.attr_cell.empty() &&
+                ca.argv == c.reg(x[0]) && attr_site_wanted(sh, name, 0, 0, false, SendMode::kDirect)) {
+              attr_self_done = done_label(c);
+              c.attr_cell = attr_site_cell(sh);
+              c.attr_sendic = ic;
+              emit_attr_site(c, c.attr_cell, c.reg(x[0]), attr_self_done, c.fret_acc && c.fret_name == name && flt_inline());
+            }
             emit_find_ic(c, id, c.reg(0), sym, ca.argc, ca.kw, ic, 0);
           }
           // the values of a multi_ret method destructured right after (mret_site): spread tells whether the method gave
@@ -3785,12 +3833,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           esc_send_hook(c, id, name, x[0], n);
           stk_send_hook(c, id, name, x[0], n, ca.argv);
           c.fe_defer = nv == 0 && in.op != mrb::OP_SSENDB;  // (FAST_ENTRY: its results go behind the test below)
+          c.fe_recv_self = true;  // (FE_SELF_SITE: the vector's receiver is R(0), emit_call_args above)
           const bool shared_handled =
               emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, nv != 0 ? &mret_ids : nullptr,
                                    spread, vtaken ? &vcall->second : nullptr);
+          c.fe_recv_self = false;
           c.fe_defer = false;
+          if (!attr_self_done.empty()) c.attr_cell.clear();
           // a module: self's method of the name may be another module's (a subclass's override defined later)
           if (g_module_mode && !shared_handled) emit_native_call(c, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw, k);
+          // (the value the cell's read gave is a value as the call's: what destructures or tests it comes after)
+          if (!attr_self_done.empty()) c.line("(label " + attr_self_done + ")");
           if (nv != 0) {
             emit_unwind_check(c);
             c.line("(if " + spread + " (then) (else (eval (call void &\"mrbbc_aref_spread\" " + c.reg(x[0]) + " (const long " +
@@ -4968,6 +5021,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     if (!lit_skip) definition_hook_calls(c, sh, irep, insns, idx);
     if (!fnew_done.empty()) c.line("(label " + fnew_done + ")");
+    if (!fround_keep.d.empty()) unboxed[x[0]] = fround_keep;
     emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
     spec_farg_fallback(c, vmark);  // and unboxed arguments no branch took (Float arguments passed unboxed)
     pblk_fallback(c, vmark);  // and a site's call (pblk_sites)
@@ -5435,6 +5489,33 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             for (const mrb::Insn &q : e->insns) {
               if (q.op != mrb::OP_GETIV && q.op != mrb::OP_SETIV) continue;
               need = std::max(need, ivar_family_slot(self_cls->second, sym_at(*e->body, q.args[1], q.pc)) + 1);
+            }
+          }
+        }
+      }
+      // FE_SELF_SITE: and those of the small methods whose fast code its calls on self may have in place (fe_inline), which
+      // then count no slots themselves. Only a body that has a guard anyway: a slot every layout of the family has.
+      if (need > 0 && g_fe_self_site && g_fast_entry && g_fe_inline_on && g_fe_calls) {
+        for (const mrb::Insn &in : insns) {
+          if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) continue;
+          const auto named = sh.methods_named.find(sym_at(irep, in.args[1], in.pc));
+          if (named == sh.methods_named.end()) continue;
+          for (const int m : named->second) {
+            if (m < g_method_base || static_cast<std::size_t>(m - g_method_base) >= sh.methods.size()) continue;
+            const mrb::Irep *callee = method_body(sh, m);
+            if (callee == nullptr || sh.pruned.count(callee) != 0 || sh.instance_defs.count(callee) == 0 ||
+                g_ivar_self.count(callee) == 0)
+              continue;
+            std::vector<mrb::Insn> qs;
+            try {
+              qs = decode_lowered(*callee);
+            } catch (const std::exception &) {
+              continue;
+            }
+            if (static_cast<int>(qs.size()) > kFeInlineInsns) continue;
+            for (const mrb::Insn &q : qs) {
+              if (q.op != mrb::OP_GETIV && q.op != mrb::OP_SETIV) continue;
+              need = std::max(need, ivar_family_slot(self_cls->second, sym_at(*callee, q.args[1], q.pc)) + 1);
             }
           }
         }
@@ -6909,6 +6990,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         return j;  // (Float items of Arrays)
       } else if (!ops_only && a == R && in.pc != pend_leave && fconv_code(sh, irep, in) >= 0) {
         return j;  // (FLT_CONV: the send writes R too)
+      } else if (!ops_only && a == R && in.pc != pend_leave && fround_kind(sh, irep, in) != 0) {
+        return j;  // (FLT_ROUND: the send writes R too)
       } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
         return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
       } else if (!ops_only && in.op == mrb::OP_SETUPVAR && a == R && kind == Kind::Block &&

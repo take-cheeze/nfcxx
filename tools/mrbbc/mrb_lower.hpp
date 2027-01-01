@@ -146,6 +146,9 @@ struct LowerOptions {
   // Give a small innermost loop that indexes Arrays an unboxed body (mrb_lower_plans.hpp's ver_kernel_plan). --no-ver-kernel
   // leaves such a loop as it is.
   bool ver_kernel = true;
+  // Let an unboxed loop body test once, before the loop, what its counter's range proves (mrb_lower_plans.hpp's vk_hoist_plan).
+  // --no-ver-hoist
+  bool ver_hoist = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
   // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines
@@ -170,6 +173,7 @@ struct LowerOptions {
   // default; --no-type-flow disables it.
   bool type_flow = true;
   bool array_elems = true;  // ARRAY_ELEMS: what the Arrays of each literal hold (--no-array-elems turns it off)
+  bool struct_flow = true;  // STRUCT_FLOW: the members of Struct classes have kinds (--no-struct-flow turns it off)
   // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method starts with a copy of its body on the argument
   // words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
   bool fast_entry = true;
@@ -195,9 +199,17 @@ struct LowerOptions {
   // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline
   // for the common receivers (an Array, String or Hash, or a small Integer); any other receiver calls the runtime.
   bool no_isa_inline = false;
+  // ITER_RANGE_STEP off (--no-iter-range-step): the step of each's loop over a Range is always the runtime's (mrbbc_it_each).
+  bool no_iter_range_step = false;
+  // ITER_RANGE_TEMP off (--no-iter-range-temp): the Range of `(a..b).each { }` is always made
+  bool no_iter_range_temp = false;
   // CORE_CONSTS off (--no-core-consts): only --closed-native's names are read once at the start. On, with closed constants,
   // the core classes and modules that every program starts with are among them unless the program assigns the name.
   bool no_core_consts = false;
+  // CONST_NARROW off (--no-const-narrow): one call of const_get, const_set or remove_const leaves the whole program without
+  // closed constants and constant slots. On, const_get changes nothing, and const_set or remove_const of a literal name keeps
+  // only the constants of that name (and the ones read through them) as lookups.
+  bool no_const_narrow = false;
   // CORE_FIRST off (--no-core-first): a send of a name the program defines always looks the method up first. On, in a
   // closed program whose definitions of the name cannot be on a core value's chain, an Array, String, Hash or closure
   // receiver of size, length, empty?, first, last, include?, key?, push, clear, getbyte, << or call (a small Integer of <<)
@@ -213,8 +225,26 @@ struct LowerOptions {
   // where the name has that one definition and is no builtin's, a call from a method or a method's block is direct.
   bool no_top_direct = false;
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  // FE_SELF_SITE off (--no-fe-self-site): a method's fast code in place at a call on self (FE_INLINE) tests the class and the
+  // slot count of its receiver again, as at any other call, though the body's IVAR_DIRECT guard has tested that object
+  bool no_fe_self_site = false;
+  // ATTR_SELF_SITE off (--no-attr-self-site): a call on self of no argument whose name the program has a reader for has
+  // no ATTR_SITE cell: it looks the method up (its inline cache is of one receiver object, not of a class)
+  bool no_attr_self_site = false;
   // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
   bool no_attr_site = false;
+  // CORE_REDEF: a program that defines again a method the core already has (a def or an alias of a core method's name in the
+  // body of a reopened core class or module) is refused; --allow-core-redef lowers it. Module mode never refuses it (the
+  // modules of an open world are not the whole program).
+  bool allow_core_redef = false;
+  // NUM_SHORT off (--no-num-short): to_i and a two-item literal min/max always call the runtime
+  bool no_num_short = false;
+  // FLT_ROUND off (--no-flt-round): abs, ceil and floor of an unboxed Float box it and send
+  bool no_flt_round = false;
+  // CORE_RESULTS off (--no-flow-core-results): a send only core answers, and a comparison, have no kind in type flow
+  bool no_flow_core_results = false;
+  // UNPACK_KINDS off (--no-unpack-kinds): what a multiple assignment reads from an Array (AREF) has no kind in type flow
+  bool no_unpack_kinds = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while

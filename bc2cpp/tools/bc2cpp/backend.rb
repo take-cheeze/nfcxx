@@ -154,12 +154,34 @@ module Bc2cppBackend
     lower_args << '--no-flt-inline' if ENV['BC2CPP_MRBBC_NO_FLT_INLINE'] == '1'
     # BC2CPP_MRBBC_NO_VER_KERNEL=1: the lowerer's --no-ver-kernel (no unboxed loop bodies)
     lower_args << '--no-ver-kernel' if ENV['BC2CPP_MRBBC_NO_VER_KERNEL'] == '1'
+    # BC2CPP_MRBBC_NO_VER_HOIST=1: the lowerer's --no-ver-hoist (an unboxed loop body tests each index and sum where it is used)
+    lower_args << '--no-ver-hoist' if ENV['BC2CPP_MRBBC_NO_VER_HOIST'] == '1'
+    # BC2CPP_MRBBC_NO_ITER_RANGE_STEP=1: the lowerer's --no-iter-range-step (each's Range step is always the runtime's)
+    lower_args << '--no-iter-range-step' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_STEP'] == '1'
+    # BC2CPP_MRBBC_NO_ITER_RANGE_TEMP=1: the lowerer's --no-iter-range-temp (the Range of `(a..b).each { }` is always made)
+    lower_args << '--no-iter-range-temp' if ENV['BC2CPP_MRBBC_NO_ITER_RANGE_TEMP'] == '1'
+    # BC2CPP_MRBBC_NO_NUM_SHORT=1: the lowerer's --no-num-short (to_i and a two-item literal min/max always call the runtime)
+    lower_args << '--no-num-short' if ENV['BC2CPP_MRBBC_NO_NUM_SHORT'] == '1'
+    # BC2CPP_MRBBC_NO_FLT_ROUND=1: the lowerer's --no-flt-round (abs, ceil and floor of an unboxed Float box it and send)
+    lower_args << '--no-flt-round' if ENV['BC2CPP_MRBBC_NO_FLT_ROUND'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS=1: the lowerer's --no-flow-core-results (no kinds for comparisons and core-only sends)
+    lower_args << '--no-flow-core-results' if ENV['BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS'] == '1'
+    # BC2CPP_MRBBC_NO_STRUCT_FLOW=1: the lowerer's --no-struct-flow (the members of Struct classes have no kinds)
+    lower_args << '--no-struct-flow' if ENV['BC2CPP_MRBBC_NO_STRUCT_FLOW'] == '1'
+    # BC2CPP_MRBBC_NO_UNPACK_KINDS=1: the lowerer's --no-unpack-kinds (no kinds for what a multiple assignment reads)
+    lower_args << '--no-unpack-kinds' if ENV['BC2CPP_MRBBC_NO_UNPACK_KINDS'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
     lower_args.concat(ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" })
     # BC2CPP_MRBBC_UNUSED_GEMS=1: the gems the program cannot name are taken out too (the lowerer's --without-unused-gems)
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
     # BC2CPP_MRBBC_NO_CONST_FINAL=1: the program may reassign and remove constants (the lowerer's --no-const-final)
     lower_args << '--no-const-final' if ENV['BC2CPP_MRBBC_NO_CONST_FINAL'] == '1'
+    # BC2CPP_MRBBC_ALLOW_CORE_REDEF=1: a program that defines a core class's method again is lowered, not refused (the
+    # lowerer's --allow-core-redef)
+    lower_args << '--allow-core-redef' if ENV['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] == '1'
+    # BC2CPP_MRBBC_NO_CONST_NARROW=1: the lowerer's --no-const-narrow (one const_get, const_set or remove_const switches every
+    # closed constant off)
+    lower_args << '--no-const-narrow' if ENV['BC2CPP_MRBBC_NO_CONST_NARROW'] == '1'
     # BC2CPP_MRBBC_CLOSED_NATIVE=FILE: core constants, one per line, that the program reads once at its start (the lowerer's
     # --closed-native)
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s

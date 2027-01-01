@@ -1612,16 +1612,20 @@ enum {
   MRBBC_IT_SELECT = 6, MRBBC_IT_REJECT = 7, MRBBC_IT_INJECT_INIT = 8, MRBBC_IT_INJECT = 9, MRBBC_IT_SUM = 10, MRBBC_IT_COUNT = 11,
   MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
   MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
-  MRBBC_IT_EACH_INDEX = 22,
+  MRBBC_IT_EACH_INDEX = 22, MRBBC_IT_REVERSE_EACH = 23, /* (an Array's only) */
   MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10,
   MRBBC_IT_GUARD = 2048 /* (mrbbc_it_begin) the program may define the name on the receiver's class: look first */
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
+/* ITER_RANGE_TEMP: mrbbc_it_begin of each for the Range first..last (exclude: first...last) that is not made; 0 for bounds
+ * that Range's loop is not the site's for (the caller then makes the Range and takes the other path) */
+long mrbbc_it_begin_range(MV *st, const MV *first, const MV *last, const MV *self, int exclude);
 typedef void (*MrbbcItBlock)(MV *ret, MV *argv, long argc, MV *frame, MV *home, MV *disp);
 int mrbbc_it_run(MV *st, MV *dst, long desc, MrbbcItBlock fn, MV *frame, const MV *self, MV *home);
 int mrbbc_it_ary(MV *st);
 int mrbbc_it_next(MV *st);
 int mrbbc_it_each(MV *st);
+int mrbbc_it_rev(MV *st);
 int mrbbc_it_int(MV *st, int kind);
 void mrbbc_it_push(MV *st);
 int mrbbc_it_post(MV *st);
