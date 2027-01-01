@@ -121,12 +121,48 @@ CallShape call_shape(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   return cs;
 }
 
-// The call at insns[i] that may change or read a constant by name, "" for another (a literal send of one is that call)
-std::string const_rebind(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
-  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get"};
+// The call at insns[i] that leaves the program without closed constants and constant slots, "" for any other (a literal send
+// of one is that call). CONST_NARROW (--no-const-narrow turns it off): const_get only reads the constant tables, which every
+// definition still fills (what it can run, an autoload or a const_missing of the program's, is its own reason), and const_set
+// or remove_const of a literal name changes the constants of that name alone, which go to `names` (const_dynamic). A name
+// no literal gives (a computed one, a splat, keywords) still switches them all off. A Method, an alias, a Symbol's to_proc or
+// a computed send of either is refused by the runtime (static_dyn_check, mrbbc_method_new).
+std::string const_rebind(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                         std::set<std::string> *names = nullptr) {
   if (!is_send(insns[i].op)) return std::string();
-  const std::string name = call_shape(irep, insns, i).name;
-  return banned.count(name) != 0 ? name : std::string();
+  const CallShape cs = call_shape(irep, insns, i);
+  if (cs.name == "const_missing" || cs.name == "autoload") return cs.name;
+  if (cs.name == "const_get") return g_const_narrow ? std::string() : cs.name;
+  if (cs.name != "const_set" && cs.name != "remove_const") return std::string();
+  std::string lit;
+  if (!g_const_narrow || cs.k != 0 || cs.n < 1 || cs.n == 15 || !literal_name(irep, insns, i, cs.base + 1, lit)) return cs.name;
+  if (names != nullptr) names->insert(lit);
+  return std::string();
+}
+
+// CONST_NARROW: whether a const_set or remove_const of the program names the constant `def` (a full name, perhaps with a
+// "\x01native:" or "\x01host:" mark) or a class or module it is read through, so that its reads stay lookups.
+bool const_dynamic(const Shared &sh, const std::string &def) {
+  if (sh.dyn_consts.empty()) return false;
+  std::size_t at = def.empty() || def[0] != '\x01' ? 0 : def.find(':') + 1;
+  while (at <= def.size()) {
+    std::size_t sep = def.find("::", at);
+    if (sep == std::string::npos) sep = def.size();
+    if (sh.dyn_consts.count(def.substr(at, sep - at)) != 0) return true;
+    at = sep + 2;
+  }
+  return false;
+}
+
+// CONST_NARROW: the names, from every body of the program
+void const_names_prepare(Shared &sh, const mrb::Irep &root) {
+  sh.dyn_consts.clear();
+  std::vector<const mrb::Irep *> todo{&root};
+  for (std::size_t q = 0; q < todo.size(); ++q) {
+    const std::vector<mrb::Insn> &insns = decode_lowered(*todo[q]);
+    for (std::size_t i = 0; i < insns.size(); ++i) const_rebind(*todo[q], insns, i, &sh.dyn_consts);
+    for (const mrb::Irep &child : todo[q]->reps) todo.push_back(&child);
+  }
 }
 
 // Whether a program has the name, as a symbol or a string.
@@ -3459,6 +3495,7 @@ int cslot_make(Shared &sh, const std::string &def) {
   const auto it = sh.cslot_id.find(def);
   if (it != sh.cslot_id.end()) return it->second;
   if (!g_static_const_only.empty() && g_static_const_only.count(def) == 0) return -1;
+  if (const_dynamic(sh, def)) return -1;
   const int id = static_cast<int>(sh.cslot_id.size());
   if (id > 0xfffe) return -1;  // (a lit run's op holds 16 bits)
   sh.cslot_id[def] = id;
@@ -3528,8 +3565,15 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
 // read in a method or a block is assumed to run after the load). What cannot be shown stays a lookup.
 bool loadi_value(const mrb::Insn &in, long long &v);
 
+const char *const kDynConstWhy = "stays a lookup: named by a const_set or remove_const";
+
 ClosedRes closed_for_def(Shared &sh, const mrb::Irep &irep, std::size_t pc, const std::string &def) {
   ClosedRes r;
+  const auto native = def.compare(0, 8, "\x01native:") == 0 ? g_closed_native.find(def.substr(8)) : g_closed_native.end();
+  if (const_dynamic(sh, def) || (native != g_closed_native.end() && const_dynamic(sh, native->second))) {
+    r.why = kDynConstWhy;
+    return r;
+  }
   if (def[0] == '\x01') {
     auto g = sh.cslot_id.find(def);
     if (g == sh.cslot_id.end()) g = sh.cslot_id.emplace(def, static_cast<int>(sh.cslot_id.size())).first;
@@ -3576,6 +3620,11 @@ ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
   const CRes r = const_resolve(sh, irep, name);
   std::string def;
   ClosedRes none;
+  // (a constant const_set adds may come before the one the program's text gives, for a read of any scope)
+  if (sh.dyn_consts.count(name) != 0) {
+    none.why = kDynConstWhy;
+    return none;
+  }
   switch (r.kind) {
     case CKind::Lexical: def = r.def; break;
     case CKind::Top:
@@ -3751,7 +3800,7 @@ ClassTest class_test(const Shared &sh, const mrb::Irep &irep, const std::vector<
   for (std::size_t j = i + 1; j <= idx; ++j)
     if (landing.count(insns[j].pc) != 0) return t;
   const std::string def = class_read_def(sh, irep, insns, landing, i, cores);
-  if (def.empty()) return t;
+  if (def.empty() || const_dynamic(sh, def)) return t;
   if (def[0] == '\x01') t.kind = cores.at(def.substr(def.find(':') + 1));
   else if (class_apart(sh, irep, insns[i].pc, def)) t.kind = kClassApart;
   else return t;
@@ -3790,7 +3839,8 @@ bool const_string_reg(const Shared &sh, const mrb::Irep &irep, const std::vector
   const auto lit = sh.const_strings.find(name);
   if (lit == sh.const_strings.end()) return false;
   const CRes r = const_resolve(sh, irep, name);
-  if ((r.kind != CKind::Lexical && r.kind != CKind::Top) || sh.def_nonclass.count(r.def) == 0) return false;
+  if ((r.kind != CKind::Lexical && r.kind != CKind::Top) || sh.def_nonclass.count(r.def) == 0 || const_dynamic(sh, r.def))
+    return false;
   out = lit->second;
   return true;
 }
@@ -3894,7 +3944,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
       const std::string tail = std::string("::") + name;
       for (const std::string &full : sh.def_nonclass)
         assigned = assigned || full == name || (full.size() > tail.size() && full.compare(full.size() - tail.size(), tail.size(), tail) == 0);
-      if (!assigned && g_closed_native.emplace(name, name).second) g_core_const_names.insert(name);
+      if (!assigned && !const_dynamic(sh, name) && g_closed_native.emplace(name, name).second) g_core_const_names.insert(name);
     }
   }
   // the program's superclasses and includes by the constants they name
@@ -3906,7 +3956,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
       if (r.kind == CKind::Lexical || r.kind == CKind::Top) got = r.def;
       else if (r.kind == CKind::Native) got = name;
       // a constant the program assigns holds whatever the assignment gave it (a module under another name): not known
-      if (sh.def_nonclass.count(got) != 0) return "?";
+      if (sh.def_nonclass.count(got) != 0 || const_dynamic(sh, got) || sh.dyn_consts.count(name) != 0) return "?";
       return got;
     };
     for (const Shared::ClassDecl &cd : sh.class_decls) {
@@ -4005,7 +4055,8 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     const std::size_t cut = full.rfind("::");
     const std::string last = cut == std::string::npos ? full : full.substr(cut + 2);
     const auto names = sh.const_defs.find(last);
-    if (names != sh.const_defs.end() && names->second.count("?") != 0) d.why = "the name is also defined at an unknown place";
+    if (const_dynamic(sh, full)) d.why = "named by a const_set or remove_const";
+    else if (names != sh.const_defs.end() && names->second.count("?") != 0) d.why = "the name is also defined at an unknown place";
     else if (st.sites != sh.def_count[full]) d.why = "defined in a block or a body that does not run once";
     else if (st.classes != 0 && st.sets != 0) d.why = "defined by a class and by an assignment";
     else if (st.classes != 0 && st.uncond != 0) d.eligible = true;
@@ -4035,6 +4086,12 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   }
 }
 void static_const_prepare_hook(Shared &sh, const mrb::Irep &root) {
+  const_names_prepare(sh, root);
+  if (!sh.dyn_consts.empty()) {
+    std::string names;
+    for (const std::string &name : sh.dyn_consts) names += " " + name;
+    std::fprintf(stderr, "closed_consts: lookups for the names a const_set or remove_const gives:%s\n", names.c_str());
+  }
   static_const_prepare(sh, root);
   closed_const_prepare(sh, root);
 }

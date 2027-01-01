@@ -2594,7 +2594,7 @@ bool rom_consts_stable(Shared &sh) {
   }
   if (ok) {
     for (const auto &[site, full] : sh.def_site)
-      if (full != "?" && sh.def_nonclass.count(full) != 0 && sh.def_count[full] == 1) sh.rom_def_at[full] = site;
+      if (full != "?" && sh.def_nonclass.count(full) != 0 && sh.def_count[full] == 1 && !const_dynamic(sh, full)) sh.rom_def_at[full] = site;
   }
   sh.rom_consts_ok = ok ? 1 : 0;
   return ok;

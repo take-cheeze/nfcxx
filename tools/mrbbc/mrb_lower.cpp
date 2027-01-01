@@ -744,7 +744,8 @@ struct Shared {
   std::map<std::string, int> def_count;
   bool private_constants = false;  // the program calls private_constant: an A::B read must check it
   bool include_calls = false;      // direct_static_prepare: the program calls include (a module may join a core class's chain)
-  bool closed_world_consts = false;  // closed_const_prepare ran to its end: no const_set, remove_const, const_get, autoload or eval
+  bool closed_world_consts = false;  // closed_const_prepare ran to its end: no autoload, no const_set or remove_const of a computed name
+  std::set<std::string> dyn_consts;  // CONST_NARROW: the names a literal const_set or remove_const gives (const_dynamic)
   std::set<std::string> def_nonclass;  // the constants a SETCONST defines (a CLASS or MODULE only gives a name one class)
   // closed_const_prepare: what each constant the program defines turns into at its reads (an immediate, or a global the definition
   // writes once), by full name; the order the load-time code runs its instructions in
@@ -1414,6 +1415,7 @@ bool g_no_flt_inline = false;
 bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
 bool g_iter_range_step = true;  // ITER_RANGE_STEP (iter_range_step)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
+bool g_const_narrow = true;  // CONST_NARROW (const_rebind)
 bool g_core_first = true;   // CORE_FIRST (core_first_send)
 bool g_no_core_natives = false;               // LowerOptions::no_core_natives
 std::set<std::string> g_core_first_natives;  // the names CORE_FIRST answered that a native has too
@@ -7420,6 +7422,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_iter_range_step = !options.no_iter_range_step;
   g_iter_range_temp = !options.no_iter_range_temp;
   g_core_consts = !options.no_core_consts;
+  g_const_narrow = !options.no_const_narrow;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
   g_no_core_natives = options.no_core_natives;
@@ -7604,6 +7607,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_iter_range_step = !options.no_iter_range_step;
   g_iter_range_temp = !options.no_iter_range_temp;
   g_core_consts = !options.no_core_consts;
+  g_const_narrow = !options.no_const_narrow;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
   g_no_core_natives = options.no_core_natives;
@@ -8762,6 +8766,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_iter_range_step = !options.no_iter_range_step;
   g_iter_range_temp = !options.no_iter_range_temp;
   g_core_consts = !options.no_core_consts;
+  g_const_narrow = !options.no_const_narrow;
   g_core_first = !options.no_core_first;
   g_case_guard = !options.no_case_guard;
   g_no_core_natives = options.no_core_natives;

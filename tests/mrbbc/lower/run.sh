@@ -1519,7 +1519,7 @@ done
 # ISA_INLINE (class_test): x.is_a?(C) and C === x are in place for a core class, reopened or not, and for a class that stands apart
 # from the core ones, a Struct.new's and one read as A::B included. They stay the runtime's for a subclass of a core class, a name
 # also assigned, a superclass that is another expression, a Struct.new whose block breaks or that is one of two choices, a Struct
-# of the program's own, a program that sets constants by name, --module and --no-isa-inline (isa_program_class.rb and class_test*.rb
+# of the program's own, a program that sets that constant (or one of a computed name) by name, --module and --no-isa-inline (isa_program_class.rb and class_test*.rb
 # run such programs).
 if [ "$VALUE" = "$POINTER" ] && [ "$VALUE" != 16 ]; then
   isa_prog() { printf '%s\ndef t(x) = x.is_a?(Node)\nt(1)\n' "$2" > "$work/$1.rb"; }
@@ -1546,11 +1546,15 @@ class Node < String; end
 M.t(1)'
   isa_prog isacls_cset 'class Node; end
 Object.const_set(:Other, 1)'
+  isa_prog isacls_csetown 'class Node; end
+Object.const_set(:Node, 1)'
+  isa_prog isacls_csetdyn 'class Node; end
+Object.const_set(["Oth", "er"].join, 1)'
   printf 'module M\n  class Node; end\nend\ndef t(x) = x.is_a?(M::Node)\nt(1)\n' > "$work/isacls_path.rb"
   printf 'class Node; end\ndef t(x)\n  case x\n  when Node then 1\n  end\nend\nt(1)\n' > "$work/isacls_when.rb"
   printf 'class Node < String; end\ndef t(x)\n  case x\n  when Node then 1\n  end\nend\nt(1)\n' > "$work/isacls_whensub.rb"
   printf 'class Integer\n  def two = 2\nend\ndef t(x) = x.is_a?(Integer)\nt(1)\n' > "$work/isacls_core.rb"
-  for form in "isacls:1" "isacls_err:1" "isacls_sub:0" "isacls_assigned:0" "isacls_expr:0" "isacls_cset:0" "isacls_core:1" \
+  for form in "isacls:1" "isacls_err:1" "isacls_sub:0" "isacls_assigned:0" "isacls_expr:0" "isacls_cset:1" "isacls_csetown:0" "isacls_csetdyn:0" "isacls_cset --no-const-narrow:0" "isacls_core:1" \
     "isacls_struct:1" "isacls_ssup:1" "isacls_sbreak:0" "isacls_schoice:0" "isacls_sown:0" "isacls_path:1" \
     "isacls --module=100,100:0" "isacls --no-isa-inline:0"; do
     # the inline test jumps to a label after the runtime's call and its unwind check
@@ -1563,11 +1567,12 @@ Object.const_set(:Other, 1)'
     fi
   done
   # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's two low bits against 2, which a test of
-  # another class does too (a Symbol is of none of them); not in a program that sets constants by name, with --module or with
+  # another class does too (a Symbol is of none of them); not in a program that sets Symbol (or a computed name) by name, with --module or with
   # --no-isa-inline (isa_inline_symbol.rb and isa_inline_symbol_shadow.rb run such programs)
   printf 'def t(x) = x.is_a?(Symbol)\nt(1)\n' > "$work/isasym.rb"
   printf 'def t(x) = x.is_a?(Symbol)\nt(1)\nObject.const_set(:Other, 1)\n' > "$work/isasym_cset.rb"
-  for form in "isasym:1" "isacls:1" "isasym_cset:0" "isasym --module=100,100:0" "isasym --no-isa-inline:0"; do
+  printf 'def t(x) = x.is_a?(Symbol)\nt(1)\nObject.const_set(:Symbol, 1)\n' > "$work/isasym_csetown.rb"
+  for form in "isasym:1" "isacls:1" "isasym_cset:1" "isasym_csetown:0" "isasym_cset --no-const-narrow:0" "isasym --module=100,100:0" "isasym --no-isa-inline:0"; do
     # shellcheck disable=SC2086
     aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
     got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
@@ -2672,6 +2677,33 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_alias_ancestor == $MRBBC_LOWER_ONL
     echo "FAIL const_alias_ancestor: the ancestors are not unknown for an include of a constant the program assigns ($unknown census lines, 1 expected)"
     fail=1
   fi
+fi
+
+# CONST_NARROW: what switches closed constants off. const_get alone changes nothing (const_narrow_get.rb), a const_set or
+# remove_const of literal names keeps those names alone as lookups (const_narrow_set.rb), and a computed one, a program's own
+# const_missing and --no-const-narrow switch all of them off.
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_narrow_get == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" != 16 ]; then
+  for name in const_narrow_get const_narrow_set const_narrow_computed const_narrow_missing; do
+    mrbc -o "$work/$name.rite" "$dir/$name.rb" > /dev/null 2>&1
+    "$work/lower" --value="$VALUE" --sym-names --static-const-report "$work/$name.rite" > /dev/null 2> "$work/$name.err"
+  done
+  "$work/lower" --value="$VALUE" --sym-names --no-const-narrow --static-const-report "$work/const_narrow_get.rite" > /dev/null 2> "$work/const_narrow_off.err"
+  static_reads() { awk '$1 == "closed:" && ($3 == "global" || $3 == "inlined" || $3 == "A::B") && !/stays/ { n += $2 } END { print n + 0 }' "$work/$1.err"; }
+  if [ "$(static_reads const_narrow_get)" -lt 8 ] || grep -q ': off' "$work/const_narrow_get.err"; then
+    echo "FAIL const_narrow_get: a const_get switched closed constants off ($(static_reads const_narrow_get) static reads)"
+    fail=1
+  fi
+  if [ "$(static_reads const_narrow_set)" -lt 4 ] || grep -q ': off' "$work/const_narrow_set.err" ||
+    ! grep -q 'gives: E Inner Lib V W X Y$' "$work/const_narrow_set.err" || ! grep -q 'named by a const_set' "$work/const_narrow_set.err"; then
+    echo "FAIL const_narrow_set: expected the names E Inner Lib V W X Y alone to stay lookups ($(static_reads const_narrow_set) static reads)"
+    fail=1
+  fi
+  for want in "const_narrow_computed:calls remove_const" "const_narrow_missing:defines const_missing" "const_narrow_off:calls const_get"; do
+    if ! grep -q "closed_consts: off (the program ${want#*:})" "$work/${want%%:*}.err" || [ "$(static_reads ${want%%:*})" != 0 ]; then
+      echo "FAIL ${want%%:*}: closed constants are not off (the program ${want#*:})"
+      fail=1
+    fi
+  done
 fi
 
 # RECV_GUARD_TABLE compact layout: mrbbc_garms, mrbbc_goffs and mrbbc_gmetas are emitted, and guard rows are ordered

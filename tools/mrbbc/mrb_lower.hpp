@@ -199,6 +199,10 @@ struct LowerOptions {
   // CORE_CONSTS off (--no-core-consts): only --closed-native's names are read once at the start. On, with closed constants,
   // the core classes and modules that every program starts with are among them unless the program assigns the name.
   bool no_core_consts = false;
+  // CONST_NARROW off (--no-const-narrow): one call of const_get, const_set or remove_const leaves the whole program without
+  // closed constants and constant slots. On, const_get changes nothing, and const_set or remove_const of a literal name keeps
+  // only the constants of that name (and the ones read through them) as lookups.
+  bool no_const_narrow = false;
   // CORE_FIRST off (--no-core-first): a send of a name the program defines always looks the method up first. On, in a
   // closed program whose definitions of the name cannot be on a core value's chain, an Array, String, Hash or closure
   // receiver of size, length, empty?, first, last, include?, key?, push, clear, getbyte, << or call (a small Integer of <<)

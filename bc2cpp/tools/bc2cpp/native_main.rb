@@ -226,6 +226,9 @@ module Bc2cppNative
     # BC2CPP_MRBBC_ALLOW_CORE_REDEF=1: a program that defines a core class's method again is lowered, not refused (the
     # lowerer's --allow-core-redef)
     lower_args << '--allow-core-redef' if ENV['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] == '1'
+    # BC2CPP_MRBBC_NO_CONST_NARROW=1: the lowerer's --no-const-narrow (one const_get, const_set or remove_const switches every
+    # closed constant off)
+    lower_args << '--no-const-narrow' if ENV['BC2CPP_MRBBC_NO_CONST_NARROW'] == '1'
     core = ENV['BC2CPP_MRBBC_CLOSED_NATIVE'].to_s
     lower_args << "--closed-native=#{core}" unless core.empty?
     attr_link_args(root, input == 'ruby' ? sources : []).each { |arg| lower_args << arg }

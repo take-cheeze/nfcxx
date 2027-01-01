@@ -2320,9 +2320,9 @@ rules drop that. None of them assumes anything about the program, so `--module` 
 **A character in a constant set** (CHR_SET, `const_string_reg`, `emit_chr_in`). `WS.include?(c)` of a byte is a bit test when `WS`
 is always one frozen String literal: every assignment of a constant of that name is a `SETCONST` right after an `FSTRING` of
 the same bytes, with no jump between them, and `const_resolve` finds the program's constant from there. The constant is still
-read, so one that is not set yet raises as before. The rule asks for the closed constants (`closed_world_consts`), so a
-`const_set`, `remove_const`, `const_get` or `const_missing` in the program turns it off, as `--no-closed-consts` and `--module`
-do. A literal that is not frozen can change, so it is left to `mrbbc_chr_include`.
+read, so one that is not set yet raises as before. The rule asks for the closed constants (`closed_world_consts`), so what
+turns those off turns it off (CONST_NARROW), as `--no-closed-consts` and `--module` do; a `const_set` or `remove_const` of the
+constant's name leaves its reads alone. A literal that is not frozen can change, so it is left to `mrbbc_chr_include`.
 
 **The literal of a comparison** (STR_CMP_IC, `emit_str_cmp`). The literal of `x != "lit"` was looked up in the table of frozen
 literals at each evaluation. The site now keeps it in a cell, as FSTRING_IC does, and loads it when `x` is a String. Any other
@@ -4990,8 +4990,8 @@ that holds no value (not yet defined, or false) takes the lookup, so a NameError
 slot of `A::B` when the receiver is the constant of a class or module the program defines only by `class`/`module`
 (`mcnst_static_def`). A name some site defines at a place the lowering does not know (`A::B = v`, a `class << x` body), a
 constant an ancestor may give and a core constant stay on the constant cache, and so does every `A::B` in a program that calls
-`private_constant` (which makes it raise). A program that calls `const_set`, `remove_const`, `const_get` or `autoload`, or
-defines `const_missing`, has no slots. The slots are no roots (the class's constant list keeps the value), so a moving collector
+`private_constant` (which makes it raise). What switches the slots off, or keeps one name a lookup, is CONST_NARROW's
+(below). The slots are no roots (the class's constant list keeps the value), so a moving collector
 (`MRBBC_GC_MMTK`, which needs `--no-static-const`) and the 16-byte layout have none; neither has `--strip-symtab`, the lowerer's
 own default (bc2cpp passes `--sym-names`).
 `--static-const-only=FILE` limits the slots to the constants it names (a RAM-bound target's hot ones); `--static-const-list=FILE`
@@ -5010,10 +5010,45 @@ where it did: a name assigned twice or defined in a block, a read while loading 
 that calls `private_constant`. A core or host constant that exists at the start is read once there into a global
 (`--closed-native=FILE`, "NAME" or "NAME PATH" such as `Rect RGSS::Rect`; the members of those and of the program's classes the
 program does not define are too); the host's constants set before the entry runs (`--closed-host=FILE`) are read once at the start
-of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` and read in its scopes. A program that calls
-`const_set`, `remove_const`, `const_get` or `autoload`, or defines `const_missing`, has no closed constants.
+of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` and read in its scopes. What switches all of
+it off, or keeps one name a lookup, is CONST_NARROW's (below).
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
+
+### What changes a constant (CONST_NARROW, on by default; `--no-const-narrow`)
+
+Closed constants, constant slots, the static immediates of CONST_ROM and what builds on them (ISA_INLINE, a constant frozen
+String) are off for the whole program when it
+
+- defines `const_missing`, `remove_const` or `const_set` of its own (the hook may define constants from `super`, and a
+  method run while loading may read one that only `const_missing` gives);
+- calls `autoload` or `const_missing`;
+- calls `const_set` or `remove_const` with a name no literal gives (computed, a splat, keywords): any constant may change.
+
+`const_get` changes nothing: it reads the runtime's constant tables, which every definition still fills (a static read is a
+second place the value goes, never the only one), it reads a private constant as CRuby's does, and what it can run, an
+autoload or the program's `const_missing`, is a reason of its own above. A program with a `const_get` still has no static
+String Arrays (the escape analysis of CONST_ROM's objects has its own list, `body_notes_dyn.rb`).
+
+`const_set` or `remove_const` of a literal name (also by `send(:const_set, :X, v)` of literal names) changes the constants
+of that name alone (`const_dynamic`). They stay lookups: every constant with that name anywhere in its full name (so a class
+or module that is replaced takes what is read through it along, `Out::Inner::D` after `const_set(:Inner, ...)`), and every read
+of that name, since a new constant may come before the one a read found (`M::X` before the top level's `X`, a subclass's
+before its superclass's). The name is not narrowed to the receiver: the lowering does not prove which module it is. Neither
+is a name the lowering takes as a superclass or a mixin then. Every other constant is as in a program without the call.
+Stderr lists the names. With final constants (the default) the call can only add a constant; with `--no-const-final` it may
+also reassign or remove one, and the rule is the same. `--no-const-narrow` switches everything off at any of these calls, and
+at `const_get`, as before.
+
+The other ways to reach the two methods are refused at run time, so they change nothing behind a static read
+(`const_narrow_indirect.rb`): `method(:const_set)`, `instance_method`, an alias of one, `:const_set.to_proc`, a computed
+`send` of the name (`static_dyn_check`'s rebinders).
+
+The kinds of `type_class_prepare` are still off in a program with `const_set` or `remove_const` (they are on with `const_get`),
+and the type flow's facts of constants are off with a `const_set`.
+
+The tests are `const_narrow_get.rb`, `const_narrow_set.rb` (reassigned, `--no-const-final`), `const_narrow_shadow.rb` (added,
+final constants), `const_narrow_computed.rb` and `const_narrow_missing.rb` (everything off).
 
 ### `remove_const` of a class
 
@@ -7152,8 +7187,8 @@ program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a 
 - **`CONST_SITE`**: a constant read in a lexical scope (`mrbbc_getconst_lex`) has a 32-byte cell that names the entry of the
   runtime's constant cache that answered it and the method epoch then. The lowered code takes the entry's value while the
   epoch is the cell's and the entry still has the cell's keys; `mrbbc_getconst_lex_c` fills the cell. Every definition and
-  removal of a constant moves the epoch, which the table itself relies on. (optcarrot's constants are not static: the
-  program calls `const_get`.)
+  removal of a constant moves the epoch, which the table itself relies on. (optcarrot's constants were not static
+  before CONST_NARROW: the program calls `const_get`.)
 - **`DYN_SEND_CACHE`**: `send(*DISPATCH[op])` and `send(mode, ...)` looked the name up through its text at every call. The
   answers are kept by the receiver's class, the Symbol's word and the call, for one method epoch, only for an object with
   no singleton methods and no extended modules whose class's method is the one found and needs no entry state.
