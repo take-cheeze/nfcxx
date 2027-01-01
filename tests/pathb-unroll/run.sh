@@ -21,6 +21,13 @@ grep -q 'leaq 3(%rdi' "$work/u4.s"; check "default is 4x unrolled" $?
 grep -q 'leaq 1(%rdi' "$work/u2.s" && ! grep -q 'leaq 3(%rdi' "$work/u2.s"; check "--unroll=2 is 2x unrolled" $?
 "$cg" -t amd64_sysv --unroll=3 -o "$work/bad.s" "$repo/tests/pathb-cg/cases/loop-end.ssa" 2>"$work/err"; [ $? != 0 ] && grep -q 'power of two' "$work/err"
 check "--unroll=3 refused" $?
+# A counter loop that ivsr cannot turn into a pointer-end one (non-affine body) unrolls too:
+# 4 copies in the unrolled block, one in the remainder; n from -3 to 17 all compute right.
+"$cg" -t amd64_sysv -o "$work/c4.s" "$here/counter.ssa"; check "counter loop compiles" $?
+[ "$(grep -c 'imulq' "$work/c4.s")" = 5 ]; check "counter loop is 4x unrolled plus remainder" $?
+cc -c "$work/c4.s" -o "$work/c4.o" && cc "$here/counter-main.c" "$work/c4.o" -o "$work/c4-test" && "$work/c4-test"; check "counter unroll computes right" $?
+"$cg" -t amd64_sysv --no-unroll -o "$work/c0.s" "$here/counter.ssa"; check "counter --no-unroll compiles" $?
+[ "$(grep -c 'imulq' "$work/c0.s")" = 1 ]; check "counter --no-unroll is not unrolled" $?
 # pathb-cc: -funroll=3 refused, -funroll=8 accepted (it needs a front end to compile, so check the refusal only)
 ruby "$repo/scripts/pathb-cc.rb" -funroll=3 -c x.cc -o "$work/x.o" 2>"$work/err"; [ $? = 2 ] && grep -q 'power of two' "$work/err"
 check "pathb-cc -funroll=3 refused" $?

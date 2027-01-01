@@ -66,13 +66,17 @@ either order; `-Ofast` and unknown `-O*` are refused. This is still plumbing, no
 `tools/pathb-cg` has no `-O0` codegen mode (its local passes always run), and the levels do not
 yet change vectorization aggressiveness beyond on/off. `tests/pathb-optlvl/run.sh` covers it.
 
-### 2. No general unrolling
+### 2. Unrolling: pointer-end and counter loops only
 
-`opt.cpp` unrolls only small pointer-end loops, by a factor of 4 by default (`--unroll=N`, a power
-of two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps `-funroll=N`/`-fno-unroll-loops`
-and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). No peeling, loop rotation, runtime
-trip-count peeling, software pipelining, loop distribution/interchange/tiling, or prefetching
-beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot loops by default.
+`opt.cpp` unrolls small pointer-end loops and counter loops (`i < bound` / `i >= bound`, signed or
+unsigned, `w` or `l`, step a power of two), by a factor of 4 by default (`--unroll=N`, a power of
+two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps `-funroll=N`/`-fno-unroll-loops`
+and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). The counter form proves the unrolled
+range in 64-bit preheader arithmetic (guard: at least one whole copy) and leaves the remainder to
+the original loop. Still missing: peeling, loop rotation (beyond the existing `rotate_ivsr`),
+runtime trip-count peeling, software pipelining, loop distribution/interchange/tiling, and
+prefetching beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot
+loops by default.
 
 ### 3. No PRE or cross-block code motion
 

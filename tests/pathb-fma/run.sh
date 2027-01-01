@@ -14,7 +14,11 @@ cg=$repo/build/pathb-cg/pathb-cg
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 "$cg" -t amd64_sysv --fma -o "$work/fma.s" "$here/fma.ssa"; check "--fma compiles" $?
 grep -q 'vfmadd213sd' "$work/fma.s" && grep -q 'vfmadd213ss' "$work/fma.s"; check "--fma contracts d and s" $?
-[ "$(grep -c 'vfmadd213sd' "$work/fma.s")" = 3 ]; check "the loop contracts both adds" $?
+# The acc loop unrolls 4x (counter unroll); the invariant add is contracted once, hoisted out of
+# the loop by GVN, and the s-dependent add once in each of the unrolled and remainder loops.
+[ "$(grep -c 'vfmadd213sd' "$work/fma.s")" = 4 ]; check "the loop contracts its adds" $?
+"$cg" -t amd64_sysv --fma --no-unroll -o "$work/fma-nu.s" "$here/fma.ssa"; check "--fma --no-unroll compiles" $?
+[ "$(grep -c 'vfmadd213sd' "$work/fma-nu.s")" = 3 ]; check "without unrolling the loop contracts both adds" $?
 "$cg" -t amd64_sysv -o "$work/plain.s" "$here/fma.ssa"; check "plain compiles" $?
 ! grep -q 'vfmadd213' "$work/plain.s"; check "without --fma nothing contracts" $?
 grep -q 'mulsd' "$work/plain.s" && grep -q 'addsd' "$work/plain.s"; check "plain keeps mul and add" $?
