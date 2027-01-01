@@ -783,7 +783,7 @@ static inline MV sym_value(long index) { return make_value(MRBBC_SYM, index); }
 static inline long sym_index(const MV *v) { return (long)v->i; }
 #else
 /* A word: an integer in the small range is (i << 1) | 1, a symbol (index << 2) | 2, nil, false and true the constants of
- * mrbrt.h, and anything else the address of an object (8-aligned), whose header has its tag. An integer outside the small
+ * mrbrt.h (a flonum, mrbrt.h: a Float in the word, and then a Symbol (index << 3) | 2), and anything else the address of an object (8-aligned), whose header has its tag. An integer outside the small
  * range is a boxed one (an object of tag MRBBC_INT), so the integers are exact to 64 bits in every layout. */
 typedef MRBBC_SWORD SWord;
 #define SMALL_BITS (MRBBC_VALUE * 8 - 1)
@@ -796,7 +796,11 @@ static inline int tag_of(const MV *v) __attribute__((always_inline));
 static inline int tag_of(const MV *v) {
   MRBBC_WORD w = v->w;
   if (w & 1) return MRBBC_INT;
+#if MRBBC_FLONUM
+  if ((w & 3) == 2) return (w & 7) == 2 ? MRBBC_SYM : MRBBC_FLT;
+#else
   if ((w & 3) == 2) return MRBBC_SYM;
+#endif
   if (w == MRBBC_W_NIL) return MRBBC_NIL;
   if (w == MRBBC_W_FALSE) return MRBBC_FALSE;
   if (w == MRBBC_W_TRUE) return MRBBC_TRUE;
@@ -825,23 +829,54 @@ static inline MV int_value(int64_t i) {
   if (i >= SMALL_MIN && i <= SMALL_MAX) return word_value(((MRBBC_WORD)i << 1) | 1);
   return int_boxed(i);
 }
-/* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
+/* FLONUM (mrbrt.h): the word of d, or 0 when d needs an object (a flonum's word is never 0) */
+#if MRBBC_FLONUM
+static inline MRBBC_WORD flonum_word(double d) {
+  uint64_t b, t;
+  memcpy(&b, &d, sizeof b);
+  t = b - MRBBC_FLONUM_BIAS;
+  if (t & 0x7000000000000000ull) return 0;
+  return (t << 4) | (t >> 60) | 6;
+}
+static inline int word_is_flonum(MRBBC_WORD w) { return (w & 7) == 6; }
+#else
+static inline int word_is_flonum(MRBBC_WORD w) {
+  (void)w;
+  return 0;
+}
+#endif
+/* a Float is a flonum word or a boxed double (the collector traces the box as a leaf) */
 static inline double flt_of(const MV *v) {
   double d;
+#if MRBBC_FLONUM
+  if (word_is_flonum(v->w)) {
+    const uint64_t b = ((v->w >> 4) | (v->w << 60)) + MRBBC_FLONUM_ADD;
+    memcpy(&d, &b, sizeof d);
+    return d;
+  }
+#endif
   memcpy(&d, (const void *)(uintptr_t)v->w, sizeof d);
   return d;
 }
 /* whether a word is a boxed Float, with no test of the other kinds (the short ways of the Float builtins) */
 static inline int word_is_flt(MRBBC_WORD w) {
+  if (word_is_flonum(w)) return 1;
   return (w & 7) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_FLT;
 }
-static inline MV flt_value(double d) {
+static inline MV flt_box_value(double d) {
   double *b = gc_alloc(GC_FLT, sizeof *b);
   *b = d;
   return ptr_value(MRBBC_FLT, b);
 }
-static inline MV sym_value(long index) { return word_value(((MRBBC_WORD)index << 2) | 2); }
-static inline long sym_index(const MV *v) { return (long)(v->w >> 2); }
+static inline MV flt_value(double d) {
+#if MRBBC_FLONUM
+  const MRBBC_WORD w = flonum_word(d);
+  if (__builtin_expect(w != 0, 1)) return word_value(w);
+#endif
+  return flt_box_value(d);
+}
+static inline MV sym_value(long index) { return word_value(((MRBBC_WORD)index << MRBBC_SYM_SHIFT) | 2); }
+static inline long sym_index(const MV *v) { return (long)(v->w >> MRBBC_SYM_SHIFT); }
 #endif
 
 /* whether nil is a value of zero bytes (memory gc_alloc zeroed holds nils): it is in every layout */

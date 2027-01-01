@@ -1450,14 +1450,14 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 
 | Layout | Register | Encoding |
 | --- | --- | --- |
-| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 2) \| 2`; false, nil, true are 0, 4, 20 (CRuby's words); any other word is the address of an object whose header gives its tag |
+| `8` (default) | a 64-bit word | an integer in -2^62..2^62-1 is `(i << 1) \| 1`; a symbol `(index << 3) \| 2` (`(index << 2) \| 2` without FLONUM); most Floats are words ending in `110` (FLONUM, below); false, nil, true are 0, 4, 20 (CRuby's words); any other word is the address of an object whose header gives its tag |
 | `4` | a 32-bit word | the same, with small integers in -2^30..2^30-1; on a 64-bit host the objects come from an arena mapped below 2 GB (`MAP_32BIT`, x86-64 Linux) |
 | `16` | tag byte + int64 | the tag at offset 0 (the runtime's tags, `mrbrt.h`), the int64 or the object's address at offset 8 |
 
 Integers are exact in every layout: one outside the small range is a boxed integer, an object of the heap, and past 64 bits
 it is a Bignum (a sign and 32-bit limbs, collected). Operators on a Bignum are exact (`+ - * / % << >> & | ^`, comparisons,
-`to_s`), with mruby's floor semantics for `/`, `%` and `>>` (see "Integer shifts" below); `**` raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
-layouts 8 and 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
+`to_s`), with mruby's floor semantics for `/`, `%` and `>>` (see "Integer shifts" below); `**` raises `NotImplementedError` (see the deviations). A Float is a flonum word or a boxed double
+(an object of the heap) in layout 8, a boxed double in layout 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
 mruby does (an Integer is converted to a double), and a Float prints with the shortest digits that read back as it (up to 17),
 as CRuby's does (the pinned mruby's printf stops at 15). A symbol is the index of its interned name. The
 objects (strings, arrays, hashes, instances, closures, boxed integers) are allocated by the runtime's collector (mark and
@@ -1465,6 +1465,19 @@ sweep, mrbrt.c, "the collector"), and freed when they are unreachable. The main 
 `mrb_irep_0(MV *ret)`. A `RETURN` copies R(a) into `*ret`, and the driver prints `*ret` the way `p` does. A copy of a
 register is a load and a store of its word (two for the 16-byte layout), not the IR's `copy`, which the emitter makes a
 `memmove` call.
+
+**FLONUM** (layout 8 only, on by default). A Float whose exponent is -127 .. 128 (about 5.9e-39 to 6.8e38, either sign) is the
+register's word itself: with `t` the double's bits less `896 << 52`, bits 60..62 of `t` are zero and the word is `t` rotated
+left by four, `| 6`; the bits are the word rotated right by four, plus `0xd800000000000000`. No allocation, no object, and
+equal values are the same word, so `equal?` and `object_id` agree for two of them as CRuby's flonums do. The other Floats
+(0.0, -0.0, subnormals, larger and smaller ones, infinities, NaN) are boxed doubles as before, so every reader takes both.
+The Symbol word moved to make room: `(index << 3) | 2`. The lowered code decodes a flonum in place (`word_flt`,
+`flt_load`: tools/pathb-cg makes the two shifts one rotate), a literal's word is a constant, and the boxing of an operator's
+result stays a runtime call. A `pvf` local's private box (written in place) is still a box. `--no-flonum` with a runtime built
+`RT_CFLAGS=-DMRBBC_FLONUM=0` turns it off; a lowered program calls `mrbbc_abi_flonum` or `mrbbc_abi_boxed_flt`, so a mix of
+the two does not link. It saves boxes, not reads: a decode is a few instructions where a boxed Float's read was a load, so a
+program whose Floats are mostly read gains less than its allocation counts suggest. Doom (2027-01): 30.9k Float boxes a frame
+(about 92% of its allocations) and 54.74M instructions a frame before, 53.6M after; optcarrot makes almost none.
 
 Integer operators have an inline fast path when every operand is a small integer. In a word layout, `<`, `<=`, `>`, `>=`
 compare the words (the tagging keeps the order); `+` and `-` compute on the tagged words (`x + (y - 1)`, `x - (y - 1)`)
@@ -6549,6 +6562,10 @@ items are tagged one by one and boxed for good at the runtime's first read, and 
 need gathers through the boxed Floats with a kind test a lane, and vector types that the IR, QBE and the three backends do
 not have (`vec.cpp` and VEC_LOOPS take loops of Integers without such tests), for loops that are about 7% of the frame
 together; it is not expected to pay.
+
+**An inline index** (`open_if_element`: `a[i]`, `a[i] = v`, a String's bytes) tests `i` against the size first and takes
+`i + size` only when that fails, so the usual index pays no sign mask. pathb-cg makes a conditional move of it (about one
+instruction less an access): DOOM Ruby 54.74M to 54.50M instructions a frame, optcarrot 33.54M to 33.44M.
 
 ### DOOM Ruby's render benchmark
 

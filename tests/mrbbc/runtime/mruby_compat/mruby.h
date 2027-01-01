@@ -104,7 +104,7 @@ static inline struct mrb_context *nfcx_context_none(void);
 static inline __attribute__((always_inline)) int nfcx_tag(const MV *v) {
   const MRBBC_WORD w = v->w;
   if (w & 1) return MRBBC_INT;
-  if ((w & 3) == 2) return MRBBC_SYM;
+  if ((w & MRBBC_SYM_MASK) == 2) return MRBBC_SYM;
   if (w == MRBBC_W_NIL) return MRBBC_NIL;
   if (w == MRBBC_W_FALSE) return MRBBC_FALSE;
   if (w == MRBBC_W_TRUE) return MRBBC_TRUE;
