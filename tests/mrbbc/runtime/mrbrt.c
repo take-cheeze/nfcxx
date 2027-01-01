@@ -47040,7 +47040,9 @@ void mrbbc_gc_set_threshold(long bytes) {
  * (a method other than the ones it was lowered for), and an owner reuses nothing once the epoch has moved since it started.
  * A pooled instance is still an object of the collector (it is on the list, its ivars are valid); a collection empties
  * every pool (esc_gen), so the pools need no marking. */
-static RT_TLS long esc_epoch = 1; /* (a thread's own, as its cell below: no pool is used while a worker thread runs) */
+RT_TLS long mrbbc_rt_esc_epoch = 1; /* (a thread's own, as its cell below: no pool is used while a worker thread runs; the
+                                     * lowered code reads and bumps it, ESC_INLINE) */
+#define esc_epoch mrbbc_rt_esc_epoch
 static RT_TLS int esc_off;            /* the epoch ran out: nothing is reused any more */
 static unsigned long esc_reused; /* instances a new took from a pool (MRBBC_GC_STATS=2) */
 static RT_TLS MV esc_cell = MRBBC_NIL_INIT;            /* the owned instance a method returned (mrbbc_esc_ret), until its caller takes it */

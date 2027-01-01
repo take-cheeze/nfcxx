@@ -2851,6 +2851,10 @@ the code clears the flags of what the call was passed. If the frame passed one o
 anything. Each frame reads the epoch (`e0`) when it starts. `mrbbc_obj_dead` and `mrbbc_esc_ret` do nothing once it
 has moved.
 
+ESC_INLINE: with RT_DIRECT and a 64-bit `long` the frame's read of the epoch and the bump are a load, and a load, an add and
+a store of `mrbbc_rt_esc_epoch`, not calls (`--no-rt-direct` keeps the calls; a bump that would wrap is the runtime's).
+DOOM Ruby bumps about 84,000 times a frame: 52.52M to 52.24M instructions.
+
 **Death.** An owned operand of a guarded call dies there when the call writes its register or it is dead after the call
 (`reg_use` liveness) and no register live after the call may hold it. Before the call, its value and flag are saved.
 After the call, when the call was safe, `mrbbc_obj_dead` puts the instance in its class's pool. A return does the same

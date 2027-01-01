@@ -9352,7 +9352,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
             << "(global \"mrbbc_rt_unwind_pending\" int 4 4 (thread) (extern))\n"
             << "(global \"mrbbc_rt_fret_req\" long 8 8 (thread) (extern))\n"
             << "(global \"mrbbc_rt_fret_given\" long 8 8 (thread) (extern))\n"
-            << "(global \"mrbbc_rt_fret_d\" double 8 8 (thread) (extern))\n";
+            << "(global \"mrbbc_rt_fret_d\" double 8 8 (thread) (extern))\n"
+            << "(global \"mrbbc_rt_esc_epoch\" long 8 8 (thread) (extern))\n";
   }
   if (sh.find_and_call_guard || sh.loaded_used) sh.data << "(global \"mrbbc_loaded\" (array 1 char) 1 1 (static) (init (zero 0 1)))\n";
   if (sh.find_and_call_guard) {

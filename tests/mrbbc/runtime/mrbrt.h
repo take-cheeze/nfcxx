@@ -362,6 +362,7 @@ extern unsigned char *mrbbc_rt_iv_poison;
 extern int mrbbc_rt_case_eq;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
 extern RT_TLS long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
+extern RT_TLS long mrbbc_rt_esc_epoch; /* (ESC_INLINE: the escape epoch, "Objects that do not escape") */
 extern RT_TLS double mrbbc_rt_fret_d;
 
 #if MRBBC_THREADS
