@@ -85,6 +85,7 @@ struct Dict : Obj {
   std::vector<DEntry> e;
   std::vector<std::int32_t> idx;
   std::size_t used = 0;
+  std::uint64_t version = 0;  // bumped by dict_set/dict_del/dict_clear: the inline caches' guard
 };
 
 struct Cell : Obj {
@@ -131,6 +132,16 @@ struct Instr {
   std::uint8_t aux;  // quickening state of the instruction
   std::uint16_t cache;
   std::int32_t arg;
+  // Inline cache for the quickened LOAD_GLOBAL / LOAD_ATTR / CALL forms (not written to bytecode images: a loaded
+  // image starts unquickened). cached: the global's value, the raw class attribute, or the callable; cache_key: the
+  // Type* a LOAD_ATTR cache was taken on; ver: the dict versions the cache was taken under (globals/builtins,
+  // type dict/instance dict). Caches are not GC roots: StateImpl::collect clears them before marking.
+  // For a Q_PROFILE instruction (feedback, docs/notes/ast.md) cache is the agreeing-observation count, ver[0] the
+  // profiled class (0 int, 1 float) and ver[1] the re-profile count.
+  Value cached;
+  void* cache_key = nullptr;
+  std::uint64_t ver[2] = {};
+  bool cache_ok = false;
 };
 
 struct Code : Obj {
@@ -345,8 +356,11 @@ enum Op : std::uint8_t {
 enum BinOp : std::uint8_t { B_ADD, B_SUB, B_MUL, B_TRUEDIV, B_FLOORDIV, B_MOD, B_POW, B_LSHIFT, B_RSHIFT, B_AND, B_OR, B_XOR, B_MATMUL };
 enum CmpOp : std::uint8_t { C_LT, C_LE, C_EQ, C_NE, C_GT, C_GE, C_IN, C_NOTIN, C_IS, C_ISNOT };
 
-// Quickened forms of BINARY_OP / COMPARE_OP (Instr::aux): the specialization plan's first step.
-enum Quick : std::uint8_t { Q_NONE = 0, Q_INT, Q_FLOAT, Q_GENERIC };
+// Quickened forms (Instr::aux): the specialization plan's first step (BINARY_OP / COMPARE_OP), then the inline
+// caches of faster-cpython's adaptive interpreter: a versioned LOAD_GLOBAL, a per-type LOAD_ATTR and an exact-arity
+// CALL, and FOR_ITER inlined over a range or a list.
+enum Quick : std::uint8_t { Q_NONE = 0, Q_INT, Q_FLOAT, Q_GENERIC, Q_GLOBAL, Q_ATTR, Q_CALL, Q_ITER_LIST, Q_ITER_RANGE,
+                             Q_PROFILE, Q_CALL_BOUND, Q_SUBSCR_SEQ };
 
 // ---- the state --------------------------------------------------------------------------------------------------------
 struct NamedType {

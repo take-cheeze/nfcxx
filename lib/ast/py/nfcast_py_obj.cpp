@@ -516,6 +516,16 @@ void StateImpl::out_of_memory() {
 }
 
 void StateImpl::collect(bool finalize) {
+  // Inline caches (Instr::cached) hold values, but they are not roots: a LOAD_GLOBAL cache must not keep a value
+  // alive after the dict that held it drops it (that would defeat finalization of dropped generators). Clear every
+  // cache before marking, so a cache is only ever used between two collections, while its versions still guard it.
+  for (Obj* o = heap; o; o = o->gcnext)
+    if (o->kind == K_CODE)
+      for (Instr& in : static_cast<Code*>(o)->code) {
+        in.cache_ok = false;
+        in.cached = Value();
+        in.cache_key = nullptr;
+      }
   S->stats.collections++;
   auto drain = [this]() {
     while (!gray.empty()) {
@@ -999,6 +1009,7 @@ bool StateImpl::dict_set(Dict* d, Value k, Value v) {
   long ix = dict_find(d, k, h, ok);
   if (ix >= 0) {
     d->e[ix].v = v;
+    d->version++;
     return true;
   }
   if ((d->e.size() + 1) * 3 >= d->idx.size() * 2) {
@@ -1014,6 +1025,7 @@ bool StateImpl::dict_set(Dict* d, Value k, Value v) {
   d->e.push_back(DEntry{k, v, h});
   charge_growth(d->e, cap);
   d->used++;
+  d->version++;
   return true;
 }
 void StateImpl::dict_set_str(Dict* d, Str* k, Value v) { dict_set(d, vobj(k), v); }
@@ -1035,6 +1047,7 @@ bool StateImpl::dict_del(Dict* d, Value k, bool& found) {
         e.k = Value::null();
         e.v = Value::null();
         d->used--;
+        d->version++;
         found = true;
         if (d->used == 0) {
           d->e.clear();
@@ -1050,6 +1063,7 @@ void StateImpl::dict_clear(Dict* d) {
   d->e.clear();
   d->idx.clear();
   d->used = 0;
+  d->version++;
 }
 
 bool StateImpl::contains(Value c, Value x, bool& ok) {

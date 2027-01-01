@@ -216,10 +216,21 @@ three wrappers, or `async`; `type()` takes one argument; relative imports and an
 Slice 1 does the first step of nfcast's plan in bytecode form, **quickening**: an instruction rewrites itself in place after
 looking at its operands (the `aux` byte of `Instr`), guards what it assumed and gives way to the generic form when the guard
 fails (`stats.quickened`, `stats.deopts`, as nfcast's `rewrites` and `deopts`). `BINARY_OP` becomes an integer or a float
-add/sub/mul, `COMPARE_OP` an integer comparison. Next, in this order: `LOAD_GLOBAL` with a cache keyed by a dict version (the
-store is read most), `LOAD_ATTR` on instances with a per-class cache, `CALL` of a Python function without the generic argument
-binding when the arity matches, `FOR_ITER` over a range and a list; then feedback before speculation as nfcast does
-(`ast.md`, "Feedback"); then nfcast's tier: a hot code object whose instructions are all quickened is lowered to C++ like
+add/sub/mul, `COMPARE_OP` an integer comparison. The next steps from `markshannon/faster-cpython`'s adaptive,
+specializing interpreter are inline caches in the same `Instr` (not written to bytecode images): `LOAD_GLOBAL`
+cached against the globals and builtins dict versions (every `dict_set`/`dict_del`/`dict_clear` bumps a dict's
+`version`), `LOAD_ATTR` on instances cached against the instance's own type dict and instance-dict versions
+(properties, exception specials and `__getattr__` fall through), `CALL` of a Python function (plain or bound
+method) with exact arity and no defaults/`*args`/`**kwargs`/keyword-only skipping generic argument binding,
+`FOR_ITER` inlined over a range, list or tuple, and `BINARY_SUBSCR` inlined over a list/tuple at an int index.
+Caches are not GC roots (a cached global must not keep a dropped generator alive), so a collection
+clears them before marking. Feedback before speculation, as nfcast does (`ast.md`, "Feedback"),
+is in for `BINARY_OP`/`COMPARE_OP`: an instruction records operand classes (int/float/other) until
+`State::feedback_warm` (2) agreeing observations, then installs the integer or numeric form (int: add/sub/mul,
+floordiv/mod, pow, shifts, bitwise; float: add/sub/mul/truediv and comparisons); a numeric guard failure
+re-profiles at most `State::reprofile_max` (2) times, and a non-numeric or disagreeing observation gives up
+to the generic form (`stats.feedback_records`, `speculations_installed`, `feedback_generic`, `reprofiles`).
+Then nfcast's tier: a hot code object whose instructions are all quickened is lowered to C++ like
 nfcast's numeric kernels, with the frame as the entry and exit state, so a suspension point simply ends the compiled region.
 
 ## Tests
