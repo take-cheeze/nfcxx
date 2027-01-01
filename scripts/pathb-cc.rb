@@ -535,7 +535,7 @@ safe_on = ENV["NFCXX_SAFE_POINTERS"] == "1" ? 1 : 0
 asan_on = ENV["NFCXX_PATHB_ASAN"] == "1" ? 1 : 0
 prof_on = 0   # --profile
 passes = "inline,hoist-pure"   # the default; --ir-opt=LIST changes it (--ir-opt=inline turns hoist-pure off, --ir-opt=none the passes)
-optlvl = "-O2"   # -O* (last wins): -O0/-Og take the passes and vectorizing off or down, -O3/-O4 widen the inliner, -Os/-Oz size; --ir-opt= and --vectorize win over it
+optlvl = "-O2"   # -O* (last wins): -O0/-Og keep inline only and take vectorizing off, -O0/-O1/-Og/-Os/-Oz take unrolling off, -O3/-O4 widen the inliner, -Os/-Oz size; --ir-opt=, --vectorize and -funroll= win over it
 ir_opt_max = ENV["NFCXX_IR_OPT_MAX"].to_s.empty? ? "268435456" : ENV["NFCXX_IR_OPT_MAX"]
 passes_given = 0
 pic = []
@@ -549,6 +549,8 @@ nofp = 0
 nounwind = 0
 nosib = 0
 optsize = 0
+unroll = nil   # -funroll=N / -fno-unroll-loops: pathb-cg --unroll=N / --no-unroll; nil is the default 4x
+unroll_given = 0
 guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
 vectorize_given = 0
@@ -654,6 +656,13 @@ while !args.empty?
                end
     end
     vectorize = 0 if %w[-O0 -Og].include?(optlvl) && vectorize_given != 1
+    unroll = 0 if %w[-O0 -O1 -Og -Os -Oz].include?(optlvl) && unroll_given != 1  # unrolling is an -O2+ thing; an explicit -funroll= wins
+  when "-funroll-loops" then unroll = 4; unroll_given = 1
+  when "-fno-unroll-loops" then unroll = 0; unroll_given = 1
+  when /\A-funroll=(\d+)\z/ then
+    n = Regexp.last_match(1).to_i
+    die("pathb-cc: -funroll=#{n}: a power of two 1..16") unless n >= 1 && n <= 16 && (n & (n - 1)).zero?
+    unroll = n == 1 ? 0 : n; unroll_given = 1
   when /\A-O/ then die("pathb-cc: #{x}: only -O, -O0, -O1, -O2, -O3, -O4, -Os, -Og, -Oz")
   when "--vectorize" then vectorize = 1; vectorize_given = 1
   when "--no-vectorize" then vectorize = 0; vectorize_given = 1
@@ -1170,6 +1179,9 @@ ldopt << "--no-unwind" if nounwind != 0
 # (QBE makes tail calls on amd64_sysv only: elsewhere, and in the mruby emitter's debug route, there is nothing to turn off)
 ldopt << "--no-sibling-calls" if nosib != 0 && emitter == "ssa"
 ldopt << "--optsize" if optsize != 0 && emitter == "ssa"
+if !unroll.nil? && emitter == "ssa"
+  ldopt << (unroll == 0 ? "--no-unroll" : "--unroll=#{unroll}")
+end
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
 if vectorize.nil?
@@ -1237,6 +1249,8 @@ if il_only
   ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")
+  ldopt.delete("--no-unroll")
+  ldopt.reject! { |f| f.start_with?("--unroll=") }
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
 ssa_args = ["-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]

@@ -18,8 +18,9 @@ So `--backend=gcc -O3` compiled the generated C at `-O2`, and Path B did not rea
 - `scripts/nfcxx-loop.rb`: `-O` (as `-O1`), `-O0/-O1/-O2/-O3/-O4/-Os/-Og` set the new `optlvl`
   scalar, last wins, default `-O2`. `-Ofast` and unknown `-O*` are refused (exit 2), as
   `scripts/driver-loop.rb` already did. The word stays in `files`, as the bash loop left it, so the
-  loop's golden state is unchanged; `scripts/nfcxx-body.rb` drops the `-O` forms from `files` and
-  passes `optlvl` instead, so the explicit `--c_to_obj_option` is the only `-O` the C compiler sees.
+  loop's golden state is unchanged; the eccp call passes `optlvl` as `--c_to_obj_option` beside
+  the trailing `-O*` word in `files`, as the bash oracle did (CI-proven: dropping it diverged
+  from the `driver-argloop` golden).
 - `scripts/nfcxx-eccp-plan.rb`: the `--c_to_obj_option` takes the `optlvl` group (`-O2` when the
   group is absent, as before).
 - `scripts/nfcxx-body.rb` `c_inputs` and `scripts/nfcxx-gcc-plan.rb` (the refusal/planning
@@ -55,9 +56,11 @@ yet change vectorization aggressiveness beyond on/off. `tests/pathb-optlvl/run.s
 
 ### 2. No general unrolling
 
-`opt.cpp` unrolls only small pointer-end loops, 4×. No peeling, loop rotation, runtime trip-count
-peeling, software pipelining, loop distribution/interchange/tiling, or prefetching beyond the
-vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot loops by default.
+`opt.cpp` unrolls only small pointer-end loops, by a factor of 4 by default (`--unroll=N`, a power
+of two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps `-funroll=N`/`-fno-unroll-loops`
+and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). No peeling, loop rotation, runtime
+trip-count peeling, software pipelining, loop distribution/interchange/tiling, or prefetching
+beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot loops by default.
 
 ### 3. No PRE or cross-block code motion
 

@@ -1,0 +1,29 @@
+#!/bin/bash
+# The scalar pointer-end unroll of tools/pathb-cg (opt.cpp): --unroll=N / --no-unroll, and the
+# -O levels / -funroll= of scripts/pathb-cc.rb that set it (docs/notes/o3-gaps.md, item 2).
+# cases/loop-end.ssa's $sum is an ivsr loop that unrolls 4x by default; the unrolled body has the
+# leaq 3(%rdi, ...) step of the last copy.
+#
+#   bash tests/pathb-unroll/run.sh
+set -u
+here=$(cd "$(dirname "$0")" && pwd -P)
+repo=$(cd "$here/../.." && pwd -P)
+pass=0; fail=0
+check() { if [ "$2" = 0 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $1"; fi; }
+cg=$repo/build/pathb-cg/pathb-cg
+[ -x "$cg" ] || ruby "$repo/scripts/pathb-cg.rb" --quiet || { echo "SKIP: cannot build pathb-cg"; exit 0; }
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+"$cg" -t amd64_sysv -o "$work/u4.s" "$repo/tests/pathb-cg/cases/loop-end.ssa"; check "default compiles" $?
+grep -q 'leaq 3(%rdi' "$work/u4.s"; check "default is 4x unrolled" $?
+"$cg" -t amd64_sysv --no-unroll -o "$work/u0.s" "$repo/tests/pathb-cg/cases/loop-end.ssa"; check "--no-unroll compiles" $?
+! grep -q 'leaq 3(%rdi' "$work/u0.s"; check "--no-unroll is not unrolled" $?
+"$cg" -t amd64_sysv --unroll=2 -o "$work/u2.s" "$repo/tests/pathb-cg/cases/loop-end.ssa"; check "--unroll=2 compiles" $?
+grep -q 'leaq 1(%rdi' "$work/u2.s" && ! grep -q 'leaq 3(%rdi' "$work/u2.s"; check "--unroll=2 is 2x unrolled" $?
+"$cg" -t amd64_sysv --unroll=3 -o "$work/bad.s" "$repo/tests/pathb-cg/cases/loop-end.ssa" 2>"$work/err"; [ $? != 0 ] && grep -q 'power of two' "$work/err"
+check "--unroll=3 refused" $?
+# pathb-cc: -funroll=3 refused, -funroll=8 accepted (it needs a front end to compile, so check the refusal only)
+ruby "$repo/scripts/pathb-cc.rb" -funroll=3 -c x.cc -o "$work/x.o" 2>"$work/err"; [ $? = 2 ] && grep -q 'power of two' "$work/err"
+check "pathb-cc -funroll=3 refused" $?
+
+echo "pathb-unroll: $pass passed, $fail failed"
+[ "$fail" = 0 ]

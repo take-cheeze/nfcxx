@@ -3549,7 +3549,7 @@ static bool ivsr(Fn &f, const Options &opt) {
 // IEEE-754 float reductions that cannot be reassociated by the vectorizer).
 // Preserves exact sequential iteration order and is gated by PassCost.
 static bool unroll(Fn &f, const Options &opt) {
-  if (opt.words() || opt.code16 || opt.optsize) return false;
+  if (opt.words() || opt.code16 || opt.optsize || opt.unroll == 0) return false;
   auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
   bool any = false;
   std::vector<int32_t> order = f.order;
@@ -3668,7 +3668,7 @@ static bool unroll(Fn &f, const Options &opt) {
     //   pre: aligned = off & ~(U*sc - 1); uend = p_init + aligned; jnz (aligned != 0), UB, H
     //   UB:  phi(pre: init, UB: next); 4 copies of body; jnz (cur_p != uend), UB, H
     //   H:   phi(pre: init, UB: next, latch: latch) -- scalar remainder (0..3 iters)
-    const int U = 4;
+    const int U = opt.unroll;
     const size_t nphi = f.blk[h].phi.size();
 
     int32_t ub = (int32_t)f.blk.size();
