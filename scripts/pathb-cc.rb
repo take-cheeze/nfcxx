@@ -648,12 +648,12 @@ while !args.empty?
     optsize = 1 if %w[-Os -Oz].include?(optlvl)
     unless passes_given == 1
       passes = case optlvl
-               when "-O0" then "prune-eh" # no inlining or hoist-pure: --prune-unused + --strip-leaf-eh only (strip-leaf-eh alone broke thread_local in a new thread, cxx-driver)
+               when "-O0" then "inline" # no hoist-pure and no vectorizing; inlining is load-bearing (without it, thread_local in a new thread breaks, cxx-driver)
                when "-Og" then "inline" # inline only, with the tight caps below, no vectorizing
                else "inline,hoist-pure"
                end
     end
-    vectorize = 0 if optlvl == "-Og" && vectorize_given != 1  # (-O0 keeps vectorizing for now: -O0 with it off broke thread_local in a new thread, cxx-driver; under investigation)
+    vectorize = 0 if %w[-O0 -Og].include?(optlvl) && vectorize_given != 1
   when /\A-O/ then die("pathb-cc: #{x}: only -O, -O0, -O1, -O2, -O3, -O4, -Os, -Og, -Oz")
   when "--vectorize" then vectorize = 1; vectorize_given = 1
   when "--no-vectorize" then vectorize = 0; vectorize_given = 1
@@ -1074,8 +1074,7 @@ elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].
       irpasses << "--#{p}"
       irpasses = ["--prune-unused", "--strip-leaf-eh", *irpasses] if p == "inline"
     end
-    # -O0's prune-eh: --prune-unused + --strip-leaf-eh, no inlining (--strip-leaf-eh alone broke thread_local in a new thread, cxx-driver)
-    irpasses = ["--prune-unused", "--strip-leaf-eh"] if passes == "prune-eh"
+
     # the inlined bodies bracket their slots with scope facts (the SSA emitter shares the slots), unless the checks keep every slot
     irpasses << "--scope-facts" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && passes.include?("inline")
     # A caller over this many IR nodes takes in no more copies (pathb-ir-opt --max-caller): on Lean's generated C one function
