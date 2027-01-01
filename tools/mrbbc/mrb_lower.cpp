@@ -1442,6 +1442,7 @@ bool g_flow_core_results = true;  // CORE_RESULTS (flow_core_result)
 bool g_unpack_kinds = true;  // UNPACK_KINDS (flow_unpack_kind)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
+bool g_attr_clear = true;  // ATTR_CLEAR (LowerOptions::no_attr_clear)
 bool g_fe_self_site = true;  // FE_SELF_SITE (LowerOptions::no_fe_self_site)
 bool g_attr_self_site = true;  // ATTR_SELF_SITE (LowerOptions::no_attr_self_site)
 // CALL_INLINE (emit_inline_call; bc2cpp's tools/bc2cpp/codegen_call_inline.rb): a direct-bound call of a straight-line
@@ -7684,6 +7685,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_attr_site = !options.no_attr_site;
+  g_attr_clear = !options.no_attr_clear;
   g_fe_self_site = !options.no_fe_self_site;
   g_attr_self_site = !options.no_attr_self_site;
   g_num_short = !options.no_num_short;
@@ -9055,6 +9057,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_attr_site = !options.no_attr_site;
+  g_attr_clear = !options.no_attr_clear;
   g_fe_self_site = !options.no_fe_self_site;
   g_attr_self_site = !options.no_attr_self_site;
   g_num_short = !options.no_num_short;
@@ -9349,7 +9352,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
             << "(global \"mrbbc_rt_unwind_pending\" int 4 4 (thread) (extern))\n"
             << "(global \"mrbbc_rt_fret_req\" long 8 8 (thread) (extern))\n"
             << "(global \"mrbbc_rt_fret_given\" long 8 8 (thread) (extern))\n"
-            << "(global \"mrbbc_rt_fret_d\" double 8 8 (thread) (extern))\n";
+            << "(global \"mrbbc_rt_fret_d\" double 8 8 (thread) (extern))\n"
+            << "(global \"mrbbc_rt_esc_epoch\" long 8 8 (thread) (extern))\n";
   }
   if (sh.find_and_call_guard || sh.loaded_used) sh.data << "(global \"mrbbc_loaded\" (array 1 char) 1 1 (static) (init (zero 0 1)))\n";
   if (sh.find_and_call_guard) {

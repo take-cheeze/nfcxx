@@ -9684,6 +9684,20 @@ struct FretFold {
 std::string esc_set(const std::string &var, bool v) { return "(set " + var + " (const bool " + (v ? "1" : "0") + "))"; }
 
 // The plan of a method body (empty when it is not analyzed or there is nothing to do). Slots and IR names come from oc.
+// ESC_INLINE: the escape epoch read at a frame's start and bumped after an unsafe call in place, where the runtime's
+// variables are the code's to name (RT_DIRECT, a 64-bit long), not a call each. A bump that would wrap is the runtime's
+// (it ends all reuse).
+bool esc_inline() { return g_rt_direct && g_pointer_bytes == 8 && !g_compact; }
+std::string esc_epoch_ir() {
+  return esc_inline() ? "(load long @\"mrbbc_rt_esc_epoch\")" : "(call long &\"mrbbc_esc_epoch\")";
+}
+std::string esc_bump_ir(Ctx &c) {
+  if (!esc_inline()) return "  (eval (call void &\"mrbbc_esc_bump\"))\n";
+  const std::string e = c.fresh(), n = c.fresh(), ok = c.fresh();
+  return "  (let " + e + " long (load long @\"mrbbc_rt_esc_epoch\"))\n  (let " + n + " long (wadd long " + e + " (const long 1)))\n" +
+         "  (let " + ok + " bool (lt.s long (const long 0) " + n + "))\n  (if " + ok + " (then (store long @\"mrbbc_rt_esc_epoch\" " + n +
+         ")) (else (unlikely) (eval (call void &\"mrbbc_esc_bump\"))))\n";
+}
 EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   EscPlan plan;
   auto sum = sh.esc.find(&irep);
@@ -9710,7 +9724,7 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
   const bool owns = !plan.own.empty();
   if (owns || producer) {
     plan.e0 = oc.fresh();
-    decl += "  (let " + plan.e0 + " long (call long &\"mrbbc_esc_epoch\"))\n";
+    decl += "  (let " + plan.e0 + " long " + esc_epoch_ir() + ")\n";
   }
   // clears the flags of every register that may hold one of the owned sources in bits (before instruction i)
   auto clear_aliases = [&](std::size_t i, std::uint64_t bits, std::string &out) {
@@ -9803,7 +9817,7 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
             if (r < N) clear_aliases(i, f.in[i][r], u);
           }
           for (const auto &d : deaths) u += "  " + esc_set(d.first, false) + "\n";
-          if (borrowed != 0) u += "  (eval (call void &\"mrbbc_esc_bump\"))\n";
+          if (borrowed != 0) u += esc_bump_ir(oc);
           site.unsafe = u;
           site.safe_var = oc.fresh();
           declare(site.safe_var);

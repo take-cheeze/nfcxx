@@ -1879,6 +1879,23 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
     fail=1
   fi
 fi
+# ATTR_CLEAR: attr_clear.rb's ATTR_SITE cells learn through mrbbc_attr_site_learn_clear, and their code has no test of the
+# method epoch; --no-attr-clear and --thread-state have the test and the plain learning call. The runtime moves the method
+# epoch nowhere but in METH_EPOCH_BUMP, which clears the cells.
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ attr_clear == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/atcl.rite" "$dir/attr_clear.rb" > /dev/null 2>&1
+  atcl() { "$work/lower" --value="$VALUE" --sym-names ${2:-} "$work/atcl.rite" 2> /dev/null | grep -c "$1"; }
+  clear_on=$(atcl '&"mrbbc_attr_site_learn_clear"') plain_on=$(atcl '&"mrbbc_attr_site_learn"')
+  clear_off=$(atcl '&"mrbbc_attr_site_learn_clear"' --no-attr-clear) plain_off=$(atcl '&"mrbbc_attr_site_learn"' --no-attr-clear)
+  clear_thr=$(atcl '&"mrbbc_attr_site_learn_clear"' --thread-state)
+  epoch_on=$(atcl '(load long @"mrbbc_rt_meth_epoch")') epoch_off=$(atcl '(load long @"mrbbc_rt_meth_epoch")' --no-attr-clear)
+  bumps=$(grep -c 'meth_epoch++' "$rt/mrbrt.c")
+  if [ "$clear_on" -lt 1 ] || [ "$plain_on" != 0 ] || [ "$clear_off" != 0 ] || [ "$plain_off" -lt 1 ] || [ "$clear_thr" != 0 ] ||
+     [ "$epoch_off" -le "$epoch_on" ] || [ "$bumps" != 1 ]; then
+    echo "FAIL attr clear: $clear_on/$plain_on clearing/plain learning calls (some/0 expected), $clear_off/$plain_off with --no-attr-clear (0/some), $clear_thr clearing with --thread-state (0), $epoch_on epoch loads against $epoch_off with --no-attr-clear (fewer expected), $bumps meth_epoch++ in mrbrt.c (1: METH_EPOCH_BUMP's)"
+    fail=1
+  fi
+fi
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; then
   kept=$(prune_fns all "$dir/prune_uncalled.rb" "") pruned=$(prune_fns some "$dir/prune_uncalled.rb" --prune-uncalled)
   strict=$(prune_fns strict "$dir/rterr/prune_uncalled_computed.rb" --prune-uncalled=strict)

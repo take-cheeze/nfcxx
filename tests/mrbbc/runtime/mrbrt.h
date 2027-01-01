@@ -362,6 +362,7 @@ extern unsigned char *mrbbc_rt_iv_poison;
 extern int mrbbc_rt_case_eq;
 /* and the unboxed Float return's request, given flag and double (mrbbc_fret_ask, _take, _give, _got and _slot) */
 extern RT_TLS long mrbbc_rt_fret_req, mrbbc_rt_fret_given;
+extern RT_TLS long mrbbc_rt_esc_epoch; /* (ESC_INLINE: the escape epoch, "Objects that do not escape") */
 extern RT_TLS double mrbbc_rt_fret_d;
 
 #if MRBBC_THREADS
@@ -664,6 +665,8 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
  * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
 void mrbbc_attr_site_learn(void *site, void *ic, const MV *recv, const char *ivar, int id);
+/* ATTR_CLEAR: the same for a cell whose code does not test the method epoch; a change of the epoch clears it */
+void mrbbc_attr_site_learn_clear(void *site, void *ic, const MV *recv, const char *ivar, int id);
 
 /* mrbgem layers (tools/mrbbc/mrb_gems.hpp): a send site of a name a gem the build leaves out defines (NoMethodError for a
  * receiver that finds it only there; tokens lists those receivers, " C D. "); and, once at the start of the program, the
