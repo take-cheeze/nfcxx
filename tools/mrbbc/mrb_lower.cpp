@@ -2610,17 +2610,21 @@ std::string open_if_element(Ctx &c, const std::string &p, const std::string &i, 
   std::string lp = c.fresh(), len = c.fresh(), j = i, in = c.fresh();
   c.line("(let " + lp + " (ptr " + it + ") (offset " + p + " 0))");
   c.line("(let " + len + " " + it + " (load " + it + " " + lp + "))");
-  if (!idx_const) {
-    // i + (len when i < 0): the sign mask of i (an arithmetic shift) selects len
-    std::string s = c.fresh(), adj = c.fresh();
-    j = c.fresh();
-    const int bits = word_layout() ? g_value_bytes * 8 - 1 : 63;
-    c.line("(let " + s + " " + it + " (cshr " + it + " " + i + " (const " + it + " " + num(bits) + ")))");
-    c.line("(let " + adj + " " + it + " (and " + it + " " + s + " " + len + "))");
-    c.line("(let " + j + " " + it + " (wadd " + it + " " + i + " " + adj + "))");
-  }
   // 0 <= j < len in one unsigned comparison
-  c.line("(let " + in + " bool (lt.u " + it + " " + j + " " + len + "))");
+  if (idx_const) {
+    c.line("(let " + in + " bool (lt.u " + it + " " + j + " " + len + "))");
+  } else {
+    // An index in 0...len takes that one test (a negative i is a huge unsigned number, so it fails it); only then is
+    // i + len taken and tested, as fe_inline_code's index_in does.
+    j = c.fresh();
+    const std::string back = c.fresh(), within = c.fresh();
+    c.line("(let " + j + " " + it + " " + i + ")");
+    c.line("(let " + within + " bool (lt.u " + it + " " + j + " " + len + "))");
+    c.line("(if " + within + " (then) (else (unlikely)");
+    c.line("(let " + back + " " + it + " (wadd " + it + " " + i + " " + len + "))");
+    c.line("(set " + j + " " + back + ")))");
+    c.line("(let " + in + " bool (lt.u " + it + " " + j + " " + len + "))");
+  }
   c.line("(if " + in + " (then");
   opened += 1;
   std::string ipp = c.fresh(), items = c.fresh(), off = c.fresh(), e = c.fresh();
