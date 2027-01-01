@@ -633,6 +633,15 @@ class CEmit
     raise Refused, "global #{g[1]}: size #{g[3]}, alignment #{g[4]}" unless size > 0 && g[3] == size.to_s && [1, 2, 4, 8].include?(align)
     raise Refused, "global #{g[1]}: linkage #{text_of(g[5])} (static only)" unless g[5] == ["static"]
     init = g[6]
+    # a zeroed one whose first long starts at a value (ATTR_CLEAR's cells): (scalar 0 long (const long V)) (zero 8 REST)
+    three = init.is_a?(Array) && init.length == 3 && init[0] == "init"
+    first = three ? init[1] : nil
+    rest = three ? init[2] : nil
+    if first.is_a?(Array) && first[0, 3] == %w[scalar 0 long] && first[3].is_a?(Array) && first[3][0, 2] == %w[const long] &&
+       rest == ["zero", "8", (size - 8).to_s] && size % 8 == 0
+      return "static union { unsigned char b[#{size}]; long long w[#{size / 8}]; long long l; double d; void *p; } " \
+             "g_#{mangle(g[1].to_s)} = { .w = { #{first[3][2].to_i}LL } };"
+    end
     zero = init.is_a?(Array) && init.length == 2 && init[0] == "init" && init[1].is_a?(Array) && init[1].length == 3 &&
            init[1][0] == "zero" && init[1][1] == "0" && init[1][2] == g[3]
     raise Refused, "global #{g[1]}: initializer #{text_of(init)} (a zeroed one only)" unless zero

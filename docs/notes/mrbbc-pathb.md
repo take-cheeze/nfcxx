@@ -6314,7 +6314,7 @@ and integer fast paths:
   (the runtime's `AttrSite`) beside its SendIC. When the lookup answers a public reader for a plain object (no singleton
   methods, no extended module, no variable outside its slots: the object's `iv` is NULL), the branch of that reader
   teaches the cell (`mrbbc_attr_site_learn`): the class, the method epoch and the variable's slot. The site then tests
-  that the receiver is an object of that class, that the epoch is the cell's, that `iv` is NULL and that the object has
+  that the receiver is an object of that class (the epoch too: ATTR_CLEAR), that `iv` is NULL and that the object has
   that many slots, and takes the slot's word as the value; an unset variable takes the lookup, and an unboxed Float is
   given to a Float operator's site or takes the lookup. Nothing of the closed world is assumed: a method defined,
   removed, made private or included bumps the method epoch (a collection too, which may free the class), and a
@@ -6325,6 +6325,14 @@ and integer fast paths:
   since its last success rests: the cell's fifth word jumps, the lowered code counts it down a lookup and makes no
   call, and the site tries again after 1024 lookups (`attr_site_rest.rb`; optcarrot's `CPU#run` has such a site, which
   cost 45 instructions a call).
+- ATTR_CLEAR (`--no-attr-clear`): ATTR_SITE's code has no test of the method epoch. The runtime takes a taught cell's
+  class away when the epoch moves: a cell learns through `mrbbc_attr_site_learn_clear`, which lists it, and every change of
+  `meth_epoch` is `METH_EPOCH_BUMP()`, which gives each listed cell the class 1 (no object's) and empties the list, so the
+  work is of the order of the sites taught since the last change. A cell starts at class 1: an object of no class has 0, so a
+  zeroed cell would answer for it (the C emitter takes the initializer `(scalar 0 long (const long 1)) (zero 8 32)` for
+  this). With `--thread-state` the test stays, a worker's cells being its own. As ATTR_SITE, it assumes nothing of the closed
+  world. DOOM Ruby: 53.37M to 52.52M instructions a frame (about 287k reads a frame, 3 instructions each); optcarrot is
+  unchanged. `attr_clear.rb`, and `attr_site.rb` for the changes one site must see.
 - ATTR_SELF_SITE (`--no-attr-self-site`): a call on self of no argument whose name the program has a reader for
   (`OP_SSEND0`, in a method or a block) has ATTR_SITE's cell and read before its lookup, as a send with a receiver has.
   The lookup's own cache is of one receiver object, so a method that runs on many objects (a Struct's method reading its

@@ -1,0 +1,1 @@
+- mrbbc: an inline attribute or Struct read no longer tests the method epoch; the runtime clears the site cells when it changes (ATTR_CLEAR, `--no-attr-clear`; `docs/notes/mrbbc-pathb.md`).

@@ -236,6 +236,8 @@ struct LowerOptions {
   bool no_attr_self_site = false;
   // ATTR_SITE off (--no-attr-site): a send of no argument whose name the program has a reader for always looks the method up
   bool no_attr_site = false;
+  // ATTR_CLEAR off (--no-attr-clear): an ATTR_SITE cell's code tests the method epoch itself
+  bool no_attr_clear = false;
   // CORE_REDEF: a program that defines again a method the core already has (a def or an alias of a core method's name in the
   // body of a reopened core class or module) is refused; --allow-core-redef lowers it. Module mode never refuses it (the
   // modules of an open world are not the whole program).

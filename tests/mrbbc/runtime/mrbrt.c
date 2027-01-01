@@ -3285,13 +3285,18 @@ RT_SHARED const char *class_name(const MV *v);
  * change of any method table, include list or superclass bumps the method cache's. */
 int mrbbc_rt_case_eq = 1; /* (CASE_GUARD, mrbrt.h) */
 unsigned long ivar_epoch = 1, meth_epoch = 1; /* (mrbbc_rt_ivar_epoch and mrbbc_rt_meth_epoch, RT_DIRECT) */
+/* ATTR_CLEAR (mrbbc_attr_site_learn_clear): the code of some ATTR_SITE cells does not test the method epoch, so a change of
+ * it takes their classes away. Every change of meth_epoch is METH_EPOCH_BUMP(). */
+static long attr_clear_n;
+static void attr_clear_all(void);
+#define METH_EPOCH_BUMP() (meth_epoch++, attr_clear_n != 0 ? attr_clear_all() : (void)0)
 /* The method cache's own epoch, METH_CACHE_EPOCH(name): meth_epoch also grows with each constant, and a program that starts
  * by defining thousands of methods and constants would look up every name again after each one. tables_epoch grows with every change
  * that may give any name another answer, and name_epochs with a method defined, or a module of it included, under a name of that start. Both only grow,
  * so their sum is a number that no earlier state of the two had. */
 #if MRBBC_SMALL_SYMBOLS
-#define METH_TABLES_CHANGED() ((void)(meth_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
-#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
+#define METH_TABLES_CHANGED() ((void)(METH_EPOCH_BUMP(), str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
+#define METH_NAME_CHANGED(name) ((void)(METH_EPOCH_BUMP(), str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
 #define METH_CACHE_EPOCH(name) meth_epoch
 #else
 static unsigned long tables_epoch = 1, name_epochs[8192];
@@ -3304,8 +3309,8 @@ static inline unsigned name_start(const char *name) {
   return h ^ h >> 13;
 }
 static inline unsigned long *name_epoch(const char *name) { return &name_epochs[name_start(name) & 8191]; }
-#define METH_TABLES_CHANGED() ((void)(meth_epoch++, tables_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
-#define METH_NAME_CHANGED(name) ((void)(meth_epoch++, ++*name_epoch(name), CASE_EQ_NAMED(name)))
+#define METH_TABLES_CHANGED() ((void)(METH_EPOCH_BUMP(), tables_epoch++, str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1))
+#define METH_NAME_CHANGED(name) ((void)(METH_EPOCH_BUMP(), ++*name_epoch(name), CASE_EQ_NAMED(name)))
 #define CASE_EQ_NAMED(name) \
   ((name)[0] == '=' ? (str_own_state = STR_OWN_UNSETTLED, mrbbc_rt_case_eq = 1) \
                     : (name)[0] == '!' || (name)[0] == '<' || (name)[0] == '>' ? (int)(str_own_state = STR_OWN_UNSETTLED) : 0)
@@ -4504,13 +4509,13 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
         r->split = (uint16_t)r->n;
       }
       r->n += (int)n;
-      meth_epoch++;
+      METH_EPOCH_BUMP();
       names_changed((MDef *)r, r->n - (int)n);
       return;
     }
   }
   r = gc_alloc(GC_RUN, sizeof *r);
-  meth_epoch++;
+  METH_EPOCH_BUMP();
   r->names = names;
   r->info = info;
   r->n = (int)n;
@@ -4758,7 +4763,7 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
   def_mutable(target, !(how == 0 || how == 2 || how == 3));
   if (methods_final && kind == OWNER_INSTANCE)
     for (i = 0; i < r->n; i++) core_method_final_check(owner, mrun_name(r, (int)i));
-  meth_epoch++;
+  METH_EPOCH_BUMP();
   *at = (MDef *)(uintptr_t)r;
   names_changed(*at, 0);
   for (i = 0; i < r->n; i++) set_owner(drow_read(r->names, r->info + rb * (size_t)i).w & 0x3fff, owner, kind);
@@ -4843,7 +4848,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
     }
     if (i > from) {
       MNRun *r = gc_alloc(GC_NRUN, sizeof *r);
-      meth_epoch++;
+      METH_EPOCH_BUMP();
       r->fmt = fmt;
       r->rows = row + (size_t)from * fmt->stride;
       r->n = (int)(i - from);
@@ -5253,7 +5258,7 @@ static void cls_list_put(MClass ***v, long *n, MClass *m) {
   (*v)[(*n)++] = m;
 }
 static void cls_list_add(MClass ***v, long *n, MClass *m) {
-  meth_epoch++;
+  METH_EPOCH_BUMP();
   names_changed_of(m, 0); /* an include or extend changes the lookup of the names the module has */
   cls_list_put(v, n, m);
 }
@@ -5358,7 +5363,7 @@ static void extend_native(const MV *self, MClass *m) {
       l->ext = x;
       /* the object's first module (an extend at each request of a server): the call sites that kept this object look again (one that
        * kept its class tests each object for a singleton), and no lookup kept by a class and a name changes */
-      if (o->kept) meth_epoch++;
+      if (o->kept) METH_EPOCH_BUMP();
       cls_list_put(&cls_x(x)->exts, &cls_x(x)->next_, m);
       return;
     }
@@ -5791,7 +5796,7 @@ static void module_sub_new(MV *dst, MClass *cls) {
   c->anon = 1;
   cls_x(c)->anon_id = ++anon_class_seq;
   if (cls != builtin_cls(BC_MODULE)) cls_x(c)->modcls = cls;
-  meth_epoch++; /* (no lookup of the new class is kept yet) */
+  METH_EPOCH_BUMP(); /* (no lookup of the new class is kept yet) */
   register_class(c);
   set_obj(dst, MRBBC_CLS, c);
 }
@@ -7468,7 +7473,7 @@ static int const_rom_link(MClass *c, MV *val, long k) {
     if (const_sym(*at) == sym) return 0;
   if (*at != e->next) return 0;
   *at = (MConst *)(uintptr_t)e;
-  meth_epoch++; /* the constant cache */
+  METH_EPOCH_BUMP(); /* the constant cache */
   if (obj) {
     /* the register gets the static object too, so every reference is to the constant's (the literal had no other) */
     const MV old = *val;
@@ -7650,7 +7655,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     c->defs = NULL;
     c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
     if (!is_module) inherit_members(c, sup);
-    meth_epoch++; /* (no lookup of the new class is kept yet) */
+    METH_EPOCH_BUMP(); /* (no lookup of the new class is kept yet) */
     c->is_module = is_module;
     c->is_native = 0;
     c->consts = NULL;
@@ -8127,7 +8132,7 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
 /* The constant sym of c, whose entry is e (NULL: a new one, private if priv), gets val */
 static void const_put(MClass *c, long sym, MConst *e, int priv, const MV *val) {
   world_change("set a constant");
-  meth_epoch++; /* the constant cache (and a class this names) */
+  METH_EPOCH_BUMP(); /* the constant cache (and a class this names) */
   if (e != NULL && e->rom) e = const_own(&c->consts, e);
   if (e == NULL) {
     e = const_alloc();
@@ -8194,7 +8199,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
   const_frozen_check(c, name);
   e = const_find_in(cls_xr(c)->sconsts, name);
   if (e != NULL && consts_final && consts_of_runtime == 0) const_final_raise(c, name);
-  meth_epoch++; /* the constant cache */
+  METH_EPOCH_BUMP(); /* the constant cache */
   if (e == NULL) {
     e = const_alloc();
     e->sym = intern(name);
@@ -8229,7 +8234,7 @@ void mrbbc_autoload_note(MV *dst, const MV *recv, const MV *name, const MV *path
     MConst *e = const_find_in(cls_xr(cls_of(recv))->autoloads, key);
     if (tag_of(&e->val) != MRBBC_STR) autoloads_waiting++;
     rc_set_item(&e->val, *path);
-    meth_epoch++; /* the constant cache: a scope that has the name now comes before an outer one */
+    METH_EPOCH_BUMP(); /* the constant cache: a scope that has the name now comes before an outer one */
     const_note(cls_of(recv), key);
     mrbbc_const_added();
   }
@@ -8435,7 +8440,7 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
       e = const_find(c, name);
     }
     const_frozen_check(c, name);
-    meth_epoch++;
+    METH_EPOCH_BUMP();
     if (e->rom) e = const_own(&c->consts, e);
     e->priv = 1;
   }
@@ -8628,7 +8633,7 @@ void mrbbc_scope_body(const MV *cls, int id) {
   MAry *a = scope_body_list(1);
   const MV list = ptr_value(MRBBC_ARY, a), at = int_value(id);
   mrbbc_setidx(&list, &at, cls);
-  meth_epoch++; /* (a body that runs again may open another class) */
+  METH_EPOCH_BUMP(); /* (a body that runs again may open another class) */
 }
 /* the class of the body whose number is at p; *end is past the number */
 static MClass *scope_body_class(const char *p, char **end) {
@@ -16114,7 +16119,7 @@ static void pk_arr_new(MV *dst, MClass *c, int64_t n, const void *src, int share
     k->name = "Struct::PackedArray";
     k->super = object_cls();
     pkarr_cls = k;
-    meth_epoch++;
+    METH_EPOCH_BUMP();
   }
   /* the array before its buffer: the collection the buffer's bytes bring about then finds it as an array's (pk_live) */
   o = gc_alloc(GC_OBJ, sizeof *o + sizeof(PkRef));
@@ -25301,6 +25306,33 @@ void mrbbc_attr_site_learn(void *site, void *cell, const MV *recv, const char *i
   return;
 refused:
   if (++s->refused > 64) s->refused = 64 + 1024;
+}
+/* ATTR_CLEAR: the taught cells, and the learning of one. A cell with no class holds 1, which no object's class is (an
+ * object of no class has 0), as the lowered code's initializer sets it. A worker thread's cells would be out of another
+ * thread's reach, but a threaded runtime links only programs lowered with --thread-state, whose code keeps the epoch test
+ * and never calls this. */
+static AttrSite **attr_clear_sites;
+static long attr_clear_cap;
+#define ATTR_SITE_NO_CLASS ((const MClass *)(uintptr_t)1)
+static void attr_clear_all(void) {
+  while (attr_clear_n > 0) attr_clear_sites[--attr_clear_n]->cls = ATTR_SITE_NO_CLASS;
+}
+void mrbbc_attr_site_learn_clear(void *site, void *cell, const MV *recv, const char *ivar, int id) {
+  AttrSite *s = site;
+  const int listed = s->cls != ATTR_SITE_NO_CLASS;
+  mrbbc_attr_site_learn(site, cell, recv, ivar, id);
+  if (listed || s->cls == ATTR_SITE_NO_CLASS) return;
+  if (attr_clear_n == attr_clear_cap) {
+    const long cap = attr_clear_cap != 0 ? 2 * attr_clear_cap : 64;
+    AttrSite **grown = realloc(attr_clear_sites, (size_t)cap * sizeof *grown);
+    if (grown == NULL) {
+      s->cls = ATTR_SITE_NO_CLASS;
+      return;
+    }
+    attr_clear_sites = grown;
+    attr_clear_cap = cap;
+  }
+  attr_clear_sites[attr_clear_n++] = s;
 }
 
 /* FLT_CONV (mrb_lower_insn.hpp's fconv_code): the builtin of no argument m on the Float d that an operator of the lowered
@@ -35857,7 +35889,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c->name = "Class";
   c->super = sup;
   inherit_members(c, sup);
-  meth_epoch++; /* (no lookup of the new class is kept yet) */
+  METH_EPOCH_BUMP(); /* (no lookup of the new class is kept yet) */
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
@@ -35969,7 +36001,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = "Data";
   c->super = builtin_cls(BC_DATA);
-  meth_epoch++; /* (no lookup of the new class is kept yet) */
+  METH_EPOCH_BUMP(); /* (no lookup of the new class is kept yet) */
   c->is_data = 1;
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
@@ -39044,7 +39076,7 @@ void mrbbc_struct_new(MV *dst, const MV *recv) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->name = "Struct";
   c->super = cls_of(&base);
-  meth_epoch++; /* (no lookup of the new class is kept yet) */
+  METH_EPOCH_BUMP(); /* (no lookup of the new class is kept yet) */
   c->is_struct = 1;
   c->anon = 1;
   cls_x(c)->anon_id = ++anon_class_seq;
@@ -46488,7 +46520,7 @@ int mrbbc_mmtk_weak(MmtkVisit visit, void *ctx) {
   gc_account();
   ivar_epoch++;
 #if METH_CACHE_PRUNE
-  meth_epoch++;
+  METH_EPOCH_BUMP();
   meth_cache_prune();
 #else
   METH_TABLES_CHANGED();
@@ -46874,7 +46906,7 @@ static void gc_collect(void) {
 #else
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
 #if METH_CACHE_PRUNE
-  meth_epoch++; /* (the call sites look again; meth_cache_prune takes care of the table) */
+  METH_EPOCH_BUMP(); /* (the call sites look again; meth_cache_prune takes care of the table) */
 #else
   METH_TABLES_CHANGED();
 #endif
@@ -53959,7 +53991,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           rc_push_item(dst, e->val);
           *pp = (*pp)->next;
           if (tag_of(dst) == MRBBC_CLS && named_in(cls_of(dst), cls_of(recv), key)) class_remove(cls_of(dst), 1);
-          meth_epoch++; /* the constant caches */
+          METH_EPOCH_BUMP(); /* the constant caches */
           return;
         }
       }

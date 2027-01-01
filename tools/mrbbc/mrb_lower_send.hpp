@@ -688,9 +688,14 @@ bool attr_site_wanted(const Shared &sh, const std::string &name, unsigned n, uns
   return g_attr_site && g_rt_direct && g_value_bytes == 8 && g_pointer_bytes == 8 && !g_compact && !g_no_ic && !g_rc_counts &&
          !g_no_sym_names && !g_strip_symtab && n == 0 && k == 0 && !has_blk && mode == SendMode::kDirect && attr_site_name(sh, name);
 }
+// ATTR_CLEAR: the site's code does not test the method epoch, as the runtime takes the cell's class away when the epoch
+// moves (mrbbc_attr_site_learn_clear); 1 is the class of a cell with none. A worker thread's cells are its own, which the
+// thread that moves the epoch cannot reach: --thread-state keeps the test.
+bool attr_clear() { return g_attr_clear && !g_thread_state; }
 std::string attr_site_cell(Shared &sh) {
   const std::string item = "mrbbc_attrsite" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << item << "\" (array 40 char) 40 8 (static)" << cache_cell_tls() << " (init (zero 0 40)))\n";
+  sh.data << "(global \"" << item << "\" (array 40 char) 40 8 (static)" << cache_cell_tls() << " (init "
+          << (attr_clear() ? "(scalar 0 long (const long 1)) (zero 8 32)" : "(zero 0 40)") << "))\n";
   return "@\"" + item + "\"";
 }
 // ATTR_SITE's read: the receiver is an object of the cell's class, in the cell's method epoch, with none of an object's rarer
@@ -719,8 +724,10 @@ void emit_attr_site(Ctx &c, const std::string &cell, const std::string &recv, co
   when(let("bool", "(eq unsigned_char " + kind + " (const unsigned_char " + num(kGcObj) + "))"));
   const std::string cls = let("long", "(load long " + let("(ptr long)", "(offset " + p + " 0)") + ")");
   when(let("bool", "(eq long " + cls + " " + cell_word(0) + ")"));
-  const std::string cur = let("long", "(load long @\"mrbbc_rt_meth_epoch\")");
-  when(let("bool", "(eq long " + cur + " " + cell_word(8) + ")"));
+  if (!attr_clear()) {
+    const std::string cur = let("long", "(load long @\"mrbbc_rt_meth_epoch\")");
+    when(let("bool", "(eq long " + cur + " " + cell_word(8) + ")"));
+  }
   const std::string iv = let("long", "(load long " + let("(ptr long)", "(offset " + p + " " + num(kObjIv) + ")") + ")");
   when(let("bool", "(eq long " + iv + " (const long 0))"));
   const std::string ns = let("unsigned_char", "(load unsigned_char " + let(P, "(offset " + p + " " + num(kObjNslot) + ")") + ")");
@@ -757,7 +764,7 @@ void emit_attr_site(Ctx &c, const std::string &cell, const std::string &recv, co
 std::string attr_site_learn_ir(Ctx &c, const std::string &args) {
   const std::string np = c.fresh(), nd = c.fresh(), live = c.fresh(), less = c.fresh();
   return "(let " + np + " (ptr long) (offset " + c.attr_cell + " 32)) (let " + nd + " long (load long " + np + ")) (let " + live +
-         " bool (le.s long " + nd + " (const long 64))) (if " + live + " (then (eval (call void &\"mrbbc_attr_site_learn\" " +
+         " bool (le.s long " + nd + " (const long 64))) (if " + live + " (then (eval (call void &\"mrbbc_attr_site_learn" + (attr_clear() ? "_clear" : "") + "\" " +
          c.attr_cell + " " + c.attr_sendic + " " + args + "))) (else (let " + less + " long (wsub long " + nd +
          " (const long 1))) (store long " + np + " " + less + ")))";
 }
