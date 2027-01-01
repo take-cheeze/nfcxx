@@ -648,7 +648,7 @@ while !args.empty?
     optsize = 1 if %w[-Os -Oz].include?(optlvl)
     unless passes_given == 1
       passes = case optlvl
-               when "-O0" then "eh-cleanup" # no optimization passes and no vectorizing; only --strip-leaf-eh, the EH hygiene the emitter relies on (pathb-cg's local passes still run: it has no -O0 mode)
+               when "-O0" then "inline" # bisect: -O0 with eh-cleanup alone broke thread_local in a new thread (cxx-driver); inline-only until the pass at fault is found
                when "-Og" then "inline" # inline only, with the tight caps below, no vectorizing
                else "inline,hoist-pure"
                end
@@ -1074,9 +1074,7 @@ elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].
       irpasses << "--#{p}"
       irpasses = ["--prune-unused", "--strip-leaf-eh", *irpasses] if p == "inline"
     end
-    # -O0's eh-cleanup: --strip-leaf-eh alone (no prune, no frame shrinking, no optimization): without it a -fno-exceptions
-    # unit keeps __gxx_personality_v0 (driver-vec-loops)
-    irpasses = ["--strip-leaf-eh"] if passes == "eh-cleanup"
+    # (eh-cleanup, --strip-leaf-eh alone, broke thread_local in a new thread when -O0 used it; see the -O0 mapping above)
     # the inlined bodies bracket their slots with scope facts (the SSA emitter shares the slots), unless the checks keep every slot
     irpasses << "--scope-facts" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && passes.include?("inline")
     # A caller over this many IR nodes takes in no more copies (pathb-ir-opt --max-caller): on Lean's generated C one function
