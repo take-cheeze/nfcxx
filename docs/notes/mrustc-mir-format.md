@@ -1,8 +1,8 @@
 # mrustc's monomorphised MIR, as nfcxx reads it
 
 The interface between mrustc and nfcxx's Rust back ends is the text mrustc's `monomir` code generator writes
-(`-C codegen-type=monomir`, `prog.mir`). `scripts/monomir-to-pathb.rb` reads it to compile or borrow-check, and
-`scripts/mrustc-mir.rb` to translate to Lean ([mrustc-lean.md](mrustc-lean.md)). This note is what a reader may rely on.
+(`-C codegen-type=monomir`, `prog.mir`). `scripts/monomir-to-pathb.rb` reads it to compile or borrow-check (and the checker's input is what
+[pathb-lean.md](pathb-lean.md) translates to Lean). This note is what a reader may rely on.
 
 ## The facts for checking
 
@@ -51,6 +51,3 @@ Statements, then one terminator.
 - **Rvalues**: an operand (`=PLACE`, or a constant such as `+1 i32`, `1 usize`, `"a"`), `&PLACE`, `&mut PLACE`,
   `BINOP a OP b`, `UNIOP OP a`, `CAST PLACE as TYPE`, `ENUM SYM i { ... }`, `UNION`, `{ a, b, }: SYM` (struct),
   `( a, b, )`, `[ a, b, ]`, `MAKEDST`, `DSTPTR`, `DSTMETA`, `ADDROF SYM`.
-
-`tests/mrustc-lean/loans.sh` reads the dumps of all the borrow-checking cases and fails on a line of a program's
-function that starts with a word not listed here, so a change of the pinned mrustc that adds a statement is noticed.

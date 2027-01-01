@@ -17,7 +17,7 @@ lean_lib LeanPathB where
   roots := #[`LeanPathB]
   precompileModules := true
 
--- What the Rust programs translated by scripts/mrustc-to-lean.rb import (docs/notes/mrustc-lean.md).
+-- What the Rust programs translated by scripts/pathb-to-lean.rb import (docs/notes/pathb-lean.md).
 lean_lib RustModel where
   roots := #[`RustModel]
 

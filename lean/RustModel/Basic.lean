@@ -3,7 +3,7 @@ import Lean.Elab.Tactic.Basic
 import Lean.Meta.Match.MatcherApp.Basic
 
 /-!
-What the definitions written by `scripts/mrustc-to-lean.rb` are made of (docs/notes/mrustc-lean.md): the result of a
+What the definitions written by `scripts/pathb-to-lean.rb` are made of (docs/notes/pathb-lean.md): the result of a
 Rust function, the operations that can fail, the standard-library calls the translator knows with the specification
 of each, and the `progress` tactic that steps through a translated body one specification at a time.
 -/
@@ -59,6 +59,16 @@ theorem Holds.eq {α : Type} {m : Result α} {v : α} (h : Holds m (· = v)) : m
   exact e
 
 /-! ## Operations that can fail -/
+
+/-- The index `i` into an array of `n` elements; out of bounds is the failure `e` (a panic in Rust, undefined
+behaviour in C++). -/
+def index (e : Panic) (n : Nat) (i : Int) : Result (Fin n) :=
+  if h : 0 ≤ i ∧ i.toNat < n then ok ⟨i.toNat, h.2⟩ else fail e
+
+@[rust_spec] theorem index_spec {e : Panic} {n : Nat} {i : Int} (h0 : 0 ≤ i) (h1 : i.toNat < n) :
+    Holds (index e n i) (fun k => k.val = i.toNat) := by
+  simp only [index, dif_pos (And.intro h0 h1)]
+  exact ⟨_, rfl, rfl⟩
 
 /-- `/` on unsigned integers. -/
 def udiv {α : Type} [Div α] [OfNat α 0] [DecidableEq α] (x y : α) : Result α :=

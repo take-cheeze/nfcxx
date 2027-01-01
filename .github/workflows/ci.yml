@@ -603,9 +603,9 @@ jobs:
             mrustc:
             - "tests/mrustc/**"
             - "tests/mrustc-borrow/**"
-            - "tests/mrustc-lean/**"
-            - "tests/cpp-lean/**"
-            - "scripts/cpp-to-lean.rb"
+            - "tests/pathb-lean/**"
+            - "scripts/pathb-to-lean.rb"
+            - "scripts/pathb-borrowck.rb"
             - "scripts/lean-cfg.rb"
             - "tools/pathb-proof/lib/ir_parse.rb"
             - "tools/pathb-proof/lib/sexp.rb"
@@ -1333,13 +1333,8 @@ jobs:
           sh elan-init.sh -y --default-toolchain "$(cat lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      - name: Rust functions as Lean definitions
-        run: tests/mrustc-lean/run.sh
-
-      - name: The Lean translator's own loan check, on the borrow checker's cases
-        run: tests/mrustc-lean/loans.sh
-
-      # C++ functions as Lean definitions (scripts/cpp-to-lean.rb): the front end of the Path B harness and this Lean.
+      # Borrow-checked Path B IR as Lean definitions (scripts/pathb-to-lean.rb): C++ through the Path B harness's front
+      # end, Rust through mrustc.
       - name: Submodule (the C++ front end)
         run: git submodule update --init --depth 1 3rd/edg
 
@@ -1360,8 +1355,8 @@ jobs:
           PATHB_JOBS: "4"
         run: scripts/setup-pathb.sh
 
-      - name: C++ functions as Lean definitions
-        run: tests/cpp-lean/run.sh
+      - name: C++ and Rust functions as Lean definitions
+        run: tests/pathb-lean/run.sh
 
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby

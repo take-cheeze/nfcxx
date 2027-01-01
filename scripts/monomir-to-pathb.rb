@@ -459,6 +459,13 @@ def std_instance?(name)
   $std_instances[name]
 end
 
+# --borrow: the checker's IR approximates some of what a function does, which is enough to check it and not enough to
+# say what it computes: a container as one element, a slice without its indexes, a panic left out. What is lowered so
+# is recorded here, for a reader of the values (--abstracted).
+def abstracted(why)
+  $abstracted_why ||= why if $borrow
+end
+
 def program_item?(name)
   return true if $iter_checked && $iter_checked[pb_sym(name)] # (a library function with a body from monomir-iter.rb)
   return false if $borrow && std_instance?(name)
@@ -4493,6 +4500,7 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
         stmts << "(store bool %#{r2} %#{ro})"
       end
     when "offset"
+      abstracted("arithmetic on a raw pointer")
       if arg_vals.size >= 2
         dty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "(ptr unsigned_char)"
         ety = iparams[0] ? iparams[0].sub(/^\*(const|mut|move)\s+/, "") : "u8"
@@ -4559,6 +4567,7 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
         end
       end
     when "arith_offset"
+      abstracted("arithmetic on a raw pointer")
       if arg_vals.size >= 2
         dty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "(ptr unsigned_char)"
         ety = iparams[0] ? iparams[0].sub(/^\*(const|mut|move)\s+/, "") : "u8"
@@ -4741,6 +4750,7 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
       else
         ($unknown_intrinsics ||= {})["#{iname}<#{t}>"] = true
         stmts << "(eval (call void &\"abort\"))" unless $borrow
+        abstracted("an intrinsic it leaves out")
       end
     when "cttz", "cttz_nonzero", "ctlz", "ctlz_nonzero", "ctpop", "compare_bytes"
       ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "unsigned_long"
@@ -5033,6 +5043,7 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
     else
       ($unknown_intrinsics ||= {})[iname] = true
       stmts << "(eval (call void &\"abort\"))" unless $borrow
+      abstracted("an intrinsic it leaves out")
     end
     stmts << "(goto #{retblk.inspect})"
   elsif indirect_callee
@@ -5040,12 +5051,14 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
   elsif $borrow && (guard = MonomirStd.guard_call(pb_sym(fexpr))) &&
         (low = MonomirStd.lower_guard(guard, pb_sym(fexpr), dest_addr, arg_vals.map(&:first), regi, types))
     # RefCell's borrow guards (scripts/monomir-std.rb): the stores and loads of the references they keep.
+    abstracted("a library call replaced by the checker's model of it")
     stmts.concat(low[0])
     regi = low[1]
     store_dest.call(low[2]) if low[2]
     stmts << "(goto #{retblk.inspect})"
   elsif $borrow && dest_addr && (std_kind = MonomirStd.inline(pb_sym(fexpr)))
     # A standard library constructor that keeps references (scripts/monomir-std.rb): its stores.
+    abstracted("a library call replaced by the checker's model of it")
     low, regi = MonomirStd.lower(std_kind, dest_addr, arg_vals.map(&:first), regi)
     stmts.concat(low)
     stmts << "(goto #{retblk.inspect})"
@@ -5056,6 +5069,7 @@ def emit_call_stmt(ln, blocks, bn, body, byte_scans, clear_regs, iterator_paths,
     unless llvm == "llvm.x86.sse2.pause"
       ($unknown_intrinsics ||= {})[llvm] = true
       stmts << "(eval (call void &\"abort\"))" unless $borrow
+      abstracted("an intrinsic it leaves out")
     end
     stmts << "(goto #{retblk.inspect})"
   else
@@ -5376,7 +5390,14 @@ if (i = argv.index("--ast"))
   $ast_src = File.read(argv[i + 1])
   argv.slice!(i, 2)
 end
-abort "usage: #{$0} [--borrow [--hir FILE] [--ast FILE]] INPUT.mir [OUTPUT.ir]" if argv.empty?
+# --abstracted FILE (with --borrow): write the functions the IR only approximates, a line each: name, tab, why.
+$abstracted = {}
+abstracted_path = nil
+if (i = argv.index("--abstracted"))
+  abstracted_path = argv[i + 1]
+  argv.slice!(i, 2)
+end
+abort "usage: #{$0} [--borrow [--hir FILE] [--ast FILE] [--abstracted FILE]] INPUT.mir [OUTPUT.ir]" if argv.empty?
 input = argv[0]
 outpath = argv[1]
 src = File.read(input)
@@ -5681,7 +5702,12 @@ lower_one = lambda do |fn|
     body = MonomirScalarize.scalarize_enums(body, types)
     body = MonomirScalarize.scalarize_pairs(body, types)
   end
-  body = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params) if $borrow
+  $abstracted_why = nil
+  if $borrow
+    written = body
+    body = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params)
+    abstracted("a Box or a container rewritten as the checker's model") if body != written
+  end
   $lit_slots = []
   $cur_ret = ret
   $agg_ret = agg_ret && !big_ret
@@ -5692,6 +5718,9 @@ lower_one = lambda do |fn|
   $ret_reg = nil
   locals = []
   body.scan(/^\tlet (.+?): (.+);$/) { |n, t| locals << [n.strip, t.strip] }
+  if $borrow && [*params, ret, *locals.map { |l| l[1] }].any? { |t| MonomirStd.fat_elem(t, types) }
+    abstracted("a slice or a str, whose indexes and length the checker does not keep")
+  end
   blocks = {}
   body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m) do |num, content|
     blocks[num] = content
@@ -6476,6 +6505,8 @@ lower_one = lambda do |fn|
         kind = ln[/\A\w+/].to_s
         ($unknown_intrinsics ||= {})[kind.start_with?("ASM") ? "asm!" : "the statement #{kind}"] = true
         stmts << "(eval (call void &\"abort\"))"
+      else
+        abstracted("a statement it skips")
       end
       # A call moves its arguments after reading them, before its goto. Its result is complete there,
       # and owes the drops of its obligations.
@@ -6521,6 +6552,7 @@ lower_one = lambda do |fn|
     slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded
   end
   settle_reborrows(stmts) if $borrow
+  $abstracted[name] = $abstracted_why if $abstracted_why
   func_text = []
   func_text << "(function #{name.inspect}"
   func_text << "  (ret #{$fat_ret ? "(ptr #{$fat_ret})" : pathb_ret})"
@@ -6683,6 +6715,7 @@ if $borrow
   laid_out = records.select { |n, r| r && (used.include?(n) || !MonomirStd::LAYOUTS.key?(n)) }
   layout_lines = laid_out.values + MonomirStd.interior_forms(laid_out, types) + std_lines
   lines.insert(1, *layout_lines) unless layout_lines.empty?
+  File.write(abstracted_path, $abstracted.map { |n, why| "#{n}\t#{why}\n" }.join) if abstracted_path
   File.write(outpath, lines.join("\n") + "\n") if outpath
   puts lines.join("\n") unless outpath
   exit 0

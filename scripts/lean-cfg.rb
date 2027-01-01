@@ -1,4 +1,4 @@
-# What the translators to Lean share (scripts/mrustc-to-lean.rb, scripts/cpp-to-lean.rb): a function as a graph of
+# The graph work of the translation to Lean (scripts/pathb-to-lean.rb): a function as a graph of
 # blocks numbered from 0, its liveness, the blocks that become definitions of their own, and the definitions in order.
 require "set"
 

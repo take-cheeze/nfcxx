@@ -1,4 +1,4 @@
--- What the Rust program prints (tests/mrustc-lean/run.sh compares the two).
+-- What the Rust program prints (tests/pathb-lean/run.sh compares the two).
 #eval (Refs.twice 5 >>= fun r => pure r.1 : Rust.Result _)
 #eval (Refs.mix ⟨3, 10⟩ 4 >>= fun r => pure r.1 : Rust.Result _)
 #eval (Refs.mix ⟨3, 10⟩ 4 >>= fun r => pure (r.2.a, r.2.b) : Rust.Result _)

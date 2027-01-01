@@ -7,7 +7,7 @@ functions link against mrustc's gcc-built objects. With `MRUSTC_MONOMIR_OWN=1` e
 translated (static), so the standard library code the program reaches runs through QBE too. The [C route](mrustc-frontend.md) documents the earlier cproc pipeline.
 
 Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
-`take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It then applies the inline metadata and
+`take-cheeze/mrustc` at `9ccc5e05` on `thepowersgang/mrustc` at `a183c7b4`. It then applies the inline metadata and
 field layout changes through `faadb37e`, followed by `scripts/mrustc-inline.patch`,
 `scripts/mrustc-reader.patch`, `scripts/mrustc-frontend.patch`, `scripts/mrustc-instances.patch`
 ([mrustc-speed.md](mrustc-speed.md)), `scripts/mrustc-borrow-facts.patch` (the borrow checker's facts in

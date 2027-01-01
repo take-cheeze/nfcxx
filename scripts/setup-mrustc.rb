@@ -18,7 +18,7 @@ src = "#{work}/src"
 # Verify the complete tree including the inline metadata, the leaf inliner and the frontend patches.
 url = ENV["MRUSTC_REPO"]
 url = "https://github.com/take-cheeze/mrustc" if url.nil? || url.empty?
-tree = "57fbb72cf5830e62fbead147788f78fbbd691ab0"
+tree = "f22fa42637e71a71c21715430e60ff26202042f1"
 stamp = "#{work}/built-tree"
 jobs = ENV["PARLEVEL"]
 jobs = Etc.nprocessors.to_s if jobs.nil? || jobs.empty?

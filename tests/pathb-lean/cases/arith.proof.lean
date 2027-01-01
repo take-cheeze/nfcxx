@@ -4,7 +4,7 @@ open Cxx (Signed)
 
 /-- Each operation that would be undefined is reported, not wrapped. -/
 theorem sum_to_zero : sum_to 0 = Rust.ok 0 := by
-  simp [sum_to, sum_to.loop1, sum_to.join15, Int32.le_iff_toInt_le]
+  simp [sum_to, sum_to.loop1, sum_to.join3, sum_to.join4, Int32.le_iff_toInt_le]
 
 theorem twice_spec (v : Int32) (h : -2147483648 ≤ v.toInt ∧ v.toInt + 4 ≤ 2147483647) :
     Rust.Holds (twice v) (fun r => r.toInt = v.toInt + 4) := by

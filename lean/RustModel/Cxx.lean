@@ -1,7 +1,7 @@
 import RustModel.Basic
 
 /-!
-The operations of C++ that `scripts/cpp-to-lean.rb` writes. Undefined behaviour is a failure of `Cxx.Result`, so a
+The operations of C++ that `scripts/pathb-to-lean.rb` writes for C++. Undefined behaviour is a failure of `Cxx.Result`, so a
 theorem that a function returns (`Rust.Holds`) also says that the run has none of it.
 -/
 

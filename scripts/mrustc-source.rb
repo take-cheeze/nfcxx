@@ -3,7 +3,7 @@ require "open3"
 require "tmpdir"
 
 src, url, tree = ARGV
-fork = "6c360afd9c45c8fdec0f14b559def94dddff8352"
+fork = "9ccc5e0537aef1efc313fb692ffd47816049dcf6"
 # The next two fork commits preserve inline hints and emit field type records.
 inline = "faadb37e2f71b07ec132090ff5f0b9b55b2cc6e8"
 base = "d85e86b199e2522d74bee19efa6ebf3af596270f"

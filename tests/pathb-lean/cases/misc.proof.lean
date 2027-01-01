@@ -1,4 +1,4 @@
--- What the Rust program prints (tests/mrustc-lean/run.sh compares the two).
+-- What the Rust program prints (tests/pathb-lean/run.sh compares the two).
 #eval Misc.gcd 1071 462
 #eval Misc.div_rem (-17) 5
 #eval Misc.triangle 9
@@ -23,11 +23,11 @@ theorem div_rem_spec (a b : Int32) (h : b ≠ 0) (ho : ¬(a = Int32.minValue ∧
 /-- The loop of `gcd` returns the greatest common divisor, whatever the two values: it ends because the second one
 decreases, which is proved here and was not needed to define it. -/
 theorem gcd_loop (b : Nat) : ∀ (x y : UInt64), y.toNat = b →
-    Rust.Holds (gcd.loop1 x y) (fun r => r.toNat = Nat.gcd y.toNat x.toNat) := by
+    Rust.Holds (gcd.loop2 x y) (fun r => r.toNat = Nat.gcd y.toNat x.toNat) := by
   induction b using Nat.strongRecOn with
   | ind b ih =>
     intro x y hb
-    rw [gcd.loop1]
+    rw [gcd.loop2]
     by_cases hy : y = 0
     · subst hy
       exact ⟨x, by simp, by simp⟩
