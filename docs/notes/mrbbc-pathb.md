@@ -6550,6 +6550,10 @@ need gathers through the boxed Floats with a kind test a lane, and vector types 
 not have (`vec.cpp` and VEC_LOOPS take loops of Integers without such tests), for loops that are about 7% of the frame
 together; it is not expected to pay.
 
+**An inline index** (`open_if_element`: `a[i]`, `a[i] = v`, a String's bytes) tests `i` against the size first and takes
+`i + size` only when that fails, so the usual index pays no sign mask. pathb-cg makes a conditional move of it (about one
+instruction less an access): DOOM Ruby 54.74M to 54.50M instructions a frame, optcarrot 33.54M to 33.44M.
+
 ### DOOM Ruby's render benchmark
 
 `tests/bc2cpp/run_doom.sh` builds [DOOM Ruby](https://github.com/khasinski/doom)'s headless benchmark (`bin/doom --bench`:
