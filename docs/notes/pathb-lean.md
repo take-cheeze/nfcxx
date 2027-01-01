@@ -25,6 +25,9 @@ It exits 1 or 3 and writes nothing when `pathb-borrowck` rejects or refuses the 
   Rust tuple a product.
 - A Rust enum (the checker gives only its size) is a record of the parts the program reads and writes, named by
   offset and type: `b0_uint8` is usually the tag. A function that would need two types in the same bytes is left out.
+- An array of fixed size is a `Vector`. An index not known before the program runs is checked where the element's
+  address is taken (`Rust.index`), and a function that keeps a reference to an element while that index changes is
+  left out. Slices are left out: the checker's IR does not keep the index into one.
 - A C++ method takes `this` as a reference parameter. A constructor returns the object it makes, and must give every
   member a value.
 - Rust's drops run nothing here, so in a program with a `Drop` of its own the functions that drop a value are left
@@ -58,6 +61,7 @@ function out. Two borrows of one object may both be read; writing one ends the o
 | `/` or `%` by zero; `MIN / -1`, `MIN % -1` | `.divByZero`, `.divOverflow` |
 | a shift amount below zero or not below the width | `.undefined` |
 | `__builtin_unreachable`; the end of a non-void C++ function | `.undefined` |
+| an array index out of range | C++ `.undefined`, Rust `.explicit` |
 | a Rust panic function of `core` | `.explicit` |
 
 C++ is asked for checked operations (`NFCXX_IR_OVERFLOW=trap`), although nfcxx compiles signed overflow as
@@ -67,7 +71,7 @@ specifications of the checked operations and of division.
 ## Left out
 
 A function outside the subset is left out with the reason, and so is each function that calls it: pointers kept in
-memory, arithmetic on pointers, C++ pointer parameters other than `this`, arrays, slices, globals, floating point,
+memory, arithmetic on pointers, C++ pointer parameters other than `this`, slices, globals, floating point,
 unions, C++ exceptions, indirect and library calls (but `wrapping_*`, unsigned `saturating_*` and arithmetic through
 references to integers), mutual recursion, and a program with too many paths to write out. Rust's `main` is usually left out (`println!`).
 
@@ -79,3 +83,6 @@ rejected or left out; a theorem says nothing about a caller outside that does.
 The front ends (EDG, mrustc), their IR writers, the checker and the translator: none is proved. What runs is what a
 back end makes of the IR, not the Lean definition. `tests/pathb-lean` compares the two on C++ calls and on what the
 Rust cases print, and holds proofs to Lean's own three axioms.
+
+The checker refuses some programs with arrays before the translator sees them: C++ indexing of an array inside a
+struct, and a call that passes an array to a function that indexes it with an unknown index.

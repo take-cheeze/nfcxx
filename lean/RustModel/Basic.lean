@@ -60,6 +60,16 @@ theorem Holds.eq {α : Type} {m : Result α} {v : α} (h : Holds m (· = v)) : m
 
 /-! ## Operations that can fail -/
 
+/-- The index `i` into an array of `n` elements; out of bounds is the failure `e` (a panic in Rust, undefined
+behaviour in C++). -/
+def index (e : Panic) (n : Nat) (i : Int) : Result (Fin n) :=
+  if h : 0 ≤ i ∧ i.toNat < n then ok ⟨i.toNat, h.2⟩ else fail e
+
+@[rust_spec] theorem index_spec {e : Panic} {n : Nat} {i : Int} (h0 : 0 ≤ i) (h1 : i.toNat < n) :
+    Holds (index e n i) (fun k => k.val = i.toNat) := by
+  simp only [index, dif_pos (And.intro h0 h1)]
+  exact ⟨_, rfl, rfl⟩
+
 /-- `/` on unsigned integers. -/
 def udiv {α : Type} [Div α] [OfNat α 0] [DecidableEq α] (x y : α) : Result α :=
   if y = 0 then fail .divByZero else ok (x / y)

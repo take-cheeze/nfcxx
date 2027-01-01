@@ -68,6 +68,8 @@ module PathbLean
     Layout = Struct.new(:lean, :size, :fields, :bytes)
     # The type of a field found by its use, not declared by the layout.
     Keyed = Struct.new(:key)
+    # In a field path, an array element chosen at run time: the variable holding the checked index.
+    Dyn = Struct.new(:var)
 
     attr_reader :structs, :used
 
@@ -120,6 +122,12 @@ module PathbLean
       h = PathbLean.head(node)
       return key(node[1]) if h == "const" || h == "volatile"
 
+      if h == "array"
+        count = Integer(node[1].to_s)
+        PathbLean.refuse("an array of #{count} elements") unless count.between?(1, 256)
+        return "A:#{count}:#{key(node[2])}"
+      end
+
       if h == "struct"
         name = PathbLean.text(node[1])
         @structs[name] or PathbLean.refuse("the struct #{name}")
@@ -142,6 +150,26 @@ module PathbLean
       key.start_with?("S:") && @structs[key[2..]].bytes
     end
 
+    # [number of elements, element type] of an array type, or nil.
+    def array(key)
+      m = key.match(/\AA:(\d+):(.*)\z/) or return nil
+      [m[1].to_i, m[2]]
+    end
+
+    # Whether a value of the type needs `default` to start from.
+    def record?(key)
+      key.start_with?("S:", "A:")
+    end
+
+    # The type of the array at `offset` of `whole` whose elements have size `stride`, or nil.
+    def array_at(whole, offset, stride)
+      return whole if offset == 0 && array(whole) && size(array(whole)[1]) == stride
+      return nil if bytes?(whole)
+
+      f = fields(whole).find { |x| offset >= x.offset && offset < x.offset + size(key(x.type)) }
+      f && array_at(key(f.type), offset - f.offset, stride)
+    end
+
     # mrustc's record of a tuple of two or more: a product in Lean.
     def tuple?(key)
       key.start_with?("S:ZRTT") && fields(key).size >= 2
@@ -153,22 +181,36 @@ module PathbLean
       return "(#{fields(key).map { |f| lean(self.key(f.type)) }.join(' × ')})" if tuple?(key)
       return @structs[key[2..]].lean if key.start_with?("S:")
 
+      if (a = array(key))
+        elem = lean(a[1])
+        elem = "(#{elem})" if elem.include?(" ") && !elem.start_with?("(")
+        return "Vector #{elem} #{a[0]}"
+      end
+
       INTS[key][0]
     end
 
     def size(key)
       return 1 if key == "bool"
       return @structs[key[2..]].size if key.start_with?("S:")
+      return array(key)[0] * size(array(key)[1]) if array(key)
 
       INTS[key][1] / 8
     end
 
+    # The fields of a struct, or the elements of an array, whose names are their indexes.
     def fields(key)
-      key.start_with?("S:") ? @structs[key[2..]].fields : []
+      return @structs[key[2..]].fields if key.start_with?("S:")
+
+      count, elem = array(key)
+      return [] unless count
+
+      Array.new(count) { |k| Field.new(k, k * size(elem), Keyed.new(elem)) }
     end
 
     # `base.field`, of a value of type `whole`.
     def project(base, whole, field)
+      return "#{base}[#{field.is_a?(Dyn) ? field.var : field}]" if array(whole)
       return "#{base}.#{PathbLean.lean_name(field)}" unless tuple?(whole)
 
       i = fields(whole).index { |f| f.name == field }
@@ -177,6 +219,10 @@ module PathbLean
 
     # `base` with one field replaced.
     def updated(base, whole, field, value)
+      if array(whole)
+        at = field.is_a?(Dyn) ? "#{field.var}.val #{value.match?(/\A[\w.\[\]«»]+\z/) ? value : "(#{value})"} #{field.var}.isLt" : nil
+        return "#{base}.set #{at || "#{field} (#{value})"}"
+      end
       return "{ #{base} with #{PathbLean.lean_name(field)} := #{value} }" unless tuple?(whole)
 
       "(#{fields(whole).map { |f| f.name == field ? value : project(base, whole, f.name) }.join(', ')})"
@@ -187,7 +233,7 @@ module PathbLean
       return [] if offset == 0 && (want.is_a?(Integer) ? size(whole) == want : whole == want)
 
       if bytes?(whole)
-        PathbLean.refuse("a part of an enum that is not a number") if want.is_a?(Integer) || want.start_with?("S:")
+        PathbLean.refuse("a part of an enum that is not a number") if want.is_a?(Integer) || want.start_with?("S:", "A:")
         name = "b#{offset}_#{lean(want).downcase}"
         list = @structs[whole[2..]].fields
         unless list.any? { |x| x.name == name }
@@ -207,12 +253,12 @@ module PathbLean
     end
 
     def at(whole, path)
-      path.reduce(whole) { |t, n| key(fields(t).find { |f| f.name == n }.type) }
+      path.reduce(whole) { |t, n| n.is_a?(Dyn) ? array(t)[1] : key(fields(t).find { |f| f.name.to_s == n.to_s }.type) }
     end
 
     # Every scalar part under a type, as field paths.
     def leaves(key)
-      return [[]] unless key.start_with?("S:") && !bytes?(key)
+      return [[]] unless record?(key) && !bytes?(key)
 
       fields(key).flat_map { |f| leaves(self.key(f.type)).map { |p| [f.name] + p } }
     end
@@ -355,7 +401,9 @@ module PathbLean
     def stmt(s, brk, cont)
       case head(s)
       when "loc", "nonnull", "assign-whole", "infer-intact", "result-sources", "readonly", "drop-live", "drop-state", "drop-state-if-live",
-           "drop-vacant", "drop-maybe" then nil
+           "drop-vacant", "drop-maybe",
+           # (an index is checked where it is used, against the array it indexes)
+           "bounds" then nil
       when "block" then stmts(s[1..], brk, cont)
       when "if" then branch(s, brk, cont)
       when "loop" then loop_stmt(s)
@@ -553,7 +601,7 @@ module PathbLean
     end
 
     def declare_result
-      @code << [:decl, "ret__", @ret] if @ret.start_with?("S:")
+      @code << [:decl, "ret__", @ret] if @types.record?(@ret)
     end
 
     def term(t, request)
@@ -632,7 +680,9 @@ module PathbLean
       case head(node)
       when "offset"
         base = pointer(node[1]) or PathbLean.refuse("arithmetic on a null pointer")
-        [base[0], base[1] + Integer(node[2].to_s)]
+        PathbLean.refuse("a part of a pointer variable") if base[0] == :slot
+        [base[0], base[1] + Integer(node[2].to_s), *base[2..]]
+      when "index" then element(node)
       when "null" then nil
       # The same bytes seen as another type: what is read there is checked where it is read.
       when "bitcast" then pointer(node[2])
@@ -652,6 +702,41 @@ module PathbLean
       end
     end
 
+    # &base[index]: a constant index in bounds is an offset; another is checked here, and the place is
+    # [root, offset, [offset of the array, the checked index, size of an element, type of the array]].
+    def element(node)
+      base = pointer(node[1]) or PathbLean.refuse("an index into a null pointer")
+      root, offset, dyn = base
+      PathbLean.refuse("two indexes not known before the program runs") if dyn || root == :slot
+      stride = Integer(node[3].to_s)
+      whole = @type[var(root)] or PathbLean.refuse("a pointer to #{root}, which has no type here")
+      array = @types.array_at(whole, offset, stride) or PathbLean.refuse("an index that is not into an array")
+      count = @types.array(array)[0]
+      if head(node[2]) == "const"
+        n = Integer(node[2][2].to_s, 0)
+        return [root, offset + n * stride] if n >= 0 && n < count
+      end
+      i, type, uses = operand(node[2])
+      PathbLean.refuse("an index of type #{type}") unless INTS[type]
+      at = INTS[type][2] ? "#{paren(i)}.toInt" : "(#{paren(i)}.toNat : Int)"
+      name = "ix__#{node[2].to_s.delete_prefix('%').gsub(/\W/, '')}"
+      # A pointer kept from before would move with the new index.
+      held = @state.env.values.compact + @state.loans.flat_map { |l| l.targets.map { |_, (place, _)| place } }
+      PathbLean.refuse("a reference to an element kept while the index changes") if held.any? { |h| h[2] && h[2][1] == name }
+      @type[name] = "F:Fin #{count}"
+      fail_with = @lang == "rust" ? ".explicit" : ".undefined"
+      @code << [:call, name, "Rust.index #{fail_with} #{count} #{at}", [], uses, uses, [name]]
+      [root, offset, [offset, name, stride, array]]
+    end
+
+    # [from, to) of the bytes a place of this type may be.
+    def extent(place, type)
+      return [place[1], place[1] + @types.size(type)] unless place[2]
+
+      base, _, _, array = place[2]
+      [base, base + @types.size(array)]
+    end
+
     def text_of(root, path)
       type = @type.fetch(var(root))
       path.each_with_index.reduce(var(root)) do |text, (field, k)|
@@ -659,36 +744,54 @@ module PathbLean
       end
     end
 
+    # The name of a part for the check of initialization: up to the first index not known, the whole array.
     def part(root, path)
-      ([var(root)] + path).join(".")
+      ([var(root)] + path.take_while { |f| !f.is_a?(Types::Dyn) }).join(".")
     end
 
     def locate(place, want)
-      root, offset = place
+      root, offset, dyn = place
       PathbLean.refuse("the address of a reference used as a value") if root == :slot
       PathbLean.refuse("a reference used after what it borrows was used again") if @state.dead.include?(root)
       whole = @type[var(root)] or PathbLean.refuse("a pointer to #{root}, which has no type here")
-      [root, @types.path(whole, offset, want)]
+      return [root, @types.path(whole, offset, want)] unless dyn
+
+      base, name, stride, array = dyn
+      PathbLean.refuse("a pointer moved out of its element") unless offset >= base && offset < base + stride
+      inside = @types.path(@types.array(array)[1], offset - base, want)
+      [root, @types.path(whole, base, array) + [Types::Dyn.new(name)] + inside]
+    end
+
+    # The variables an indexed place reads besides its object.
+    def index_of(place)
+      place[2] ? [place[2][1]] : []
     end
 
     # [Lean expression, variables used, parts needed] of the value at a place.
     def read(place, type)
       root, path = locate(place, type)
       access(root, false)
-      [text_of(root, path), [var(root)], [part(root, path)]]
+      [text_of(root, path), [var(root)] + index_of(place), [part(root, path)] + index_of(place)]
     end
 
     def write(place, type, expr, uses, needs = uses)
       root, path = locate(place, type)
       access(root, true)
-      written(root, place[1], @types.size(type))
+      place[2] ? @state.zero.delete(root) : written(root, place[1], @types.size(type))
       return let(var(root), expr, uses, needs) if path.empty?
 
       value = expr
       (path.size - 1).downto(0) do |k|
         value = @types.updated(text_of(root, path[0...k]), @types.at(@type.fetch(var(root)), path[0...k]), path[k], value)
       end
-      @code << [:let, var(root), [], value, uses + [var(root)], needs, [part(root, path)]]
+      # A write to an element not known gives no part a value, and needs the whole array to have one.
+      more = index_of(place)
+      gives = [part(root, path)]
+      if place[2]
+        needs += gives
+        gives = []
+      end
+      @code << [:let, var(root), [], value, uses + [var(root)] + more, needs + more, gives]
     end
 
     def let(dst, expr, uses, needs = uses, pre = [])
@@ -739,7 +842,9 @@ module PathbLean
 
     def overlap?(targets)
       targets.combination(2).any? do |(r, (p, t)), (r2, (q, u))|
-        r == r2 && p[1] < q[1] + @types.size(u) && q[1] < p[1] + @types.size(t)
+        a = extent(p, t)
+        b = extent(q, u)
+        r == r2 && a[0] < b[1] && b[0] < a[1]
       end
     end
 
@@ -851,9 +956,16 @@ module PathbLean
       root, offset = place
       return if (@state.zero[root] || []).any? { |from, to| from <= offset && offset + size <= to }
 
+      count, elem = @types.array(@type[var(root)] || "")
+      if count && !place[2] && size != @types.size(@type[var(root)])
+        width = @types.size(elem)
+        PathbLean.refuse("the statement zero-fill") unless (offset % width).zero? && (size % width).zero?
+        (size / width).times { |k| write([root, offset + k * width], elem, "(default : #{lean_type(elem)})", []) }
+        return
+      end
       _, path = locate(place, size)
       type = @types.at(@type[var(root)], path)
-      PathbLean.refuse("the statement zero-fill") unless @types.bytes?(type)
+      PathbLean.refuse("the statement zero-fill") unless @types.bytes?(type) || @types.array(type)
       write(place, type, "(default : #{lean_type(type)})", [])
       (@state.zero[root] ||= []) << [offset, offset + size]
     end
@@ -1321,7 +1433,7 @@ module PathbLean
       return false if type.start_with?("F:")
 
       type = @types.at(type, parts.drop(1))
-      return false unless type.start_with?("S:")
+      return false unless @types.record?(type)
 
       @types.fields(type).all? { |f| given?("#{name}.#{f.name}", have) }
     end
@@ -1369,7 +1481,7 @@ module PathbLean
       case st[0]
       when :decl
         # Only a struct needs a value to start from.
-        st[2].start_with?("S:") ? ["let #{st[1]} : #{lean_type(st[2])} := default"] : []
+        @types.record?(st[2]) ? ["let #{st[1]} : #{lean_type(st[2])} := default"] : []
       when :let then st[2] + ["let #{st[1]} := #{st[3]}"]
       when :call then ["let #{st[1]} ← #{st[2]}"]
       end
@@ -1397,6 +1509,7 @@ module PathbLean
       kinds = @fn.body.filter_map { |s| [s[1].to_s, s[2].to_s] if head(s) == "decl" && !s[1].is_a?(Sym) }.to_h
       @fn.params.each_with_index do |(reg, name, node, sret), index|
         PathbLean.refuse("a parameter of a kind that is not followed") unless reg
+        PathbLean.refuse("a slice parameter (the checker's IR does not keep indexes into one)") if @lang == "rust" && name.to_s.end_with?(".len")
         # C++'s `this`, which the IR gives as an unnamed first parameter: a reference to the object. A constructor's is
         # the object it makes, as a result is (`sret`), so it must give every field a value.
         if index == 0 && this?(node, name)
