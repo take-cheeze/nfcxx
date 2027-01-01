@@ -8348,6 +8348,60 @@ void check_unvisited_declarations(const SourceBuffer &buf, const std::vector<Tok
   }
 }
 
+/* ---- Wave 9: exception escape and pointers to bool, from the tokens ---- */
+void check_wave9_rules(const SourceBuffer &buf, const std::vector<Tok> &toks, bool is_cpp,
+                       const CheckFilter &filter, std::vector<Diagnostic> &out) {
+  const bool do_escape = is_cpp && filter.is_enabled("bugprone-exception-escape");
+  const bool do_bool_ptr = is_cpp && filter.is_enabled("cppcoreguidelines-avoid-const-bool-pointers");
+  if (!do_escape && !do_bool_ptr) return;
+  const size_t n = toks.size();
+  const auto kind = [&](size_t i) { return i < n ? toks[i].kind : (int)EDG_TOK_EOF; };
+  const auto id = [&](size_t i, const char *s) { return i < n && toks[i].text == s; };
+  const auto report = [&](const Tok &t, const char *check, const std::string &msg) {
+    out.push_back({buf.path, t.line, t.col, check, msg, {}, false});
+  };
+
+  if (do_bool_ptr) {
+    for (size_t i = 0; i < n; ++i) {
+      if (!id(i, "bool")) continue;
+      size_t j = i + 1;
+      while (j < n && (id(j, "const") || id(j, "volatile"))) ++j; /* bool const * */
+      if (kind(j) == EDG_TOK_STAR) {
+        report(toks[i], "cppcoreguidelines-avoid-const-bool-pointers",
+               "pointers to bool are disallowed; use an integer or a wrapper type instead");
+      }
+    }
+  }
+
+  if (do_escape) {
+    for (const FunctionSpan &f : function_definitions(toks)) {
+      bool noexcept_fn = false;
+      for (size_t j = f.close + 1; j < f.body; ++j) {
+        if (id(j, "noexcept")) { noexcept_fn = true; break; }
+        if (kind(j) == EDG_TOK_LBRACE) break; /* a member initializer, not a specifier */
+      }
+      if (!noexcept_fn) continue;
+      int try_depth = 0;
+      std::vector<bool> try_braces;
+      for (size_t i = f.body + 1; i < f.end; ++i) {
+        if (kind(i) == EDG_TOK_LBRACE) {
+          const bool is_try = i > 0 && id(i - 1, "try");
+          try_braces.push_back(is_try);
+          if (is_try) ++try_depth;
+        } else if (kind(i) == EDG_TOK_RBRACE) {
+          if (!try_braces.empty()) {
+            if (try_braces.back()) --try_depth;
+            try_braces.pop_back();
+          }
+        } else if (try_depth == 0 && id(i, "throw")) {
+          report(toks[i], "bugprone-exception-escape",
+                 "throw inside a 'noexcept' function; the exception will call std::terminate");
+        }
+      }
+    }
+  }
+}
+
 bool token_fallback(const CheckFilter &filter) {
   if (edg_tidy_semantic_run) return false;
   for (const char *check : {"bugprone-casting-through-void", "bugprone-chained-comparison", "performance-type-promotion-in-math-fn",
@@ -8454,6 +8508,7 @@ void run_tier1_checks(const SourceBuffer &buf,
   check_wave5_rules(buf, code, is_cpp, filter, out_diags);
   check_wave7_rules(buf, code, is_cpp, filter, out_diags);
   check_wave8_rules(buf, code, macros, is_cpp, filter, out_diags);
+  check_wave9_rules(buf, code, is_cpp, filter, out_diags);
   check_declared_type_rules(buf, code, macros, header_macros, is_cpp, filter, out_diags);
   check_named_parameters(buf, code, filter, out_diags);
   check_unvisited_declarations(buf, code, is_cpp, filter, out_diags);

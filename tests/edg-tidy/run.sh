@@ -1637,6 +1637,99 @@ printf 'void f(int n) { for (int i = 0; i < n; i++) {} }\n' > "$TMP/w8n.cpp"
 out_w8n=$("$BIN" --checks='-*,fuchsia-default-arguments-declarations' "$TMP/w8n.cpp" 2>&1 || true)
 assert_not_contains "a for initializer is no default argument" "$out_w8n" "[fuchsia-default-arguments-declarations]"
 
+echo ""
+echo "=== 23. Wave 9 checks (positions from the token stream) ==="
+cat > "$TMP/w9a.cpp" <<'W9'
+void ok() noexcept { try { throw 42; } catch (...) {} }
+void bad() noexcept { throw 42; }
+void plain() { throw 42; }
+struct S { ~S() noexcept { throw 42; } };
+void nested() noexcept { if (true) { throw 1; } }
+void bp(bool *p, const bool *q, bool const *r) { bool v; bool &ref = v; (void)p; (void)q; (void)r; (void)ref; }
+bool flag; bool *arr[2];
+W9
+out_w9=$("$BIN" --fast "--checks=-*,bugprone-exception-escape,cppcoreguidelines-avoid-const-bool-pointers" "$TMP/w9a.cpp" 2>&1 || true)
+assert_eq "exception-escape at 2:23" "$(grep -F "w9a.cpp:2:23: " <<<"$out_w9" | grep -F "[bugprone-exception-escape]" | head -1 | wc -l)" 1
+assert_eq "exception-escape in destructor at 4:28" "$(grep -F "w9a.cpp:4:28: " <<<"$out_w9" | grep -F "[bugprone-exception-escape]" | head -1 | wc -l)" 1
+assert_eq "exception-escape nested at 5:38" "$(grep -F "w9a.cpp:5:38: " <<<"$out_w9" | grep -F "[bugprone-exception-escape]" | head -1 | wc -l)" 1
+assert_not_contains "throw in try is fine" "$out_w9" "w9a.cpp:1:"
+assert_not_contains "throw outside noexcept is fine" "$out_w9" "w9a.cpp:3:"
+assert_eq "pointer to bool at 6:9" "$(grep -F "w9a.cpp:6:9: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_eq "pointer to const bool at 6:24" "$(grep -F "w9a.cpp:6:24: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_eq "bool const pointer at 6:33" "$(grep -F "w9a.cpp:6:33: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_eq "array of bool pointers at 7:12" "$(grep -F "w9a.cpp:7:12: " <<<"$out_w9" | grep -F "[cppcoreguidelines-avoid-const-bool-pointers]" | head -1 | wc -l)" 1
+assert_not_contains "plain bool and bool reference are fine" "$out_w9" "w9a.cpp:6:50:"
+assert_not_contains "plain bool global is fine" "$out_w9" "w9a.cpp:7:1:"
+for chk in bugprone-exception-escape cppcoreguidelines-avoid-const-bool-pointers; do
+  assert_contains "wave9 list-checks $chk" "$("$BIN" --list-checks --checks="-*,${chk}")" "$chk"
+done
+
+echo ""
+echo "=== 24. Wave 10 checks (positions from the token stream) ==="
+cat > "$TMP/w10a.cpp" <<'W10'
+#define USE_FOO 1
+#if defined(USE_FOO)
+int a;
+#endif
+#if USE_FOO
+int b;
+#endif
+#define BAR 2
+#if BAR
+int c;
+#endif
+#define EMPTY
+#if defined(EMPTY)
+int d;
+#endif
+void f() {
+  char buf[100];
+  sprintf(buf, "%s", "x");
+  sprintf(buf, "%.99s", "x");
+  sprintf(buf, "%99s", "x");
+  scanf("%s", &buf);
+  scanf("%99s", &buf);
+  printf("%d", 1);
+}
+int arr[12] = {0};
+int b2[5] = {0};
+int c2[3] = {0, 0};
+char deduced[] = {0};
+#pragma comment(lib, "some_lib")
+#pragma once
+template <typename T> struct V {
+  virtual ~V() = default;
+  virtual void unused() {}
+  void plain() {}
+};
+template <typename T> struct W { void plain() {} };
+enum class E : unsigned char { Red, Green };
+int get(E e) { return static_cast<unsigned char>(E::Red); }
+int get2(E e) { return static_cast<int>(e); }
+W10
+out_w10=$("$BIN" --fast "--checks=-*,bugprone-macro-condition,bugprone-unsafe-format-string,readability-redundant-zero-initializer,portability-template-virtual-member-function,portability-avoid-pragma-comment,modernize-use-to-underlying" "$TMP/w10a.cpp" -- -std=c++23 2>&1 || true)
+assert_eq "macro-condition at 5:2" "$(grep -F "w10a.cpp:5:2: " <<<"$out_w10" | grep -F "[bugprone-macro-condition]" | head -1 | wc -l)" 1
+assert_not_contains "value-only and empty macros are fine" "$out_w10" "w10a.cpp:9:"
+assert_eq "unsafe sprintf at 18:16" "$(grep -F "w10a.cpp:18:16: " <<<"$out_w10" | grep -F "[bugprone-unsafe-format-string]" | head -1 | wc -l)" 1
+assert_eq "sprintf %99s is still unsafe" "$(grep -F "w10a.cpp:20:16: " <<<"$out_w10" | grep -F "[bugprone-unsafe-format-string]" | head -1 | wc -l)" 1
+assert_eq "unsafe scanf at 21:9" "$(grep -F "w10a.cpp:21:9: " <<<"$out_w10" | grep -F "[bugprone-unsafe-format-string]" | head -1 | wc -l)" 1
+assert_not_contains "bounded formats are fine" "$out_w10" "w10a.cpp:19:"
+assert_not_contains "width-bounded scanf is fine" "$out_w10" "w10a.cpp:22:"
+assert_eq "zero initializer at 25:16" "$(grep -F "w10a.cpp:25:16: " <<<"$out_w10" | grep -F "[readability-redundant-zero-initializer]" | head -1 | wc -l)" 1
+assert_eq "zero initializer at 26:14" "$(grep -F "w10a.cpp:26:14: " <<<"$out_w10" | grep -F "[readability-redundant-zero-initializer]" | head -1 | wc -l)" 1
+assert_not_contains "multi-element initializer is fine" "$out_w10" "w10a.cpp:27:"
+assert_not_contains "deduced bound is fine" "$out_w10" "w10a.cpp:28:"
+assert_eq "pragma comment at 29:1" "$(grep -F "w10a.cpp:29:1: " <<<"$out_w10" | grep -F "[portability-avoid-pragma-comment]" | head -1 | wc -l)" 1
+assert_not_contains "pragma once is not pragma comment" "$out_w10" "w10a.cpp:30:"
+assert_eq "virtual destructor at 32:3" "$(grep -F "w10a.cpp:32:3: " <<<"$out_w10" | grep -F "[portability-template-virtual-member-function]" | head -1 | wc -l)" 1
+assert_eq "virtual member at 33:3" "$(grep -F "w10a.cpp:33:3: " <<<"$out_w10" | grep -F "[portability-template-virtual-member-function]" | head -1 | wc -l)" 1
+assert_not_contains "non-template and non-virtual members are fine" "$out_w10" "w10a.cpp:36:"
+assert_eq "to_underlying at 38:23" "$(grep -F "w10a.cpp:38:23: " <<<"$out_w10" | grep -F "[modernize-use-to-underlying]" | head -1 | wc -l)" 1
+assert_not_contains "cast of a plain variable is not flagged" "$out_w10" "w10a.cpp:39:"
+for chk in bugprone-macro-condition bugprone-unsafe-format-string readability-redundant-zero-initializer portability-template-virtual-member-function portability-avoid-pragma-comment modernize-use-to-underlying; do
+  assert_contains "wave10 list-checks $chk" "$("$BIN" --list-checks --checks="-*,${chk}")" "$chk"
+done
+
 for ext in "$(dirname "${BASH_SOURCE[0]}")"/ext/*.sh; do
   . "$ext"
 done

@@ -395,6 +395,9 @@ static const std::vector<CheckInfo> &builtin_checks() {
       {"hicpp-invalid-access-moved", 1, false, "bugprone-use-after-move"},
       {"fuchsia-multiple-inheritance", 2, false, "misc-multiple-inheritance"},
       {"llvm-namespace-comment", 1, false, "google-readability-namespace-comments"},
+      /* Wave 9 */
+      {"bugprone-exception-escape", 1, false, nullptr},
+      {"cppcoreguidelines-avoid-const-bool-pointers", 1, false, nullptr},
   };
   return kChecks;
 }
