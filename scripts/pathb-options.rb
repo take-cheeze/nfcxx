@@ -127,6 +127,10 @@ module PathbOptions
     elsif last.call(%w[-fno-math-errno -ffast-math], %w[-fmath-errno -fno-fast-math]) then out << "--math=noerrno"
     end
     out << "--vectorize-assoc" if last.call(%w[-ffast-math -funsafe-math-optimizations], %w[-fno-fast-math -fno-unsafe-math-optimizations -fno-associative-math])
+    # -ffp-contract=fast (or -ffast-math, which implies it): pathb-cc.rb contracts a product and a sum into one FMA.
+    # The last of the two settings wins, as with gcc; forward it verbatim (pathb-cc clears it on any other setting).
+    contract = options.reverse.find { |x| x.start_with?("-ffp-contract=") || x == "-ffast-math" || x == "-fno-fast-math" }
+    out << "-ffp-contract=fast" if contract == "-ffp-contract=fast" || contract == "-ffast-math"
     out
   end
 

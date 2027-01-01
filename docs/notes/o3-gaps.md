@@ -128,4 +128,4 @@ e-graph (`multiply_to_shift` via the wrapping `wshl` op); the note at
 On the gcc backend, `-O3` now reaches GCC/Clang as given (with `-fwrapv -fno-strict-aliasing`,
 which the generated C needs). On Path B, expect roughly a QBE-like `-O2` with a good but limited
 vectorizer: the missing `-O3`-class items are general unrolling, PRE, IPA specialization, PGO,
-64-byte double vectorization, arm64 vectorization, and instruction scheduling.
+arm64 vectorization, and instruction scheduling.
