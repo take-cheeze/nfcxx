@@ -2543,12 +2543,37 @@ St VM::run() {
           push(vobj(I->new_str(s)));
           break;
         }
-        case UNPACK_SEQUENCE:
-          CHECK(unpack(pop(), in.arg, 0, 0, false));
+        case UNPACK_SEQUENCE: {
+          Value v = pop();
+          // A list/tuple of exactly the wanted length pushes straight out of its vector; unpack() copies
+          // the whole sequence first, which is what the generic form does for every other iterable.
+          if (is_kind(v, K_LIST) || is_kind(v, K_TUPLE)) {
+            auto& xs = is_kind(v, K_LIST) ? static_cast<List*>(v.o)->v : static_cast<Tuple*>(v.o)->v;
+            if (static_cast<int>(xs.size()) == in.arg) {
+              for (int k = in.arg - 1; k >= 0; k--) push(xs[static_cast<std::size_t>(k)]);
+              break;
+            }
+          }
+          CHECK(unpack(v, in.arg, 0, 0, false));
           break;
-        case UNPACK_EX:
-          CHECK(unpack(pop(), 0, in.arg & 0xff, in.arg >> 8, true));
+        }
+        case UNPACK_EX: {
+          Value v = pop();
+          int before = in.arg & 0xff, after = in.arg >> 8;
+          if (is_kind(v, K_LIST) || is_kind(v, K_TUPLE)) {
+            auto& xs = is_kind(v, K_LIST) ? static_cast<List*>(v.o)->v : static_cast<Tuple*>(v.o)->v;
+            if (static_cast<int>(xs.size()) >= before + after) {
+              for (int k = static_cast<int>(xs.size()) - 1; k >= static_cast<int>(xs.size()) - after; k--) push(xs[static_cast<std::size_t>(k)]);
+              List* mid = I->new_list();
+              mid->v.assign(xs.begin() + before, xs.end() - after);
+              push(vobj(mid));
+              for (int k = before - 1; k >= 0; k--) push(xs[static_cast<std::size_t>(k)]);
+              break;
+            }
+          }
+          CHECK(unpack(v, 0, before, after, true));
           break;
+        }
         case BINARY_SUBSCR: {
           Value k = pop(), o = pop();
           Instr& q = code->code[f->pc - 1];
@@ -2735,10 +2760,55 @@ St VM::run() {
           auto& nv = static_cast<Tuple*>(names.o)->v;
           int nkw = static_cast<int>(nv.size());
           int n = in.arg;
+          int npos = n - nkw;
           int base = f->sp - n - 1;
           Value fn = f->r[base];
           f->sp = base;
-          CHECK(call(fn, f->r.data() + base + 1, n - nkw, nv.data(), f->r.data() + base + 1 + (n - nkw), nkw, R_NORMAL));
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: the same Func and the same (LOAD_CONST, interned) names tuple. The keyword names are
+          // resolved to slots by Str* pointer; any mismatch, duplicate or positional collision falls through
+          // to the generic call, which raises the proper error.
+          if (q.aux == Q_CALL_KW && q.cache_ok && is_kind(fn, K_FUNC) && fn.o == q.cached.o && names.o == q.cache_key) {
+            Func* fu = static_cast<Func*>(fn.o);
+            if (call_eligible(fu, n)) {
+              std::vector<int> slots;
+              slots.reserve(static_cast<std::size_t>(nkw));
+              bool ok = true;
+              for (int k = 0; k < nkw; k++) {
+                Str* nm = as_str(nv[static_cast<std::size_t>(k)]);
+                int slot = -1;
+                for (int j = npos; j < fu->code->argcount; j++)
+                  if (fu->code->varnames[static_cast<std::size_t>(j)] == nm) { slot = j; break; }
+                if (slot < 0) { ok = false; break; }
+                for (int s : slots) if (s == slot) { ok = false; break; }
+                if (!ok) break;
+                slots.push_back(slot);
+              }
+              if (ok) {
+                Frame* nf = new_frame(fu->code, fu, fu->globals);
+                for (int k = 0; k < npos; k++) nf->r[static_cast<std::size_t>(k)] = f->r[static_cast<std::size_t>(base + 1 + k)];
+                for (int k = 0; k < nkw; k++)
+                  nf->r[static_cast<std::size_t>(slots[static_cast<std::size_t>(k)])] = f->r[static_cast<std::size_t>(base + 1 + npos + k)];
+                for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+                  if (fu->code->cell2arg[k] >= 0) {
+                    nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+                    nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+                  }
+                CHECK(enter(nf, R_NORMAL, Value()));
+                break;
+              }
+            }
+          }
+          St cs = call(fn, f->r.data() + base + 1, npos, nv.data(), f->r.data() + base + 1 + npos, nkw, R_NORMAL);
+          if (cs == ST_OK && is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) {
+            if (q.aux == Q_CALL_KW && q.cache_ok) I->S->stats.deopts++;
+            else if (q.aux == Q_NONE) I->S->stats.quickened++;
+            q.aux = Q_CALL_KW;
+            q.cache_ok = true;
+            q.cached = fn;
+            q.cache_key = names.o;
+          }
+          CHECK(cs);
           break;
         }
         case CALL_EX: {

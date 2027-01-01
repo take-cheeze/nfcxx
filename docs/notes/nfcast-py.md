@@ -222,7 +222,10 @@ cached against the globals and builtins dict versions (every `dict_set`/`dict_de
 `version`), `LOAD_ATTR` on instances cached against the instance's own type dict and instance-dict versions
 (properties, exception specials and `__getattr__` fall through), `CALL` of a Python function (plain or bound
 method) with exact arity and no defaults/`*args`/`**kwargs`/keyword-only skipping generic argument binding,
-`FOR_ITER` inlined over a range, list or tuple, and `BINARY_SUBSCR` inlined over a list/tuple at an int index.
+`CALL_KW` keyed on the `LOAD_CONST` names tuple (interned names resolve to slots by pointer; duplicates,
+unknown or positional collisions fall through to the generic binder), `FOR_ITER` inlined over a range, list or
+tuple, `BINARY_SUBSCR` inlined over a list/tuple at an int index, and `UNPACK_SEQUENCE`/`UNPACK_EX` pushing
+straight out of a list/tuple vector instead of copying it first.
 Caches are not GC roots (a cached global must not keep a dropped generator alive), so a collection
 clears them before marking. Feedback before speculation, as nfcast does (`ast.md`, "Feedback"),
 is in for `BINARY_OP`/`COMPARE_OP`: an instruction records operand classes (int/float/other) until

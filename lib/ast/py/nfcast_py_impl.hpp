@@ -134,7 +134,7 @@ struct Instr {
   std::int32_t arg;
   // Inline cache for the quickened LOAD_GLOBAL / LOAD_ATTR / CALL forms (not written to bytecode images: a loaded
   // image starts unquickened). cached: the global's value, the raw class attribute, or the callable; cache_key: the
-  // Type* a LOAD_ATTR cache was taken on; ver: the dict versions the cache was taken under (globals/builtins,
+  // Type* a LOAD_ATTR cache was taken on, or the names Tuple* a Q_CALL_KW cache was taken on; ver: the dict versions the cache was taken under (globals/builtins,
   // type dict/instance dict). Caches are not GC roots: StateImpl::collect clears them before marking.
   // For a Q_PROFILE instruction (feedback, docs/notes/ast.md) cache is the agreeing-observation count, ver[0] the
   // profiled class (0 int, 1 float) and ver[1] the re-profile count.
@@ -360,7 +360,7 @@ enum CmpOp : std::uint8_t { C_LT, C_LE, C_EQ, C_NE, C_GT, C_GE, C_IN, C_NOTIN, C
 // caches of faster-cpython's adaptive interpreter: a versioned LOAD_GLOBAL, a per-type LOAD_ATTR and an exact-arity
 // CALL, and FOR_ITER inlined over a range or a list.
 enum Quick : std::uint8_t { Q_NONE = 0, Q_INT, Q_FLOAT, Q_GENERIC, Q_GLOBAL, Q_ATTR, Q_CALL, Q_ITER_LIST, Q_ITER_RANGE,
-                             Q_PROFILE, Q_CALL_BOUND, Q_SUBSCR_SEQ };
+                             Q_PROFILE, Q_CALL_BOUND, Q_SUBSCR_SEQ, Q_CALL_KW };
 
 // ---- the state --------------------------------------------------------------------------------------------------------
 struct NamedType {
