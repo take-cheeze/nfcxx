@@ -2,13 +2,18 @@
 // left-out: pick
 // left-out: caller
 // kept: plain
-// A function outside the subset (it returns a reference) is left out with its callers; the others are written.
-fn pick<'a>(a: &'a mut u32, b: &'a mut u32, first: bool) -> &'a mut u32 {
-    if first { a } else { b }
+// A function outside the subset (it returns a reference after a loop) is left out with its callers; the others are written.
+fn pick<'a>(a: &'a mut u32, n: u32) -> &'a mut u32 {
+    let mut i = 0;
+    while i < n {
+        *a = a.wrapping_add(1);
+        i += 1;
+    }
+    a
 }
 
-fn caller(x: &mut u32, y: &mut u32) -> u32 {
-    *pick(x, y, true) = 9;
+fn caller(x: &mut u32) -> u32 {
+    *pick(x, 2) = 9;
     *x
 }
 
@@ -18,6 +23,6 @@ fn plain(x: u32) -> u32 {
 
 fn main() {
     let mut a = 1u32;
-    let mut b = 2u32;
-    println!("{} {}", caller(&mut a, &mut b), plain(b));
+    let b = 2u32;
+    println!("{} {}", caller(&mut a), plain(b));
 }

@@ -35,7 +35,9 @@ module MrustcLean
       @fn = fn
       @done = done        # symbol => translated Fn
       @structs = structs  # type symbol => Lean name, filled as types are used
-      @alias = {}         # reference local => the place it points to
+      @alias = {}         # reference local => the place it points to (on the path being emitted, in path mode)
+      @may = {}           # reference local => every place it may point to, for the loan check
+      @pending = []       # borrows given out by a call that returns a reference, not yet given back
       @fresh = 0
     end
 
@@ -141,6 +143,29 @@ module MrustcLean
         return [s, []]
       end
       @alias[s] or MrustcLean.refuse("a deref of #{s}, a reference this translation does not follow")
+    end
+
+    # Every place a place text may name, for the loan check.
+    def places(text)
+      s = text.strip
+      fields = []
+      loop do
+        if (m = s.match(/\A(.*)\.(\d+)\z/))
+          fields.unshift(m[2].to_i)
+          s = m[1].strip
+        elsif s.start_with?("(*") && s.end_with?(")")
+          return ref_places(s[2..-2]).map { |r, f| [r, f + fields] }
+        else
+          return [[s, fields]]
+        end
+      end
+    end
+
+    def ref_places(text)
+      s = text.strip
+      return [place_ref(s)] if s.match?(/\Aarg\d+\z/)
+
+      @may[s] or MrustcLean.refuse("a deref of #{s}, a reference this translation does not follow")
     end
 
     def root_decl_type(root)
@@ -339,6 +364,137 @@ module MrustcLean
       end
     end
 
+    def ref_local?(name)
+      ty = name == "RETURN" ? @fn.ret : @fn.locals[name]
+      ty && ref_parts(ty) ? true : false
+    end
+
+    # Targets depend on the path in a function that returns a reference or calls one that does.
+    def path_mode?
+      return true if ref_parts(@fn.ret)
+
+      @fn.blocks.each_value.any? do |b|
+        next false unless (m = b.term&.match(/\ACALL (var\d+) = /))
+
+        ref_local?(m[1])
+      end
+    end
+
+    # Every place each reference local may point to: the union over all its assignments, by fixpoint.
+    def find_may_aliases
+      loop do
+        changed = false
+        add = lambda do |dst, targets|
+          now = (@may[dst] || []) | targets
+          changed = true if now != @may[dst] && !now.empty?
+          @may[dst] = now unless now.empty?
+        end
+        @fn.blocks.each_value do |b|
+          b.stmts.each do |s|
+            m = s.match(/\AASSIGN (var\d+|RETURN) = (.+);\z/) or next
+            next unless ref_local?(m[1])
+
+            rhs = m[2]
+            targets =
+              if (r = rhs.match(/\A&(?:mut )?(.+)\z/)) then places_or_none(r[1])
+              elsif (r = rhs.match(/\A=?\s*(var\d+|arg\d+)\z/)) then r[1].start_with?("arg") ? [place_ref(r[1])] : (@may[r[1]] || [])
+              else MrustcLean.refuse("the reference #{m[1]} = #{rhs}")
+              end
+            add.call(m[1], targets)
+          end
+          next unless (m = b.term&.match(/\ACALL (var\d+) = /)) && ref_local?(m[1])
+
+          # The result borrows from every reference argument.
+          _, _, args, = call_parts(b.term)
+          targets = args.flat_map do |a|
+            a = a.sub(/\A=/, "").strip
+            ty = operand_decl_type(a)
+            next [] unless ty && ref_parts(ty)
+
+            a.start_with?("arg") ? [place_ref(a)] : (@may[a] || [])
+          end
+          add.call(m[1], targets.empty? ? [] : targets)
+        end
+        break unless changed
+      end
+    end
+
+    def places_or_none(text)
+      places(text)
+    rescue Refused => e
+      raise unless e.message.include?("does not follow")
+
+      []
+    end
+
+    def statement_check(s)
+      return if s.match?(/\A(SCOPEEND|SETFLAG|TWOPHASE)\b/)
+
+      if (m = s.match(/\ADROP (\S+)(?: IF \w+)?;\z/))
+        ty = operand_decl_type(m[1]) or MrustcLean.refuse("the statement #{s}")
+        return if ref_parts(ty)
+
+        MrustcLean.refuse("the statement #{s}") if s.include?(" IF ")
+        lean_type(ty)
+        MrustcLean.refuse("a drop of #{ty}, which has a Drop of its own") if drop_impl?(ty)
+        return
+      end
+      s.start_with?("ASSIGN ") or MrustcLean.refuse("the statement #{s[/\A\w+/]}")
+    end
+
+    # Path mode: no definitions of their own for blocks, so no loops, and every block is emitted where it is reached.
+    def analyse_paths
+      succ = {}
+      work = [0]
+      until work.empty?
+        id = work.pop
+        next if succ.key?(id)
+
+        b = @fn.blocks[id] or MrustcLean.refuse("no block #{id}")
+        b.stmts.each { |s| statement_check(s) }
+        succ[id] =
+          case b.term
+          when /\AGOTO (\d+)\z/ then [$1.to_i]
+          when /\AIF .+ goto (\d+) else (\d+)\z/ then [$1.to_i, $2.to_i]
+          when /\ACALL /
+            _, sym, _, nxt = call_parts(b.term)
+            diverges?(sym) ? [] : [nxt]
+          when "RETURN", "DIVERGE" then []
+          else MrustcLean.refuse("the terminator #{b.term.to_s[/\A\w+/]}")
+          end
+        work.concat(succ[id])
+      end
+      MrustcLean.refuse("a loop in a function that returns a reference or calls one that does") unless LeanCfg.loop_heads(succ).empty?
+      @joins = Set.new
+      @entry_loop = false
+      @emitted = 0
+    end
+
+    # Give a borrow back: first what borrows from it, then the values of the arguments it was made from.
+    def give_back(entry)
+      out = []
+      @pending.select { |e| e[:targets].any? { |r, _| r == entry[:ref] } }.each { |e| out.concat(give_back(e)) }
+      return out unless @pending.delete(entry)
+
+      @fresh += 1
+      names = entry[:targets].each_index.map { |k| "gave#{@fresh}_#{k}" }
+      pat = names.size == 1 ? names[0] : "(#{names.join(', ')})"
+      out << "let #{pat} := #{entry[:back]} #{entry[:ref]}"
+      entry[:targets].zip(names).each { |t, n| out.concat(write(t, n)) }
+      out
+    end
+
+    # The borrows that an access to these roots ends.
+    def end_borrows(roots)
+      @pending.select { |e| e[:targets].any? { |r, _| roots.include?(r) } }.flat_map { |e| give_back(e) }
+    end
+
+    def give_all_back
+      out = []
+      out.concat(give_back(@pending.last)) until @pending.empty?
+      out
+    end
+
     # The value roots a place text reads or writes.
     def stmt_effects(text)
       uses = Set.new
@@ -453,15 +609,9 @@ module MrustcLean
         uses = Set.new
         defs = Set.new
         b.stmts.each do |s|
-          next if s.match?(/\A(SCOPEEND|SETFLAG|TWOPHASE)\b/)
-          if (m = s.match(/\ADROP (\S+);\z/))
-            ty = operand_decl_type(m[1]) or MrustcLean.refuse("the statement #{s}")
-            next if ref_parts(ty)
-            lean_type(ty)
-            MrustcLean.refuse("a drop of #{ty}, which has a Drop of its own") if drop_impl?(ty)
-            next
-          end
-          s.start_with?("ASSIGN ") or MrustcLean.refuse("the statement #{s[/\A\w+/]}")
+          statement_check(s)
+          next unless s.start_with?("ASSIGN ")
+
           u, d = stmt_effects(s)
           u.each { |r| uses << r unless defs.include?(r) }
           defs.merge(d)
@@ -494,8 +644,20 @@ module MrustcLean
     end
 
     def result_type
-      parts = [lean_type(@fn.ret)] + mut_params.map { |a| lean_type(root_type(a)) }
-      "Rust.Result #{parts.size == 1 && !parts[0].include?(' ') ? parts[0] : "(#{parts.join(' × ')})"}"
+      muts = mut_params.map { |a| lean_type(root_type(a)) }
+      if (r = ref_parts(@fn.ret))
+        value = lean_type(r[1])
+        return "Rust.Result #{paren_type(value)}" if r[0] == :shared
+
+        MrustcLean.refuse("a &mut result with no &mut parameter") if muts.empty?
+        return "Rust.Result (#{value} × (#{value} → #{muts.join(' × ')}))"
+      end
+      parts = [lean_type(@fn.ret)] + muts
+      "Rust.Result #{parts.size == 1 ? paren_type(parts[0]) : "(#{parts.join(' × ')})"}"
+    end
+
+    def paren_type(t)
+      t.include?(" ") && !t.start_with?("(") ? "(#{t})" : t
     end
 
     # --- emission ----------------------------------------------------------------------------------------------
@@ -507,6 +669,7 @@ module MrustcLean
     end
 
     def emit_block(id)
+      MrustcLean.refuse("too many paths to write out") if @emitted && (@emitted += 1) > 300
       b = @fn.blocks[id]
       out = []
       b.stmts.each { |s| out.concat(emit_stmt(s)) }
@@ -514,13 +677,26 @@ module MrustcLean
       out
     end
 
+    # In path mode, follow a reference assignment.
+    def bind(dst, rhs)
+      @alias[dst] =
+        if (m = rhs.match(/\A&(?:mut )?(.+)\z/)) then place(m[1])
+        elsif (m = rhs.match(/\A=?\s*(var\d+|arg\d+)\z/)) then place_ref(m[1])
+        else MrustcLean.refuse("the reference #{dst} = #{rhs}")
+        end
+    end
+
     def emit_stmt(s)
       return [] unless (m = s.match(/\AASSIGN (.+?) = (.+);\z/))
       dst = m[1]
       rhs = m[2].strip
-      return [] if (l = @fn.locals[dst]) && ref_parts(l)
+      if ref_local?(dst)
+        bind(dst, rhs) if @path
+        return []
+      end
+      ends = @path ? end_borrows((rvalue_places(rhs) + [dst]).map { |x| place(x)[0] }) : []
       pl = place(dst)
-      return [] if unit?(place_type(pl))
+      return ends if unit?(place_type(pl))
       pre = []
       value =
         if (m = rhs.match(/\ABINOP (.+?) (==|!=|<=|>=|<<|>>|[-+*\/%&|^<>]) (.+)\z/))
@@ -546,7 +722,7 @@ module MrustcLean
         else
           operand(rhs)[0]
         end
-      pre + write(pl, value)
+      ends + pre + write(pl, value)
     end
 
     def emit_term(b)
@@ -554,16 +730,42 @@ module MrustcLean
       case t
       when /\AGOTO (\d+)\z/ then goto($1.to_i)
       when /\AIF (.+) goto (\d+) else (\d+)\z/
-        c = operand($1)[0]
-        yes = goto($2.to_i)
-        no = goto($3.to_i)
-        ["if #{c} then do"] + yes.map { |l| "  #{l}" } + ["else do"] + no.map { |l| "  #{l}" }
+        cond, then_id, else_id = $1, $2.to_i, $3.to_i
+        ends = @path ? end_borrows([place(cond)[0]]) : []
+        c = operand(cond)[0]
+        saved = [@alias.dup, @pending.dup]
+        yes = goto(then_id)
+        @alias, @pending = saved.map(&:dup)
+        no = goto(else_id)
+        ends + ["if #{c} then do"] + yes.map { |l| "  #{l}" } + ["else do"] + no.map { |l| "  #{l}" }
       when /\ACALL / then emit_call(t)
-      when "RETURN"
-        vals = [unit?(@fn.ret) ? "()" : "ret"] + mut_params
-        ["pure #{vals.size == 1 ? vals[0] : "(#{vals.join(', ')})"}"]
+      when "RETURN" then emit_return
       when "DIVERGE" then ["Rust.fail .explicit"]
       end
+    end
+
+    def tuple(vals)
+      vals.size == 1 ? vals[0] : "(#{vals.join(', ')})"
+    end
+
+    def emit_return
+      r = ref_parts(@fn.ret)
+      unless r
+        ends = give_all_back
+        return ends + ["pure #{tuple([unit?(@fn.ret) ? '()' : 'ret'] + mut_params)}"]
+      end
+
+      target = @alias["RETURN"] or MrustcLean.refuse("a returned reference this translation does not follow")
+      MrustcLean.refuse("a returned reference to a local") unless target[0].start_with?("arg") || @pending.any? { |e| e[:ref] == target[0] }
+      value = read(target)
+      if r[0] == :shared
+        MrustcLean.refuse("a shared result beside &mut parameters") unless mut_params.empty?
+        return ["pure #{paren(value)}"]
+      end
+      # The backward function: put the new value where the reference points, give back what that came from.
+      body = write(target, "given") + give_all_back
+      back = (["fun given =>"] + body.map { |l| "#{l};" } + [tuple(mut_params)]).join(" ")
+      ["pure (#{value}, #{back})"]
     end
 
     WRAPPING = { "wrapping_add" => "+", "wrapping_sub" => "-", "wrapping_mul" => "*" }.freeze
@@ -571,16 +773,30 @@ module MrustcLean
     def emit_call(t)
       dst, sym, args, nxt = call_parts(t)
       return ["Rust.fail .explicit"] if diverges?(sym)
-      pl = place(dst)
+      borrows = ref_local?(dst)
+      ends = []
+      if @path
+        # What the call reads or writes is no longer borrowed by an earlier one.
+        roots = args.filter_map do |a|
+          a = a.sub(/\A=/, "").strip
+          next if const(a)
+
+          ty = operand_decl_type(a)
+          ty && ref_parts(ty) ? place_ref(a)[0] : place(a)[0]
+        end
+        roots << place(dst)[0] unless borrows
+        ends = end_borrows(roots)
+      end
+      pl = borrows ? nil : place(dst)
       path = callee_path(sym)
       if (m = path.match(/\A<(\w+)[^>]*>::(wrapping_add|wrapping_sub|wrapping_mul)\z/)) && INTS[m[1]]
         a, b = args.map { |x| operand(x)[0] }
-        return write(pl, "#{a} #{WRAPPING[m[2]]} #{b}") + goto(nxt)
+        return ends + write(pl, "#{a} #{WRAPPING[m[2]]} #{b}") + goto(nxt)
       end
       if (m = path.match(/\A<(\w+)[^>]*>::(saturating_add|saturating_sub)\z/)) && INTS[m[1]] && !INTS[m[1]][2]
         a, b = args.map { |x| operand(x)[0] }
         call = m[2] == "saturating_add" ? "Rust.satAdd (-1 : #{INTS[m[1]][0]})" : "Rust.satSub"
-        return write(pl, "#{call} #{paren(a)} #{paren(b)}") + goto(nxt)
+        return ends + write(pl, "#{call} #{paren(a)} #{paren(b)}") + goto(nxt)
       end
       callee = @done[sym] or MrustcLean.refuse("a call of #{path.empty? ? sym : path}")
       vals = []
@@ -597,8 +813,21 @@ module MrustcLean
           vals << paren(operand(a)[0])
         end
       end
-      out = []
+      out = ends
       @fresh += 1
+      if (r = ref_parts(callee.ret))
+        borrows or MrustcLean.refuse("a returned reference kept somewhere else")
+        value = dst
+        @alias[dst] = [dst, []]
+        if r[0] == :shared
+          out << "let #{value} ← #{([callee.lean] + vals).join(' ')}"
+        else
+          back = "back_#{dst}_#{@fresh}"
+          out << "let (#{value}, #{back}) ← #{([callee.lean] + vals).join(' ')}"
+          @pending << { ref: dst, back: back, targets: backs }
+        end
+        return out + goto(nxt)
+      end
       names = backs.each_index.map { |k| "back#{@fresh}_#{k}" }
       res = unit?(place_type(pl)) ? "_" : "res#{@fresh}"
       pat = names.empty? ? res : "(#{([res] + names).join(', ')})"
@@ -622,8 +851,7 @@ module MrustcLean
 
     # The Lean text of the function: its join points first, then the function.
     def translate
-      lean_type(@fn.ret)
-      MrustcLean.refuse("the result is a reference") if ref_parts(@fn.ret)
+      lean_type((r = ref_parts(@fn.ret)) ? r[1] : @fn.ret)
       @fn.params.each { |ty| lean_type((r = ref_parts(ty)) ? r[1] : ty) }
       @fn.blocks.each_value do |b|
         b.stmts.each do |s|
@@ -632,10 +860,18 @@ module MrustcLean
           end
         end
       end
-      find_aliases
       two_phase = @fn.blocks.values.flat_map { |b| b.stmts.filter_map { |s| s[/\ATWOPHASE (var\d+);\z/, 1] } }
-      Loans.new(self, @fn, @alias, two_phase).check
-      analyse
+      @path = path_mode?
+      if @path
+        find_may_aliases
+        Loans.new(self, @fn, @may, two_phase).check
+        analyse_paths
+      else
+        find_aliases
+        @may = @alias.transform_values { |t| [t] }
+        Loans.new(self, @fn, @may, two_phase).check
+        analyse
+      end
       units = {}
       @joins.each do |id|
         params = block_params(id).map { |r| " (#{lean_root(r)} : #{lean_type(root_type(r))})" }
@@ -679,6 +915,7 @@ module MrustcLean
     out << "-- A result is a value, a panic, or divergence (`Rust.Result`, lean/RustModel); integer arithmetic wraps, as in mrustc.\n"
     out << "-- A parameter `&mut T` is a value of type T, and its last value is returned after the result.\n\n"
     out << "namespace #{namespace}\n\n"
+    out << "-- A definition keeps the program's locals, used or not.\nset_option linter.unusedVariables false\n\n"
     helper = Translator.new(dump, nil, done, structs)
     structs.each do |sym, name|
       out << "structure #{name} where\n"

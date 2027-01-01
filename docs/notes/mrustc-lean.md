@@ -39,9 +39,33 @@ tests/mrustc-lean/loans.sh                                          # the second
 - **Calls** of the program's own functions that were translated, `wrapping_add`/`wrapping_sub`/`wrapping_mul`, unsigned
   `saturating_add`/`saturating_sub`, and the panic functions of `core` (`Rust.fail .explicit`).
 
+## Functions that return a reference
+
+A returned `&T` is a copy of the value. A returned `&mut T` is the value and a **backward function**, as in Aeneas:
+given the reference's last value, it says what the `&mut` parameters are once the borrow ends.
+
+```lean
+def choose (c : Bool) (x y : Int32) : Rust.Result (Int32 × (Int32 → Int32 × Int32))
+--  choose true x y = (x, fun v => (v, y))
+```
+
+A caller keeps the value in the reference's local and applies the backward function when it next touches one of the
+places the borrow came from, or when it returns; borrows of a borrow are given back innermost first. A backward
+function can itself apply others (`either` in `tests/mrustc-lean/cases/borrows.rs`). The borrow is taken to come
+from every reference argument of the call, so the second check refuses any use of any of them while the reference is
+in use, which is stricter than Rust's lifetimes.
+
+Where a reference points then depends on the path, so a function that returns a reference, or calls one that
+returns one, is written out path by path: a reference may be assigned in more than one place there, blocks after a
+join are repeated, and such a function with a loop, or with too many paths, is left out. Also left out: a `&mut`
+result with no `&mut` parameter, a `&` result from a function with `&mut` parameters, and a reference result that is
+stored anywhere but a local.
+
+## What is left out
+
 A function outside this is left out with a comment that says why (`-- not translated: pick (...)`), and so is each
-function that calls it. Outside for now: a reference as a result or inside a value (this is where Aeneas's backward
-functions come in), a reference that is assigned more than once, enums and `match`, arrays, slices and indexing,
+function that calls it. Outside for now: a reference inside a value, a reference that is assigned more than once
+(except as above), enums and `match`, arrays, slices and indexing,
 shifts, closures, traits, recursion between functions, anything of the standard library but the calls above. `main`
 is usually left out (`println!`).
 

@@ -22,7 +22,9 @@ module MrustcLean
       live = liveness(points)
       points.each_with_index do |pt, i|
         after = live_after(points, live, i)
-        pt[:accesses].each { |a| check_access(a, after) }
+        # A reference made at this point is no conflict with what makes it.
+        made = after - pt[:defs]
+        pt[:accesses].each { |a| check_access(a, made) }
         check_call(pt[:args]) if pt[:args]
       end
     end
@@ -30,15 +32,15 @@ module MrustcLean
     private
 
     def ref_local?(name)
-      (ty = @fn.locals[name]) && @t.ref_parts(ty) ? true : false
+      @t.ref_local?(name)
     end
 
     def refs_in(text)
-      text.scan(/\bvar\d+\b/).select { |v| ref_local?(v) }
+      text.scan(/\b(?:var\d+|RETURN)\b/).select { |v| ref_local?(v) }
     end
 
     def kind(ref)
-      @t.ref_parts(@fn.locals[ref])[0]
+      @t.ref_parts(ref == "RETURN" ? @fn.ret : @fn.locals[ref])[0]
     end
 
     # The references a place is reached through, and those they were made from.
@@ -50,18 +52,20 @@ module MrustcLean
       (@parents[ref] || []).flat_map { |p| seen.include?(p) ? [] : [p] + ancestors(p, seen + [p]) }
     end
 
+    # One access for each place the text may name.
     def access(text, write)
-      root, fields = @t.place(text)
-      Access.new(root, fields, write, via(text))
+      @t.places(text).map { |root, fields| Access.new(root, fields, write, via(text)) }
     end
 
     # A value read: it moves (and so is a write) unless its type is Copy.
     def read(text)
       s = text.strip.sub(/\A=/, "").strip
-      return nil if @t.const(s)
-      return nil if ref_local?(s)
-      root, fields = @t.place(s)
-      Access.new(root, fields, @t.moves?(@t.place_type([root, fields])), via(s))
+      return [] if @t.const(s)
+      return [] if ref_local?(s)
+
+      @t.places(s).map do |root, fields|
+        Access.new(root, fields, @t.moves?(@t.place_type([root, fields])), via(s))
+      end
     end
 
     # One point for each statement and each terminator: what it reads and writes, which references it uses and defines.
@@ -106,17 +110,18 @@ module MrustcLean
           pt[:defs] << dst
           pt[:uses].concat(refs_in(rhs))
           if (b = rhs.match(/\A&(mut )?(.+)\z/))
-            @parents[dst] = refs_in(b[2])
-            acc = access(b[2], b[1] && !@two_phase.include?(dst) ? true : false)
-            acc.via += [dst]  # the new loan itself is no conflict
-            pt[:accesses] << acc
+            @parents[dst] = (@parents[dst] || []) | refs_in(b[2])
+            access(b[2], b[1] && !@two_phase.include?(dst) ? true : false).each do |acc|
+              acc.via += [dst]  # the new loan itself is no conflict
+              pt[:accesses] << acc
+            end
           else
-            @parents[dst] = refs_in(rhs)
+            @parents[dst] = (@parents[dst] || []) | refs_in(rhs)
           end
         else
           pt[:uses].concat(refs_in(rhs) + refs_in(dst))
-          @t.rvalue_places(rhs).each { |p| (a = read(p)) && pt[:accesses] << a }
-          pt[:accesses] << access(dst, true)
+          @t.rvalue_places(rhs).each { |p| pt[:accesses].concat(read(p)) }
+          pt[:accesses].concat(access(dst, true))
         end
       end
       pt
@@ -130,7 +135,7 @@ module MrustcLean
         cond = $1
         pt[:succ] = [$2.to_i, $3.to_i]
         pt[:uses].concat(refs_in(cond))
-        (a = read(cond)) && pt[:accesses] << a
+        pt[:accesses].concat(read(cond))
       when /\ACALL /
         dst, sym, args, nxt = @t.call_parts(t)
         pt[:succ] = [nxt] unless @t.diverges?(sym)
@@ -140,18 +145,23 @@ module MrustcLean
           next if @t.const(a)
           pt[:uses].concat(refs_in(a))
           ty = @t.operand_decl_type(a)
-          if ty && (r = @t.ref_parts(ty))
-            root, fields = @t.place_ref(a)
-            acc = Access.new(root, fields, r[0] == :mut, via(a) + [a] + ancestors(a))
-            pt[:accesses] << acc
-            pt[:args] << acc
-          elsif (acc = read(a))
-            pt[:accesses] << acc
-            pt[:args] << acc
-          end
+          found =
+            if ty && (r = @t.ref_parts(ty))
+              @t.ref_places(a).map { |root, fields| Access.new(root, fields, r[0] == :mut, via(a) + [a] + ancestors(a)) }
+            else
+              read(a)
+            end
+          pt[:accesses].concat(found)
+          pt[:args] << found
         end
-        pt[:uses].concat(refs_in(dst))
-        pt[:accesses] << access(dst, true) unless ref_local?(dst)
+        if ref_local?(dst)
+          pt[:defs] << dst
+          @parents[dst] = (@parents[dst] || []) | pt[:uses]
+        else
+          pt[:uses].concat(refs_in(dst))
+          pt[:accesses].concat(access(dst, true))
+        end
+      when "RETURN" then pt[:uses] << "RETURN" if ref_local?("RETURN")
       end
       pt
     end
@@ -185,18 +195,23 @@ module MrustcLean
     def check_access(acc, after)
       after.flat_map { |r| [r] + ancestors(r) }.uniq.each do |loan|
         next if acc.via.include?(loan)
-        target = @alias[loan] or next
-        next unless overlap?(acc.root, acc.fields, target[0], target[1])
-        mutable = kind(loan) == :mut && !@two_phase.include?(loan)
-        next unless acc.write || mutable
-        MrustcLean.refuse("#{acc.write ? 'a write' : 'a read'} of #{acc.root} while the reference #{loan} to it is in use")
+
+        (@alias[loan] || []).each do |target|
+          next unless overlap?(acc.root, acc.fields, target[0], target[1])
+          next unless acc.write || (kind(loan) == :mut && !@two_phase.include?(loan))
+
+          MrustcLean.refuse("#{acc.write ? 'a write' : 'a read'} of #{acc.root} while the reference #{loan} to it is in use")
+        end
       end
     end
 
     def check_call(args)
-      args.combination(2) do |a, b|
-        next unless (a.write || b.write) && overlap?(a.root, a.fields, b.root, b.fields)
-        MrustcLean.refuse("two arguments of one call overlap in #{a.root}, and one is written")
+      args.combination(2) do |x, y|
+        x.product(y).each do |a, b|
+          next unless (a.write || b.write) && overlap?(a.root, a.fields, b.root, b.fields)
+
+          MrustcLean.refuse("two arguments of one call overlap in #{a.root}, and one is written")
+        end
       end
     end
   end
