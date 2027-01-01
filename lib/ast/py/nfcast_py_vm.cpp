@@ -1864,14 +1864,16 @@ struct VM {
   }
 
   // ---- feedback before speculation (docs/notes/ast.md, "Feedback") ----
-  // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them), -1 other.
+  // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them),
+  // 2 str (both strings: only concatenation specializes), -1 other.
   static int fb_class(Value a, Value b) {
     if (both_int(a, b)) return 0;
     if (is_num(a) && is_num(b) && (a.t == T_FLOAT || b.t == T_FLOAT)) return 1;
+    if (is_kind(a, K_STR) && is_kind(b, K_STR)) return 2;
     return -1;
   }
   void fb_install(Instr& q) {
-    q.aux = q.ver[0] == 0 ? Q_INT : Q_FLOAT;
+    q.aux = q.ver[0] == 0 ? Q_INT : q.ver[0] == 1 ? Q_FLOAT : Q_STR;
     I->S->stats.quickened++;
     I->S->stats.speculations_installed++;
   }
@@ -1900,13 +1902,14 @@ struct VM {
     if (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm)) fb_install(q);
   }
   // A guard failure at a specialized instruction: a deopt. Numeric operands of the other class send it back to
-  // profiling (at most reprofile_max times); anything else, or the bound, leaves it generic for good.
+  // profiling (at most reprofile_max times); anything else (strings included, as in ast.md), or the bound,
+  // leaves it generic for good.
   void fb_deopt(Instr& q, Value a, Value b) {
     I->S->stats.deopts++;
     int cls = fb_class(a, b);
-    if (cls < 0 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+    if (cls < 0 || cls == 2 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
       q.aux = Q_GENERIC;
-      if (cls >= 0) I->S->stats.feedback_generic++;
+      if (cls == 0 || cls == 1) I->S->stats.feedback_generic++;
       return;
     }
     q.ver[1]++;
@@ -2188,6 +2191,17 @@ St VM::run() {
           } else if (q.aux == Q_FLOAT) {
             if (fb_class(a, b) == 1) {
               if (float_binop(in.arg, a, b) == 0) break;
+            } else {
+              fb_deopt(q, a, b);
+            }
+          } else if (q.aux == Q_STR) {
+            if (fb_class(a, b) == 2) {
+              if (in.arg == B_ADD) {
+                if (!I->reserve(std::uint64_t(as_str(a)->s.size()) + as_str(b)->s.size())) ERR;
+                push(vobj(I->new_str(as_str(a)->s + as_str(b)->s)));
+                break;
+              }
+              // string repetition and % stay generic, as they do at a numeric form
             } else {
               fb_deopt(q, a, b);
             }
@@ -2714,7 +2728,38 @@ St VM::run() {
         case STORE_ATTR: {
           Value o = pop(), v = pop();
           drop_slot(o, vobj(code->names[in.arg]));
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: a plain instance whose type derives directly from object, with no property for the
+          // name in either dict. Guarded by both dict versions, so a property added later deopts. The
+          // store is then just the instance-dict write setattr would do after its chain walk.
+          if (q.aux == Q_STORE_INST && q.cache_ok && is_kind(o, K_INST)) {
+            Inst* x = static_cast<Inst*>(o.o);
+            if (static_cast<Type*>(q.cache_key) == x->type && !x->type->is_exc && x->type->base == I->t_object &&
+                q.ver[0] == x->type->dict->version && q.ver[1] == I->t_object->dict->version) {
+              if (!x->dict) x->dict = I->new_dict();
+              I->dict_set_str(x->dict, code->names[in.arg], v);
+              break;
+            }
+          }
           if (!I->setattr(o, code->names[in.arg], v)) ERR;
+          if (is_kind(o, K_INST)) {
+            Inst* x = static_cast<Inst*>(o.o);
+            if (!x->type->is_exc && x->type->base == I->t_object) {
+              Value own = I->dict_get_str(x->type->dict, code->names[in.arg]);
+              Value base = I->dict_get_str(I->t_object->dict, code->names[in.arg]);
+              bool is_prop = (is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) ||
+                             (is_kind(base, K_WRAP) && static_cast<Wrap*>(base.o)->wk == W_PROPERTY);
+              if (!is_prop) {
+                if (q.aux == Q_STORE_INST && q.cache_ok) I->S->stats.deopts++;
+                else if (q.aux == Q_NONE) I->S->stats.quickened++;
+                q.aux = Q_STORE_INST;
+                q.cache_ok = true;
+                q.cache_key = x->type;
+                q.ver[0] = x->type->dict->version;
+                q.ver[1] = I->t_object->dict->version;
+              }
+            }
+          }
           break;
         }
         case DELETE_ATTR: {
