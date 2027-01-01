@@ -1,0 +1,3 @@
+rlType [ 'function', 'function', 'function' ]
+rlClose fired
+rlClosedTwice ok

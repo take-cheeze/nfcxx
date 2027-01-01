@@ -27,12 +27,15 @@ Node 22 is required for the comparison: the tests print what Node prints.
   `scripts/nfld-codec.c` does. Without the library the calls throw; nothing is linked against zlib.
 - `child_process`: `spawn`, `exec`, `execFile` with pipes, stdin, signals and `cwd`/`env`, and the synchronous
   `spawnSync`, `execSync`, `execFileSync`. Children are `uv_spawn` processes; `spawnSync` runs its own loop.
-- `_http_common.parseRequest`: the request line and headers read by http_parser, linked as `tools/phpfe` does.
-  It is the parsing step only; there is no `http` server.
+- `net`: TCP clients and servers over libuv (IPv4 and `localhost`).
+- `http`: servers and clients over `net`. Requests and responses are parsed by the streaming http_parser, linked as `tools/phpfe` does;
+  `https` and `tls` throw `ERR_NOT_SUPPORTED` (no TLS library is linked).
+- `vm` (`runInThisContext` only, through indirect eval), `readline` (an interface that reports closed: no terminal),
+  `dns` (`lookup` answers `localhost` only), `querystring`, `v8.getHeapStatistics`, and `http2` constants (no transport).
 
 ## Not yet
 
-`http` and `net` (sockets and a server), `vm`, `readline`, `dns`, and `fork` (no IPC channel). Those are the modules
-the sweep still reports as missing, and are listed in `sweep/results.txt`.
+`fork` (no IPC channel), TLS and HTTP/2 transports, `vm` contexts other than the global one, DNS resolution beyond `localhost`,
+and an interactive readline. The sweep loads all 174 packages in `sweep/pkgs.txt`; `sweep/results.txt` has the per-package result.
 
 Buffer and util.inspect are subsets: write range checks and Node's column layout are missing.

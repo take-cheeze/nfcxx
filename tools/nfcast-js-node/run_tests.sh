@@ -26,6 +26,17 @@ check cr t_cr.js
 check as t_as.js
 check zl t_zl.js
 check cp t_cp.js
+check net t_net.js
+check net t_http.js
+check resolve t_resolve.js
+check qs t_qs.js
+check v8 t_v8.js
+check nodeio t_misc.js
+# readline and its interface stub: Node needs a real input stream, so this one is compared with a checked-in file
+(cd "$here/tests/nodeio" && "$host" "$prelude" t_readline_stub.js > /tmp/nfcast-f.$ 2>&1)
+if cmp -s "$here/tests/nodeio/expect_readline.txt" /tmp/nfcast-f.$; then pass=$((pass+1)); echo "ok    nodeio/t_readline_stub.js"
+else fail=$((fail+1)); echo "FAIL  nodeio/t_readline_stub.js"; fi
+rm -f /tmp/nfcast-f.$
 # http_parser: the reader's output against a hand-written parse of the same request
 (cd "$here/tests/zl" && "$node_bin" expect_http.js > /tmp/nfcast-n.$$ && "$host" "$prelude" t_http.js > /tmp/nfcast-f.$$ 2>&1)
 if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    zl/t_http.js"
