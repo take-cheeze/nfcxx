@@ -11,8 +11,10 @@ that assumption sound.
   `remove_const`, `autoload`, `eval`, `define_method`, `alias`, ivar reflection (`instance_variable_get`
   and friends) and `rescue` modifiers. Each one must be refused, guarded by a receiver test, or left to the
   dynamic path, never silently assumed away.
+  `const_get` only reads and does not turn closed constants off; `const_set` and `remove_const` of a literal name
+  turn them off for that name alone (CONST_NARROW in `docs/notes/mrbbc-pathb.md`).
 - The switches that turn the static paths off are `--no-direct-static-sends`, `--no-recv-guards`,
-  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final`, `--no-um-plain`, `--no-send-guard`, `--no-attr-site` and the static-const flags. `--allow-core-redef` turns off the refusal of a redefined core
+  `--no-const-rom`, `--no-def-rom`, `--no-inline-calls`, `--no-isa-inline`, `--no-core-consts`, `--no-core-first`, `--no-case-guard`, `--no-top-direct`, `--no-fast-entry`, `--no-const-final`, `--no-um-plain`, `--no-send-guard`, `--no-attr-site`, `--no-const-narrow`, `--no-flow-core-results` and the static-const flags. `--allow-core-redef` turns off the refusal of a redefined core
   method. Module mode (`--module`)
   turns the closed-world-only rules (CALL_FACTS and the others that depend on the whole program) off.
 - A program that defines a core class's method again in the class's reopened body is refused (CORE_REDEF in
