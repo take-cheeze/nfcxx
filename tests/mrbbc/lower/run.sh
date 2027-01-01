@@ -1648,7 +1648,20 @@ Object.const_set(["Oth", "er"].join, 1)'
       fail=1
     fi
   done
-  # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's two low bits against 2, which a test of
+  # FLONUM: a lowered program calls the runtime's function of its own value of FLONUM (a runtime of the other does not
+  # link), and a Float is decoded in place (a rotate of the word) unless --no-flonum
+  printf 'def t(x) = x * 2.5\nt(1.5)\n' > "$work/isflonum.rb"
+  for form in "isflonum:mrbbc_abi_flonum:1" "isflonum --no-flonum:mrbbc_abi_boxed_flt:0"; do
+    # shellcheck disable=SC2086
+    aryinc_ir ${form%%:*} > "$work/flonum.ir" || fail=1
+    rest=${form#*:}
+    decodes=$(grep -c '(bitcast double ' "$work/flonum.ir")
+    if ! grep -q "&\"${rest%:*}\"" "$work/flonum.ir" || [ "$((decodes > 0))" != "${rest#*:}" ]; then
+      echo "FAIL flonum IR: ${form%%:*} ($decodes decodes)"
+      fail=1
+    fi
+  done
+  # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's low bits (three, FLONUM) against 2, which a test of
   # another class does too (a Symbol is of none of them); not in a program that sets Symbol (or a computed name) by name, with --module or with
   # --no-isa-inline (isa_inline_symbol.rb and isa_inline_symbol_shadow.rb run such programs)
   printf 'def t(x) = x.is_a?(Symbol)\nt(1)\n' > "$work/isasym.rb"
@@ -1658,7 +1671,7 @@ Object.const_set(["Oth", "er"].join, 1)'
     # shellcheck disable=SC2086
     aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
     got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
-    syms=$(awk '/\(and [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 3\)\)/ { at = NR } /bool \(eq [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 2\)\)/ && at && NR - at == 1 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    syms=$(awk '/\(and [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 7\)\)/ { at = NR } /bool \(eq [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 2\)\)/ && at && NR - at == 1 { n++ } END { print n + 0 }' "$work/isacls.ir")
     if [ "$got" != "${form#*:}" ] || [ "$syms" != "${form#*:}" ]; then
       echo "FAIL Symbol class test: ${form%%:*} has $got in place with $syms test(s) of a Symbol's word, expected ${form#*:}"
       fail=1

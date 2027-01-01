@@ -6694,8 +6694,12 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
     // a Float the body starts with: its unboxed local's pair when the flag is set, else the box in the slot
     const auto fl = flt_local.find(r);
     if (fl != flt_local.end()) c.line("(if " + fl->second.flag + " (then (set " + x.d + " " + fl->second.d + ")) (else");
-    const std::string q = let("(ptr double)", "(offset " + x.p + " 0)"), dd = let("double", "(load double " + q + ")");
-    c.line("(set " + x.d + " " + dd + ")");
+    if (g_flonum) {
+      c.line(known_flt_text(c, x.w, x.d));
+    } else {
+      const std::string q = let("(ptr double)", "(offset " + x.p + " 0)"), dd = let("double", "(load double " + q + ")");
+      c.line("(set " + x.d + " " + dd + ")");
+    }
     if (fl != flt_local.end()) c.line("))");
   }
   // the Float literals, made once: m * 2^e by exact steps
@@ -6927,9 +6931,7 @@ void emit_ver_kernel(Ctx &c, const Shared &sh, const mrb::Irep &irep, const std:
         } else if (R == kVW && T == kVA) {
           c.line("(set " + e.second.p + " " + let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + e.second.w + ")") + ")");
         } else if (R == kVW && T == kVF) {
-          const std::string p = let("(ptr unsigned_char)", "(i2p (ptr unsigned_char) " + e.second.w + ")"),
-                            q = let("(ptr double)", "(offset " + p + " 0)");
-          c.line("(set " + e.second.d + " " + let("double", "(load double " + q + ")") + ")");
+          c.line(known_flt_text(c, e.second.w, e.second.d));
         } else {
           throw std::runtime_error("internal: an unboxed loop body's register changes its form on an edge");
         }
@@ -11624,10 +11626,14 @@ std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::s
     const std::string p = c.fresh(), dp = c.fresh(), bp = c.fresh(), b = c.fresh(), bdp = c.fresh(), d = c.fresh();
     pre += "(let " + p + " (ptr " + wty() + ") (offset " + argv + " " + num(static_cast<long long>(kV() * pos)) + ")) (let " +
            dp + " (ptr double) (offset " + fs + " " + num(8LL * pos) + ")) ";
-    const std::string boxed = "(let " + bp + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b +
-                              " (ptr unsigned_char) (load (ptr unsigned_char) " + bp + ")) (let " + bdp +
-                              " (ptr double) (offset " + b + " 0)) (let " + d + " double (load double " + bdp +
-                              ")) (store double " + dp + " " + d + ")";
+    std::string boxed = "(let " + bp + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b +
+                        " (ptr unsigned_char) (load (ptr unsigned_char) " + bp + ")) (let " + bdp + " (ptr double) (offset " + b +
+                        " 0)) (let " + d + " double (load double " + bdp + ")) (store double " + dp + " " + d + ")";
+    if (g_flonum) {
+      const std::string bw = c.fresh();
+      boxed = "(let " + bw + " " + wty() + " (load " + wty() + " " + p + ")) (let " + d + " double (i2f double (const long 0))) " +
+              known_flt_text(c, bw, d) + " (store double " + dp + " " + d + ")";
+    }
     if (f == nullptr) {
       pre += boxed + " ";
       continue;
@@ -11638,10 +11644,12 @@ std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::s
     const std::string w = c.fresh(), nz = c.fresh(), bp2 = c.fresh(), b2 = c.fresh(), bdp2 = c.fresh(), d2 = c.fresh(),
                       same = c.fresh(), yes = c.fresh(), q = c.fresh();
     post += " (if " + f->src_flag + " (then (let " + w + " " + wty() + " (load " + wty() + " " + p + ")) (let " + nz +
-            " bool (ne " + wty() + " " + w + " " + wconst(0) + ")) (if " + nz + " (then (let " + bp2 +
-            " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b2 + " (ptr unsigned_char) (load (ptr unsigned_char) " +
-            bp2 + ")) (let " + bdp2 + " (ptr double) (offset " + b2 + " 0)) (let " + d2 + " double (load double " + bdp2 +
-            ")) (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
+            " bool (ne " + wty() + " " + w + " " + wconst(0) + ")) (if " + nz + " (then " +
+            (g_flonum ? "(let " + d2 + " double (i2f double (const long 0))) " + known_flt_text(c, w, d2)
+                      : "(let " + bp2 + " (ptr (ptr unsigned_char)) (offset " + p + " 0)) (let " + b2 +
+                            " (ptr unsigned_char) (load (ptr unsigned_char) " + bp2 + ")) (let " + bdp2 + " (ptr double) (offset " +
+                            b2 + " 0)) (let " + d2 + " double (load double " + bdp2 + "))") +
+            " (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
             " bool (ne long " + same + " (const long 0))) (if " + yes + " (then (let " + q + " (ptr " + wty() + ") (offset " +
             c.reg(static_cast<unsigned>(f->src)) + " 0)) " + rc_count(w) + "(store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
             " (const bool 0))))))))";

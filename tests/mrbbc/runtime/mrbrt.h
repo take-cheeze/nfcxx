@@ -1,7 +1,8 @@
 /* mrbrt: the runtime of the mruby bytecode producer (tools/mrbbc). A register is an MV, in one of three layouts that the
  * lowering and this runtime agree on (mrbbc_lower --value=..., MRBBC_VALUE here; docs/notes/mrbbc-pathb.md, "Values"):
  *   MRBBC_VALUE 8 (the default): a 64-bit word. An integer of the small range (63 bits) is (i << 1) | 1, a symbol is
- *     (index << 2) | 2, false, nil and true are the words 0, 4 and 20 (CRuby's), and any other value is the address of an object,
+ *     (index << 3) | 2, false, nil and true are the words 0, 4 and 20 (CRuby's), most Floats are a word ending in 110 (FLONUM
+ *     below), and any other value is the address of an object,
  *     whose header holds its tag. An integer outside the small range is a boxed object of tag MRBBC_INT.
  *   MRBBC_VALUE 4: the same with a 32-bit word (31-bit small integers). On a 64-bit host the objects are in an arena below
  *     2 GB, so their addresses fit.
@@ -94,6 +95,29 @@ typedef struct MV {
 #define MRBBC_W_FALSE 0u
 #define MRBBC_W_NIL 4u
 #define MRBBC_W_TRUE 20u
+#endif
+/* FLONUM (MRBBC_VALUE 8 only; -DMRBBC_FLONUM=0 turns it off, with mrbbc_lower --no-flonum): most Floats are the word itself,
+ * with no object. Such a word ends in the bits 110, and a Symbol's word is then (index << 3) | 2 (without FLONUM,
+ * (index << 2) | 2). With t = the double's bits - (896 << 52), the Float is a word when bits 60..62 of t are zero (an
+ * exponent of -127 .. 128): the word is (t rotated left by four) | 6, and the bits are (the word rotated right by four)
+ * + MRBBC_FLONUM_ADD. Any other Float (0.0, -0.0, huge, tiny, subnormal, infinite, NaN) is an object, as without FLONUM. */
+#ifndef MRBBC_FLONUM
+#define MRBBC_FLONUM (MRBBC_VALUE == 8)
+#endif
+#if MRBBC_FLONUM && MRBBC_VALUE != 8
+#error "MRBBC_FLONUM needs MRBBC_VALUE 8"
+#endif
+/* a word is a Symbol's when (w & MRBBC_SYM_MASK) == 2, and its index is w >> MRBBC_SYM_SHIFT */
+#if MRBBC_FLONUM
+#define MRBBC_SYM_MASK 7u
+#define MRBBC_SYM_SHIFT 3
+#define MRBBC_FLONUM_BIAS 0x3800000000000000ull /* 896 << 52 */
+#define MRBBC_FLONUM_ADD 0xd800000000000000ull  /* MRBBC_FLONUM_BIAS - (6 << 60), the tag rotated */
+#else
+#define MRBBC_SYM_MASK 3u
+#define MRBBC_SYM_SHIFT 2
+#endif
+#if MRBBC_VALUE == 8 || MRBBC_VALUE == 4
 #else
 #error "MRBBC_VALUE is 16, 8 or 4"
 #endif
@@ -104,6 +128,10 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 #else
 #define MRBBC_NIL_INIT {MRBBC_W_NIL}
 #endif
+
+/* A lowered program calls the one of these that its lowering's value of FLONUM names (the runtime defines that one alone) */
+void mrbbc_abi_flonum(void);
+void mrbbc_abi_boxed_flt(void);
 
 /* dst = the integer i: a boxed one when i is outside the small range of the layout (the lowering calls it for a constant
  * or a result past that range). */

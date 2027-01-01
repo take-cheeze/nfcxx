@@ -1221,7 +1221,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
           } else {
             const std::string w = load_word(c, r), m = c.fresh();
             hit = c.fresh();
-            c.line("(let " + m + " " + wty() + " (and " + wty() + " " + w + " " + wconst(3) + "))");
+            c.line("(let " + m + " " + wty() + " (and " + wty() + " " + w + " " + wconst(sym_mask()) + "))");
             c.line("(let " + hit + " bool (eq " + wty() + " " + m + " " + wconst(2) + "))");
           }
           c.line("(if " + hit + " (then");

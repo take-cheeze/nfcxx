@@ -1563,6 +1563,8 @@ struct Builder {
         return std::make_unique<FBin<FOp::Ne>>(std::move(a), std::move(b));
       }
       bool sgn = it->second.second == 1 || (it->second.second == 0 && is_signed(t.rep));
+      // an unsigned type of 64 bits has no rep of its own (W64): its cshr is still a logical shift, as the compiled code's
+      if (op == Op::Shr && x.kids[1].kind == Sx::Atom && x.kids[1].text.rfind("unsigned", 0) == 0) sgn = false;
       // the small-integer test: (eq long (and long X (const long 1)) (const long 1))
       if (op == Op::Eq && t.rep == Rep::W64 && x.kids[2].head() == "and" && x.kids[2].kids.size() == 4) {
         const Sx& one = x.kids[3];

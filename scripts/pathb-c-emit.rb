@@ -16,7 +16,7 @@
 # The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
 # items that are char arrays, zeroed static globals (the inline-cache cells), static tables of data items' addresses, functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
 # if/then/else, label, goto and return over the operations offset (by a constant or an integer register), load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
-# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, iconv of an unsigned char to a wider type, i2p of a word, and on doubles fadd, fsub, fmul, fdiv, cf2i (into a long), lt.f, le.f
+# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul, cdiv, crem and cshr, iconv of an unsigned char to a wider type, i2p of a word, bitcast between long and unsigned long and of a long to a double, and on doubles fadd, fsub, fmul, fdiv, cf2i (into a long), lt.f, le.f
 # and i2f (from an integer). Anything else is refused, never guessed.
 #
 # The data model. The C keeps the IR's types: int is int, long is C long, long_long is long long, a pointer is void *.
@@ -186,6 +186,7 @@ def scalars(long_bytes)
     "int" => ["int", 4, true, "unsigned int", "i"],
     "long" => ["long", long_bytes, true, "unsigned long", "l"],
     "long_long" => ["long long", 8, true, "unsigned long long", "ll"],
+    "unsigned_long" => ["unsigned long", long_bytes, false, "unsigned long", "ul"],
     "double" => ["double", 8, true, "double", "d"]
   }
 end
@@ -1194,6 +1195,15 @@ class CEmit
       xt = reg?(e[2]) ? reg_type(e[2]) : nil
       raise Refused, "cf2i of #{text_of(e[2])} into #{text_of(t)}" unless e[1] == t && t == "long" && xt == "double"
       "mrbbc_c_cf2i_l(#{operand(e[2], xt)})"
+    when "bitcast" # the bits of a long or a long_long as a double (a flonum's decode)
+      xt = reg?(e[2]) ? reg_type(e[2]) : nil
+      if e[1] == t && ((t == "unsigned_long" && xt == "long") || (t == "long" && xt == "unsigned_long"))
+        "((#{scalar(t)[0]})#{operand(e[2], xt)})"
+      elsif e[1] == t && t == "double" && xt == "long"
+        "mrbbc_c_bits_d(#{operand(e[2], xt)})"
+      else
+        raise Refused, "bitcast of #{text_of(e[2])} into #{text_of(t)}"
+      end
     when "i2p" # a word that holds an object's address, made the pointer it is
       xt = reg?(e[2]) ? reg_type(e[2]) : nil
       unless e[1] == t && t.is_a?(Array) && t[0] == "ptr" && %w[long long_long].include?(xt)
@@ -1224,13 +1234,15 @@ class CEmit
       "(#{s[0]})((#{s[3]})#{operand(e[2], ot)} #{op} (#{s[3]})#{operand(e[3], ot)})"
     when "wshl"
       ot = e[1]
-      raise Refused, "wshl of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
+      raise Refused, "wshl of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long unsigned_long].include?(ot)
       s = scalar(ot)
       "(#{s[0]})((#{s[3]})#{operand(e[2], ot)} << #{shift_count(e[3], s)})"
     when "cshr"
       ot = e[1]
-      raise Refused, "cshr of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
+      raise Refused, "cshr of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long unsigned_long].include?(ot)
       s = scalar(ot)
+      # (an unsigned value: a logical shift; shift_count traps a count past the type's bits)
+      return "((#{operand(e[2], ot)}) >> #{shift_count(e[3], s)})" if ot == "unsigned_long"
       "mrbbc_c_sar_#{s[4]}(#{operand(e[2], ot)}, #{shift_count(e[3], s)})"
     when "cadd", "csub", "cmul", "cdiv", "crem"
       ot = e[1]
@@ -1404,6 +1416,7 @@ MRBBC_C_INLINE int mrbbc_c_count_ll(long long n, int width) { if (n < 0 || n >= 
   MRBBC_C_INLINE T mrbbc_c_cdiv_##sfx(T a, T b) { if (b == 0 || (a == MIN && b == -1)) abort(); return a / b; } \
   MRBBC_C_INLINE T mrbbc_c_crem_##sfx(T a, T b) { if (b == 0 || (a == MIN && b == -1)) abort(); return a % b; }
 #include <limits.h>
+MRBBC_C_INLINE double mrbbc_c_bits_d(unsigned long long b) { union { unsigned long long b; double d; } u; u.b = b; return u.d; }
 MRBBC_C_INLINE long mrbbc_c_cf2i_l(double d) { if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) abort(); return (long)d; }
 MRBBC_C_DIVREM(i, int, INT_MIN)
 MRBBC_C_DIVREM(l, long, LONG_MIN)

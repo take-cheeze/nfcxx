@@ -433,6 +433,17 @@ static void entry(MV *ret) {
 #if MRBBC_VALUE == 16
     /* the 16-byte layout holds a Float inline, not on the heap: the collector does not count it */
     check(allocs1[MRB_TT_FLOAT] == 0, "a Float is inline (not counted) in the 16-byte layout");
+#elif MRBBC_FLONUM
+    /* a flonum is its word: a Float with an object of its own (here one past the flonum range) is counted */
+    {
+      MV huge = MRBBC_NIL_INIT;
+      double big = 1e300;
+      long long bits;
+      memcpy(&bits, &big, sizeof bits);
+      mrbbc_flt_new(&huge, bits);
+      mrb_gc_type_counts(&M, live1, allocs1);
+      check(allocs1[MRB_TT_FLOAT] > 0, "a Float that has an object is counted by type");
+    }
 #else
     check(allocs1[MRB_TT_FLOAT] > 0, "Floats made earlier in the run are counted by type");
 #endif

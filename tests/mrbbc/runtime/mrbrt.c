@@ -1586,14 +1586,31 @@ void mrbbc_flt_box_share(MV *dst, double d, const MV *p, const MV *q) {
  * or makes a new private box when the slot holds anything else. Every read that copies the slot's value out (the body's
  * own reads, a block's GETUPVAR into anything but a Float operator) calls mrbbc_pvf_expose on the copy first, which clears
  * the bit: the box is then an ordinary Float that is never written again, and the next set makes a new one. */
+/* whether the Float v is its word (FLONUM): it has no object and no header */
+static inline int flt_in_word(const MV *v) {
+#if MRBBC_VALUE != 16
+  return word_is_flonum(v->w);
+#else
+  (void)v;
+  return 0;
+#endif
+}
+/* The lowered code calls the one of the two its lowering was made for, so that a runtime built with another value of
+ * MRBBC_FLONUM does not link. */
+#if MRBBC_FLONUM
+void mrbbc_abi_flonum(void) {}
+#else
+void mrbbc_abi_boxed_flt(void) {}
+#endif
 void mrbbc_pvf_set(MV *slot, double d) {
   if (sizeof(MV) == sizeof(void *)) {
-    if (tag_of(slot) == MRBBC_FLT && HDR(ptr_of(slot))->fitems) {
+    if (tag_of(slot) == MRBBC_FLT && !flt_in_word(slot) && HDR(ptr_of(slot))->fitems) {
       memcpy(ptr_of(slot), &d, sizeof d);
       return;
     }
     {
-      const MV v = flt_value(d);
+      /* a private box even for a Float that has a word (FLONUM): it is written in place from now on */
+      const MV v = flt_box_value(d);
       HDR(ptr_of(&v))->fitems = 1;
       rc_fput(slot, v);  /* a frame slot: counted, the old value kept (see mv_store_counted) */
     }
@@ -1602,7 +1619,7 @@ void mrbbc_pvf_set(MV *slot, double d) {
   rc_fput(slot, flt_value(d));
 }
 void mrbbc_pvf_expose(MV *v) {
-  if (sizeof(MV) == sizeof(void *) && tag_of(v) == MRBBC_FLT && HDR(ptr_of(v))->fitems) HDR(ptr_of(v))->fitems = 0;
+  if (sizeof(MV) == sizeof(void *) && tag_of(v) == MRBBC_FLT && !flt_in_word(v) && HDR(ptr_of(v))->fitems) HDR(ptr_of(v))->fitems = 0;
 }
 /* whether two doubles have the same bits (mrb_lower.cpp's materialize: a partner whose Float is the same takes the box too) */
 long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; }
@@ -1620,6 +1637,18 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
   (void)cell;
   mrbbc_flt_new(dst, bits);
 #else
+#if MRBBC_FLONUM
+  {
+    double d;
+    MRBBC_WORD w;
+    memcpy(&d, &bits, sizeof d);
+    w = flonum_word(d);
+    if (w != 0) {
+      rc_fput(dst, word_value(w));
+      return;
+    }
+  }
+#endif
   if (cell->w == 0 && world_held()) { /* (the cell is the program's: not filled while a ThreadRactor runs) */
     mrbbc_flt_new(dst, bits);
     return;
@@ -15367,14 +15396,14 @@ void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
 #if MRBBC_VALUE != 16 && HASH_INLINE_MAX > 0
   if (__builtin_expect(n > 0 && n <= HASH_INLINE_MAX && n <= 8, 1)) {
     if (n == 1) {
-      if (__builtin_expect((pairs[0].w & 3) != 2, 0)) goto slow;
+      if (__builtin_expect((pairs[0].w & MRBBC_SYM_MASK) != 2, 0)) goto slow;
     } else if (n == 2) {
-      if (__builtin_expect((((pairs[0].w ^ 2) | (pairs[2].w ^ 2)) & 3) != 0, 0)) goto slow;
+      if (__builtin_expect((((pairs[0].w ^ 2) | (pairs[2].w ^ 2)) & MRBBC_SYM_MASK) != 0, 0)) goto slow;
     } else {
       MRBBC_WORD bad = 0;
       long i;
       for (i = 0; i < n; i++) bad |= (pairs[2 * i].w ^ 2);
-      if (__builtin_expect((bad & 3) != 0, 0)) goto slow;
+      if (__builtin_expect((bad & MRBBC_SYM_MASK) != 0, 0)) goto slow;
     }
     {
       MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + (size_t)(n + 1) * 2 * sizeof(MV));
@@ -15551,7 +15580,7 @@ static __attribute__((noinline)) void hash_set_slow(MV *hash, const MV *key, con
 void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
 #if MRBBC_VALUE != 16
   /* Fast path for small non-frozen Hash with Symbol key and room to store without growing or building an index. */
-  if (tag_of(hash) == MRBBC_HASH && (key->w & 3) == 2) {
+  if (tag_of(hash) == MRBBC_HASH && (key->w & MRBBC_SYM_MASK) == 2) {
     MHash *sh = hash_of(hash);
     if (sh != env_hash && !HDR(sh)->frozen && sh->idx == NULL && sh->len < HASH_INDEX_MIN) {
       MV *keys = sh->keys;
@@ -19288,7 +19317,7 @@ static __attribute__((noinline)) void getidx_rest(MV *dst, const MV *recv, const
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
 #if MRBBC_VALUE != 16
   MRBBC_WORD kw = idx->w;
-  if (__builtin_expect((kw & 3) == 2, 1)) {
+  if (__builtin_expect((kw & MRBBC_SYM_MASK) == 2, 1)) {
     /* Leaf fast path for Hash#[Symbol] on a small plain Hash (avoids getidx_rest's 184-byte stack frame). */
     MRBBC_WORD rw = recv->w;
     if (__builtin_expect((rw & 3) == 0 && rw > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)rw - 1)->kind == GC_HASH, 1)) {
@@ -19329,7 +19358,7 @@ static void getidx_rest(MV *dst, const MV *recv, const MV *idx) {
     const MHash *h = hash_of(recv);
     long k;
 #if MRBBC_VALUE != 16
-    if (h->len < HASH_INDEX_MIN && !h->fl.ident && (idx->w & 3) == 2) {
+    if (h->len < HASH_INDEX_MIN && !h->fl.ident && (idx->w & MRBBC_SYM_MASK) == 2) {
       /* a Symbol in a few keys (hash_index_linear): most reads of a record kept in a Hash */
       const MV *keys = h->keys;
       const long n = h->len;
@@ -21991,6 +22020,13 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       break;
     case MRBBC_M_OBJECT_ID:
       /* every value's identity word (integers by value, heap objects by address): stable for the same object */
+#if MRBBC_VALUE != 16 && MRBBC_FLONUM
+      /* a flonum's word fills 64 bits: a positive id apart from the addresses and the small words */
+      if (word_is_flonum(recv->w)) {
+        r = int_value((int64_t)((recv->w >> 3) | ((uint64_t)1 << 61)));
+        break;
+      }
+#endif
       r = int_value((int64_t)mrbbc_obj_identity(recv));
       break;
     case MRBBC_M_DUP:

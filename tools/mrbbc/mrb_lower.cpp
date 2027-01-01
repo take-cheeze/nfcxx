@@ -1420,6 +1420,10 @@ std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the send
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_verified_sites;  // the self calls made direct behind a lookup check (counted)
 
 bool g_no_flt_inline = false;
+// FLONUM (mrbrt.h): in the 8-byte layout most Floats are a word ending in 110, and a Symbol's word is (index << 3) | 2
+bool g_flonum = true;
+int sym_shift() { return g_flonum ? 3 : 2; }
+long long sym_mask() { return g_flonum ? 7 : 3; }
 bool g_isa_inline = true;   // ISA_INLINE (class_test, emit_class_test)
 bool g_iter_range_step = true;  // ITER_RANGE_STEP (iter_range_step)
 bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
@@ -2292,12 +2296,48 @@ constexpr int kKindBeforeObject = 4;
 constexpr int kFlagsBeforeObject = 3;
 bool flt_inline() { return !g_no_flt_inline && word_layout() && g_value_bytes == g_pointer_bytes; }
 
+// FLONUM: the word of the Float d, or 0 when it is an object (mrbrt_internal.h's flonum_word)
+std::uint64_t flonum_word_of(double d) {
+  std::uint64_t b;
+  std::memcpy(&b, &d, sizeof b);
+  const std::uint64_t t = b - 0x3800000000000000ULL;
+  if (t & 0x7000000000000000ULL) return 0;
+  return (t << 4) | (t >> 60) | 6;
+}
+// FLONUM: statements that set the double register x to the Float of the flonum word w (mrbrt.h): the word rotated right
+// by four plus MRBBC_FLONUM_ADD.
+std::string flonum_decode_text(Ctx &c, const std::string &w, const std::string &x) {
+  // (unsigned: a logical shift, which tools/pathb-cg makes one rotate with the shift left)
+  const std::string u = c.fresh(), lo = c.fresh(), hi = c.fresh(), r = c.fresh(), sr = c.fresh(), b = c.fresh(), d = c.fresh();
+  const std::string ul = "unsigned_long", k = "(const " + ul + " ";
+  return "(let " + u + " " + ul + " (bitcast " + ul + " " + w + ")) (let " + lo + " " + ul + " (cshr " + ul + " " + u + " " + k +
+         "4))) (let " + hi + " " + ul + " (wshl " + ul + " " + u + " " + k + "60))) (let " + r + " " + ul + " (or " + ul + " " + lo +
+         " " + hi + ")) (let " + sr + " " + wty() + " (bitcast " + wty() + " " + r + ")) (let " + b + " " + wty() + " (wadd " + wty() + " " +
+         sr + " " + wconst(static_cast<long long>(0xd800000000000000ULL)) + ")) (let " + d + " double (bitcast double " + b +
+         ")) (set " + x + " " + d + ")";
+}
+// Statements that set the double register x to the double of the word w, which is a Float's (a flonum or a box).
+std::string known_flt_text(Ctx &c, const std::string &w, const std::string &x) {
+  const std::string p = c.fresh(), dp = c.fresh(), d = c.fresh();
+  std::string box = "(let " + p + " (ptr unsigned_char) (i2p (ptr unsigned_char) " + w + ")) (let " + dp + " (ptr double) (offset " +
+                    p + " 0)) (let " + d + " double (load double " + dp + ")) (set " + x + " " + d + ")";
+  if (!g_flonum) return box;
+  const std::string m = c.fresh(), fl = c.fresh();
+  return "(let " + m + " " + wty() + " (and " + wty() + " " + w + " " + wconst(7) + ")) (let " + fl + " bool (eq " + wty() + " " +
+         m + " " + wconst(6) + ")) (if " + fl + " (then " + flonum_decode_text(c, w, x) + ") (else " + box + "))";
+}
+
 // A bool register: the word w (loaded from addr) is a Float. `x`, when the word is one, is set to its double.
 std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, const std::string &x) {
   const std::string wt = wty();
   std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), ok = c.fresh();
   c.line("(let " + ok + " bool (const bool 0))");
   c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  if (g_flonum) {
+    const std::string fl = c.fresh();
+    c.line("(let " + fl + " bool (eq " + wt + " " + m + " " + wconst(6) + "))");
+    c.line("(if " + fl + " (then " + flonum_decode_text(c, w, x) + " (set " + ok + " " + fl + ")) (else");
+  }
   c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
   c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
   std::string pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh(), is = c.fresh(), dp = c.fresh(), d = c.fresh();
@@ -2311,6 +2351,7 @@ std::string word_flt(Ctx &c, const std::string &addr, const std::string &w, cons
   c.line("(let " + dp + " (ptr double) (offset " + p + " 0))");
   c.line("(let " + d + " double (load double " + dp + "))");
   c.line("(set " + x + " " + d + ") (set " + ok + " " + is + ")))))))");
+  if (g_flonum) c.line("))");
   return ok;
 }
 
@@ -2343,8 +2384,14 @@ void flt_operand(Ctx &c, const std::string &addr, const std::string &x, const st
   c.line("(set " + x + " " + d + ") (set " + ok + " (const bool 1))))))");
 }
 
-// The double of the boxed Float whose word is in addr (a type fact proved it one: no test).
+// The double of the Float whose word is in addr (a type fact proved it one: no test of the kind).
 std::string flt_load(Ctx &c, const std::string &addr) {
+  if (g_flonum) {
+    const std::string w = load_word(c, addr), x = c.fresh();
+    c.line("(let " + x + " double (i2f double (const long 0)))");
+    c.line(known_flt_text(c, w, x));
+    return x;
+  }
   std::string pp = c.fresh(), p = c.fresh(), dp = c.fresh(), d = c.fresh();
   c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + addr + " 0))");
   c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
@@ -2463,21 +2510,11 @@ bool num_short() { return g_num_short && word_layout() && g_value_bytes == 8 && 
 void emit_to_i_short(Ctx &c, const std::string &r, const std::string &done) {
   const std::string wt = wty(), w = load_word(c, r), is = word_is_int(c, w);
   c.line("(if " + is + " (then (goto " + done + ")))");
-  const std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), o = c.fresh(), kp = c.fresh(), k = c.fresh(),
-                    isf = c.fresh(), dp = c.fresh(), d = c.fresh(), lo = c.fresh(), hi = c.fresh(), a = c.fresh(), b = c.fresh(),
-                    v = c.fresh(), sw = c.fresh(), t = c.fresh(), q = c.fresh();
-  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
-  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
-  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
-  c.line("(if " + al + " (then (if " + nz + " (then");
-  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + r + " 0))");
-  c.line("(let " + o + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
-  c.line("(let " + kp + " (ptr unsigned_char) (offset " + o + " -" + std::to_string(kKindBeforeObject) + "))");
-  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
-  c.line("(let " + isf + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(kGcFlt) + ")))");
+  const std::string lo = c.fresh(), hi = c.fresh(), a = c.fresh(), b = c.fresh(), v = c.fresh(), sw = c.fresh(),
+                    t = c.fresh(), q = c.fresh(), d = c.fresh();
+  c.line("(let " + d + " double (i2f double (const long 0)))");
+  const std::string isf = word_flt(c, r, w, d);
   c.line("(if " + isf + " (then");
-  c.line("(let " + dp + " (ptr double) (offset " + o + " 0))");
-  c.line("(let " + d + " double (load double " + dp + "))");
   c.line("(let " + lo + " double (i2f double (const long -4000000000000000000)))");
   c.line("(let " + hi + " double (i2f double (const long 4000000000000000000)))");
   c.line("(let " + a + " bool (lt.f double " + lo + " " + d + "))");
@@ -2489,7 +2526,7 @@ void emit_to_i_short(Ctx &c, const std::string &r, const std::string &done) {
   c.line("(let " + q + " (ptr long) (offset " + r + " 0))");
   c.line("(store long " + q + " " + t + ")");
   c.line("(goto " + done + ")))))");
-  c.line("))))))");
+  c.line("))");
 }
 
 // NUM_SHORT: `[R[src], R[src+1]].min` (max: .max) of two small Integers into R[dst], on the words (which order as the
@@ -2972,9 +3009,9 @@ void emit_class_test(Ctx &c, const ClassTest &t, unsigned a, const std::string &
   store_tag(c, dst, t.kind == kGcSmallInt ? kTagTrue : kTagFalse);
   c.line("(goto " + done + ")");
   c.line("))");
-  // a Symbol's word, (index << 2) | 2: of Symbol alone (the class has no instance of another form and no subclass's)
+  // a Symbol's word, (index << 2) | 2 (FLONUM: (index << 3) | 2, and a flonum goes on): of Symbol alone (the class has no instance of another form and no subclass's)
   const std::string sm = c.fresh(), sym = c.fresh();
-  c.line("(let " + sm + " " + wt + " (and " + wt + " " + w + " " + wconst(3) + "))");
+  c.line("(let " + sm + " " + wt + " (and " + wt + " " + w + " " + wconst(sym_mask()) + "))");
   c.line("(let " + sym + " bool (eq " + wt + " " + sm + " " + wconst(2) + "))");
   c.line("(if " + sym + " (then");
   store_tag(c, dst, t.kind == kGcSym ? kTagTrue : kTagFalse);
@@ -4248,7 +4285,7 @@ std::vector<long> const_rom_objects(Shared &sh) {
       if (!obj.items[i].sym.empty()) {
         const auto k = g_strip_symtab ? sh.symtab_at.find(obj.items[i].sym)
                                       : sh.symtab_at.find(symbol_data(sh, obj.items[i].sym));
-        w = k == sh.symtab_at.end() ? 0 : ((base + k->second) << 2) | 2;
+        w = k == sh.symtab_at.end() ? 0 : ((base + k->second) << sym_shift()) | 2;
       }
       scalar(head + slot * V, vty, wv(w));
     }
@@ -7633,6 +7670,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_direct_sites.clear();
   g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_flonum = options.value_bytes == 8 && !options.no_flonum;
   g_isa_inline = !options.no_isa_inline;
   g_iter_range_step = !options.no_iter_range_step;
   g_iter_range_temp = !options.no_iter_range_temp;
@@ -7828,6 +7866,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_sites.clear();
   g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_flonum = options.value_bytes == 8 && !options.no_flonum;
   g_isa_inline = !options.no_isa_inline;
   g_iter_range_step = !options.no_iter_range_step;
   g_iter_range_temp = !options.no_iter_range_temp;
@@ -8271,6 +8310,19 @@ void send_guard_table(Shared &sh) {
   const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
   if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
   text.insert(body, call + "))\n");
+}
+
+// The first thing of a lowered program (the 8-byte layout): a call of the runtime's function for the lowering's value of
+// FLONUM, so that a runtime built with the other does not link (mrbrt.c).
+void flonum_abi_call(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, std::string("  (eval (call void &\"") + (g_flonum ? "mrbbc_abi_flonum" : "mrbbc_abi_boxed_flt") + "\"))\n");
 }
 
 // A closed-world program says its constants are final, first thing (mrbbc_consts_final in mrbrt.c; --no-const-final leaves it
@@ -8989,6 +9041,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_direct_sites.clear();
   g_verified_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_flonum = options.value_bytes == 8 && !options.no_flonum;
   g_isa_inline = !options.no_isa_inline;
   g_iter_range_step = !options.no_iter_range_step;
   g_iter_range_temp = !options.no_iter_range_temp;
@@ -9436,6 +9489,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_flow.on && !g_flow.send_sites.empty()) send_guard_table(sh);
   if (!options.module_mode && !options.no_const_final && sh.functions.find("&\"mrbbc_end_boot\"") == std::string::npos)
     consts_final_call(sh);
+  if (!options.module_mode && options.value_bytes == 8) flonum_abi_call(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);

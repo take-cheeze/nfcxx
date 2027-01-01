@@ -194,6 +194,9 @@ struct LowerOptions {
   // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the runtime (mrbbc_binop) instead of a fast path
   // inlined at each operator site, which a flash-bound target cannot afford.
   bool no_flt_inline = false;
+  // FLONUM off (--no-flonum): the runtime is built with -DMRBBC_FLONUM=0 (every Float an object, a Symbol's word
+  // (index << 2) | 2). Only the 8-byte layout has flonums (mrbrt.h).
+  bool no_flonum = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
   // ISA_INLINE off (--no-isa-inline): x.is_a?(Array), kind_of?(String) and the like always call mrbbc_reflect. On, with a
   // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline

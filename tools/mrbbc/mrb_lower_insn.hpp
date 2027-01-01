@@ -1472,6 +1472,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           // into a zeroed static cell of the site (mrbbc_flt_lit), and copied from there afterwards.
           std::int64_t bits;
           std::memcpy(&bits, &k.f, sizeof bits);
+          if (const std::uint64_t fw = g_flonum ? flonum_word_of(k.f) : 0; fw != 0) {
+            // FLONUM: the Float is its word, known here
+            const std::string d = c.fresh();
+            c.line("(let " + d + " (ptr " + wty() + ") (offset " + c.reg(x[0]) + " 0))");
+            c.line("(store " + wty() + " " + d + " " + wconst(static_cast<long long>(fw)) + ")");
+            break;
+          }
           if (word_layout()) {
             const std::string item = "mrbbc_fltlit" + std::to_string(sh.ivar_ics++);
             const int bytes = g_value_bytes;

@@ -103,6 +103,7 @@ module ScriptWorldMrbbcBuild
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS', 'BC2CPP_MRBBC_NO_CONST_FINAL',
                          'BC2CPP_MRBBC_ATTR_LINK', 'BC2CPP_MRBBC_NO_ATTR_LINK', 'BC2CPP_MRBBC_NO_VER_KERNEL', 'BC2CPP_MRBBC_NO_VER_HOIST',
                          'BC2CPP_MRBBC_NO_ITER_RANGE_STEP',
+                         'BC2CPP_MRBBC_NO_FLONUM',
                          'BC2CPP_MRBBC_ALLOW_CORE_REDEF',
                          'BC2CPP_MRBBC_NO_NUM_SHORT',
                          'BC2CPP_MRBBC_NO_ITER_RANGE_TEMP',
@@ -223,6 +224,7 @@ module ScriptWorldMrbbcBuild
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
       cc = ENV.fetch('CC', 'cc')
       cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1', *status_flag,
+                *(ENV['BC2CPP_MRBBC_NO_FLONUM'] == '1' ? ['-DMRBBC_FLONUM=0'] : []),
                 *Shellwords.split(rt_cflags), "-I#{onig_inc}", *uv.grep(/\A-I/)]
       # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program,
       # and mrbrt.c apart from its gem parts, so an edit to one gem's builtins compiles that part only, and a build without

@@ -152,6 +152,8 @@ module Bc2cppBackend
     end
     # BC2CPP_MRBBC_NO_FLT_INLINE=1: the lowerer's --no-flt-inline
     lower_args << '--no-flt-inline' if ENV['BC2CPP_MRBBC_NO_FLT_INLINE'] == '1'
+    # RT_CFLAGS=-DMRBBC_FLONUM=0 (a runtime with every Float an object) and BC2CPP_MRBBC_NO_FLONUM=1: the lowerer's --no-flonum
+    lower_args << '--no-flonum' if rt_cflags.include?('-DMRBBC_FLONUM=0') || ENV['BC2CPP_MRBBC_NO_FLONUM'] == '1'
     # BC2CPP_MRBBC_NO_VER_KERNEL=1: the lowerer's --no-ver-kernel (no unboxed loop bodies)
     lower_args << '--no-ver-kernel' if ENV['BC2CPP_MRBBC_NO_VER_KERNEL'] == '1'
     # BC2CPP_MRBBC_NO_VER_HOIST=1: the lowerer's --no-ver-hoist (an unboxed loop body tests each index and sum where it is used)

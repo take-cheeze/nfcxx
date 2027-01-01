@@ -193,3 +193,5 @@ ret_fact_builtin is written by hand (Struct.packed is this runtime's; the values
 attr_site_rest is CRuby's run (kept beside attr_site's).
 
 attr_self_site is CRuby's run (the pinned mruby has no Struct).
+
+flonum is CRuby's run: the pinned mruby prints 15 digits and answers 0.0 and -0.0 as Hash keys differently.
