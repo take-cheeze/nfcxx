@@ -1564,7 +1564,7 @@ jobs:
           key: ${{ steps.c-emit.outputs.cache-primary-key }}
 
       - name: Install Arm cross compilers and emulators
-        if: matrix.arm
+        if: matrix.arm && matrix.tools != 'nix'
         # the install is network-bound: a slow apt mirror took 10 minutes on a main run (the apt options already retry)
         timeout-minutes: 20
         run: |
@@ -1573,6 +1573,27 @@ jobs:
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
             qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      # The Cortex-M4 legs (tools: nix in .github/ci-mrbbc-matrix.yml) take arm-none-eabi-gcc with newlib and qemu-system-arm
+      # from the flake's cortexM4Tools, built from the nixpkgs its flake.lock pins, so the versions are the lock's. Nix is
+      # installed as tests/nix-package's stock-nix job does it: the single-user nix-bin package, on a store the runner owns.
+      - name: Install Nix for the Cortex-M4 tools
+        if: matrix.tools == 'nix'
+        timeout-minutes: 20
+        run: |
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_options[@]}" update || true
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends nix-bin
+          sudo mkdir -p /nix/store /nix/var/nix && sudo chown -R "$(id -u):$(id -g)" /nix
+
+      - name: Build the Cortex-M4 tools from the flake
+        if: matrix.tools == 'nix'
+        timeout-minutes: 30
+        run: |
+          out=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths .#cortexM4Tools)
+          echo "$out/bin" >> "$GITHUB_PATH"
+          "$out/bin/arm-none-eabi-gcc" --version | head -1
+          "$out/bin/qemu-system-arm" --version | head -1
 
       # The Cortex-M4 legs compile the runtime trimmed to each fixture, 86% of a traced run's time. lower/run.sh keeps the
       # objects in MRBBC_RT_OBJ_CACHE by a digest of the preprocessed source, the compiler's version and the flags, so an

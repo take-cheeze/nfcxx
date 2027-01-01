@@ -418,7 +418,7 @@ mrbbc_matrix = YAML.safe_load_file(CiScope::MRBBC_MATRIX)
 mrbbc_names = mrbbc_matrix.map { |entry| entry['name'] }
 check.call('mrbbc matrix entries have a name and a run') { mrbbc_matrix.all? { |entry| entry['name'] && entry['run'] } }
 check.call('mrbbc matrix names are unique') { mrbbc_names.uniq == mrbbc_names }
-check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm cross main_only pr_only]).empty? } }
+check.call('mrbbc matrix entries have known keys') { mrbbc_matrix.all? { |entry| (entry.keys - %w[name run arm tools cross main_only pr_only]).empty? } }
 mrbbc_cross_legs = mrbbc_matrix.select { |entry| entry['cross'] }
 check.call('there are cross-target mrbbc entries, and host ones') do
   !mrbbc_cross_legs.empty? && mrbbc_cross_legs.length < mrbbc_matrix.length
