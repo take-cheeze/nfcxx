@@ -29,9 +29,9 @@ It exits 1 or 3 and writes nothing when `pathb-borrowck` rejects or refuses the 
   address is taken (`Rust.index`), and a function that keeps a reference to an element while that index changes is
   left out.
 - A Rust slice is an `Array` whose size is its length, and an index into it is checked against that (`.explicit`). An
-  array lent as a slice is converted, and converted back where the callee writes it. Left out: a slice of a part of an
-  object, returned, in a struct or an array, or of references; a `str`. The checker refuses more: slice patterns, slices
-  of arrays, indexing by a range.
+  array lent as a slice is converted, and converted back where the callee writes it. Left out: a slice returned, in a
+  struct or an array, or of references; a `str`. The checker refuses more: slice patterns, slices of arrays, indexing by
+  a range.
 - A Rust `Box` of a sized value is a record of that value (`val`). A boxed slice, a `Box<dyn ..>` and a recursive type
   are left out.
 - A C++ method takes `this` as a reference parameter. A constructor returns the object it makes, and must give every

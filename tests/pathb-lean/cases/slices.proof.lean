@@ -8,3 +8,7 @@
 #eval Slices.records 5
 #eval Slices.bumped 8
 #eval Slices.inside 3
+#eval Slices.field 7
+#eval Slices.written 5
+#eval Slices.deep 6
+#eval Slices.thru 2

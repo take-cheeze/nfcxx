@@ -17,6 +17,14 @@ fn bumpall(s: &mut [P]) { let n = s.len(); let mut i = 0; while i < n { s[i].x +
 fn bumped(k: u32) -> u32 { let mut a = [P { x: k, y: 2 }, P { x: 3, y: 4 }]; bumpall(&mut a); a[0].x * 100 + a[1].x }
 fn elem(x: &mut u32) { *x += 7; }
 fn inside(k: u32) -> u32 { let mut a = [k, 1]; let s: &mut [u32] = &mut a; elem(&mut s[1]); a[1] }
+// A slice of an array that is a field.
+struct B { n: u32, a: [u32; 3] }
+struct O { pre: u32, b: B }
+fn field(k: u32) -> u32 { let b = B { n: 3, a: [k, 1, 2] }; get(&b.a, 0) + b.n }
+fn written(k: u32) -> u32 { let mut b = B { n: 3, a: [k, 1, 2] }; set(&mut b.a, 2, 9); get(&b.a, 0) * 1000 + get(&b.a, 2) * 10 + b.n }
+fn deep(k: u32) -> u32 { let mut o = O { pre: 1, b: B { n: 2, a: [3, 4, k] } }; set(&mut o.b.a, 1, 8); o.pre * 10000 + o.b.n * 1000 + get(&o.b.a, 1) * 100 + get(&o.b.a, 2) }
+fn through(b: &mut B) { set(&mut b.a, 0, b.n + 40); }
+fn thru(k: u32) -> u32 { let mut b = B { n: k, a: [0, 1, 2] }; through(&mut b); get(&b.a, 0) * 10 + get(&b.a, 1) }
 fn main() {
     println!("{}", run(1));
     println!("{}", relayed(2));
@@ -26,4 +34,8 @@ fn main() {
     println!("{}", records(5));
     println!("{}", bumped(8));
     println!("{}", inside(3));
+    println!("{}", field(7));
+    println!("{}", written(5));
+    println!("{}", deep(6));
+    println!("{}", thru(2));
 }

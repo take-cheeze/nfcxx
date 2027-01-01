@@ -222,6 +222,15 @@ module PathbLean
       slice(key) || array(key)[1]
     end
 
+    # The array of `elem` that starts `offset` bytes into `whole`: `whole` itself, or a field of it at some depth.
+    def array_field(whole, offset, elem)
+      return whole if offset == 0 && array(whole)&.last == elem
+      return nil unless whole.start_with?("S:")
+
+      f = fields(whole).find { |x| offset >= x.offset && offset < x.offset + size(key(x.type)) }
+      f && array_field(key(f.type), offset - f.offset, elem)
+    end
+
     # [number of elements, element type] of an array type, or nil.
     def array(key)
       m = key.match(/\AA:(\d+):(.*)\z/) or return nil
@@ -1318,15 +1327,15 @@ module PathbLean
       len, len_type, len_uses = operand(length)
       PathbLean.refuse("a slice length of type #{len_type}") unless len_type == "u64"
       whole = @type[var(root)] or PathbLean.refuse("a pointer to #{root}, which has no type here")
-      PathbLean.refuse("a slice of a part of an object") unless offset == 0 && !dyn
-      if @types.slice(whole) == @types.slice(type)
+      PathbLean.refuse("a slice of a part of an indexed element") if dyn
+      if @types.slice(whole) == @types.slice(type) && offset == 0
         count = nil
         of = type
         size = "#{var(root)}.size"
       else
-        count, elem = @types.array(whole)
-        PathbLean.refuse("a slice of something that is not an array") unless count && elem == @types.slice(type)
-        of = whole
+        of = @types.array_field(whole, offset, @types.slice(type))
+        PathbLean.refuse("a slice of something that is not an array") unless of
+        count = @types.array(of)[0]
         size = count.to_s
       end
       e, uses, needs = read(place, of)
