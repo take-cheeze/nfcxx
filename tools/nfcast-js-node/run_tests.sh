@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs each test under Node 22 and under nfcast-node and compares stdout. Needs both binaries; the app tests
+# take their packages from NFCAST_NM (default: the npm 10 copy shipped with Node, next to the node binary).
+here=$(cd "$(dirname "$0")" && pwd)
+node_bin=${NODE:-$(command -v node)}
+host=${NFCAST_HOST:-$here/build/nfcast-node}
+prelude=$here/src/prelude.js
+export NFCAST_NM=${NFCAST_NM:-$(dirname "$node_bin")/../lib/node_modules/npm/node_modules}
+pass=0; fail=0
+check() { # dir, file
+  (cd "$here/tests/$1" && "$node_bin" "$2" > /tmp/nfcast-n.$$ 2>&1; "$host" "$prelude" "$2" > /tmp/nfcast-f.$$ 2>&1)
+  if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    $1/$2"
+  else fail=$((fail+1)); echo "FAIL  $1/$2"; diff /tmp/nfcast-n.$$ /tmp/nfcast-f.$$ | head -5; fi
+  rm -f /tmp/nfcast-n.$$ /tmp/nfcast-f.$$
+}
+check app app.js
+check app app2.js
+check esm main.mjs
+check esm main_cjs.js
+check ut t_url.js
+check ut t_util.js
+check sm t_sm.js
+check io t_io.js
+check bt t_buf.js
+check cr t_cr.js
+check as t_as.js
+check zl t_zl.js
+check cp t_cp.js
+# http_parser: the reader's output against a hand-written parse of the same request
+(cd "$here/tests/zl" && "$node_bin" expect_http.js > /tmp/nfcast-n.$$ && "$host" "$prelude" t_http.js > /tmp/nfcast-f.$$ 2>&1)
+if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    zl/t_http.js"
+else fail=$((fail+1)); echo "FAIL  zl/t_http.js"; fi
+rm -f /tmp/nfcast-n.$$ /tmp/nfcast-f.$$
+echo "passed $pass, failed $fail"
+[ "$fail" -eq 0 ]
