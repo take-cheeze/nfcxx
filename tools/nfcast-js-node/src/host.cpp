@@ -1,0 +1,682 @@
+// Spike host on libuv: runs an entry (CommonJS or ESM) on nfcast-js through prelude.js, with file I/O (uv_fs_*), timers
+// (uv_timer_*) and the loop (uv_run). Completions call back into JavaScript through S.call; JavaScript keeps the callbacks.
+#include <uv.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <sys/random.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <dlfcn.h>
+#include <http_parser.h>
+#include <cstring>
+#include <pwd.h>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+#include "nfcast_js.hpp"
+using namespace nfcast::js;
+namespace fs = std::filesystem;
+
+static uv_loop_t* L = nullptr;
+static State* G = nullptr;
+static int g_exit = -1;  // set by a fatal error; -1 while none
+
+static bool slurp(const std::string& p, std::string& out) {
+  std::ifstream in(p, std::ios::binary); if (!in) return false;
+  std::stringstream ss; ss << in.rdbuf(); out = ss.str(); return true;
+}
+static double num(State& S, Value v) { double d = 0; S.to_number(v, &d); return d; }
+static void fatal(const Result& r) {
+  std::fprintf(stderr, "uncaught %s: %s\n%s", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
+  g_exit = 1; uv_stop(L);
+}
+static void write_fd(int fd, std::string_view s) {
+  size_t off = 0;
+  while (off < s.size()) {
+    uv_fs_t r; uv_buf_t b = uv_buf_init(const_cast<char*>(s.data() + off), (unsigned)(s.size() - off));
+    int n = uv_fs_write(L, &r, fd, &b, 1, -1, nullptr);
+    uv_fs_req_cleanup(&r);
+    if (n <= 0) break;
+    off += (size_t)n;
+  }
+}
+// The bytes of a string (UTF-8) or of an ArrayBuffer / typed array view.
+static bool bytes_of(State& S, Value v, std::string& out) {
+  if (S.kind(v) == Kind::String) { out = S.str_utf8(v); return true; }
+  std::size_t n = 0;
+  std::uint8_t* p = S.buffer_bytes(v, &n);
+  if (!p) return false;
+  out.assign(reinterpret_cast<const char*>(p), n);
+  return true;
+}
+// Node-style error object: {code, errno, syscall, path, message}.
+// ---- zlib through dlopen, as scripts/nfld-codec.c does: z_stream has zlib's fixed layout, so no header is needed ----
+struct ZS {
+  const unsigned char* next_in; unsigned avail_in; unsigned long total_in;
+  unsigned char* next_out; unsigned avail_out; unsigned long total_out;
+  const char* msg; void* state; void* zalloc; void* zfree; void* opaque;
+  int data_type; unsigned long adler; unsigned long reserved;
+};
+static void* zh = nullptr;
+static bool zlib_tried = false;
+static int (*z_deflateInit2)(ZS*, int, int, int, int, int, const char*, int);
+static int (*z_deflate)(ZS*, int);
+static int (*z_deflateEnd)(ZS*);
+static int (*z_inflateInit2)(ZS*, int, const char*, int);
+static int (*z_inflate)(ZS*, int);
+static int (*z_inflateEnd)(ZS*);
+static const char* (*z_version)(void);
+static bool zlib_load() {
+  if (zlib_tried) return zh != nullptr;
+  zlib_tried = true;
+  zh = dlopen("libz.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!zh) zh = dlopen("libz.so", RTLD_NOW | RTLD_LOCAL);
+  if (!zh) return false;
+  *(void**)&z_deflateInit2 = dlsym(zh, "deflateInit2_");
+  *(void**)&z_deflate = dlsym(zh, "deflate");
+  *(void**)&z_deflateEnd = dlsym(zh, "deflateEnd");
+  *(void**)&z_inflateInit2 = dlsym(zh, "inflateInit2_");
+  *(void**)&z_inflate = dlsym(zh, "inflate");
+  *(void**)&z_inflateEnd = dlsym(zh, "inflateEnd");
+  *(void**)&z_version = dlsym(zh, "zlibVersion");
+  if (!z_deflateInit2 || !z_deflate || !z_deflateEnd || !z_inflateInit2 || !z_inflate || !z_inflateEnd || !z_version) { zh = nullptr; return false; }
+  return true;
+}
+// ---- http_parser request reader, linked as phpfe's driver.c does ----
+struct HttpReq {
+  std::string url, method, error;
+  std::vector<std::pair<std::string, std::string>> headers;
+  bool in_value = false, headers_done = false;
+  int major = 0, minor = 0; size_t consumed = 0;
+};
+static std::string json_str(const std::string& s) {
+  std::string o = "\"";
+  for (unsigned char c : s) {
+    if (c == '"') o += "\\\"";
+    else if (c == '\\') o += "\\\\";
+    else if (c == '\n') o += "\\n";
+    else if (c == '\r') o += "\\r";
+    else if (c == '\t') o += "\\t";
+    else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+    else o += (char)c;
+  }
+  return o + "\"";
+}
+static Value err_obj(State& S, int code, const std::string& syscall, const std::string& path) {
+  std::string name = uv_err_name(code), text = name + ": " + uv_strerror(code) + ", " + syscall;
+  if (!path.empty()) text += " '" + path + "'";
+  Value o = S.object();
+  S.define(o, "code", S.str(name));
+  S.define(o, "errno", Value::number(code));
+  S.define(o, "syscall", S.str(syscall));
+  S.define(o, "path", S.str(path));
+  S.define(o, "message", S.str(text));
+  return o;
+}
+
+// ---- async file operations ----
+enum Kind_ { K_STAT, K_READ, K_WRITE, K_READDIR, K_MKDIR, K_UNLINK, K_RMDIR, K_RENAME, K_REALPATH };
+struct Op {
+  int id = 0;
+  Kind_ kind = K_STAT;
+  bool asText = false;
+  std::string a, b, syscall, data;  // paths; read result or write payload
+  std::vector<std::string> names;
+  double st[4] = {0, 0, 0, 0};      // isFile, isDirectory, size, mtimeMs
+  size_t filled = 0, written = 0;
+  int fd = -1, err = 0;
+  uv_fs_t req;
+};
+
+static void deliver(int id, int err_code, Value err_obj_v, Value result_v, bool hasErr) {
+  State& S = *G;
+  Ref e(S, err_obj_v), r(S, result_v);
+  Value fn = S.get_global("__ioDone");
+  std::vector<Value> args = {Value::number(id), hasErr ? e.get() : Value(), r.get()};
+  (void)err_code;
+  Result res = S.call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
+
+static void finish(Op* op, int err) {
+  State& S = *G;
+  int id = op->id;
+  if (err < 0) {
+    Value e = err_obj(S, err, op->syscall, op->a);
+    delete op;
+    deliver(id, err, e, Value(), true);
+    return;
+  }
+  Value res;
+  switch (op->kind) {
+    case K_STAT: {
+      std::vector<Value> v = {Value::boolean(op->st[0] != 0), Value::boolean(op->st[1] != 0),
+                              Value::number(op->st[2]), Value::number(op->st[3])};
+      res = S.array(v);
+      break;
+    }
+    case K_REALPATH: res = S.str(op->data); break;
+    case K_READ:
+      res = op->asText ? S.str(op->data) : S.array_buffer(op->data.data(), op->data.size());
+      break;
+    case K_READDIR: {
+      std::vector<Value> v;
+      for (auto& n : op->names) v.push_back(S.str(n));
+      res = S.array(v);
+      break;
+    }
+    default: break;
+  }
+  delete op;
+  deliver(id, 0, Value(), res, false);
+}
+
+// read: open, read chunks until EOF, close
+static void read_close(Op* op, int err);
+static void read_chunk(Op* op) {
+  op->data.resize(op->filled + 65536);
+  uv_buf_t b = uv_buf_init(&op->data[op->filled], 65536);
+  int rc = uv_fs_read(L, &op->req, op->fd, &b, 1, -1, [](uv_fs_t* req) {
+    Op* op = (Op*)req->data;
+    int r = (int)req->result;
+    uv_fs_req_cleanup(req);
+    if (r < 0) return read_close(op, r);
+    if (r == 0) { op->data.resize(op->filled); return read_close(op, 0); }
+    op->filled += (size_t)r;
+    op->data.resize(op->filled);
+    read_chunk(op);
+  });
+  if (rc < 0) read_close(op, rc);
+}
+static void read_close(Op* op, int err) {
+  if (op->fd < 0) return finish(op, err);
+  op->err = err;
+  int fd = op->fd; op->fd = -1;
+  op->syscall = "close";
+  int rc = uv_fs_close(L, &op->req, fd, [](uv_fs_t* req) {
+    Op* op = (Op*)req->data;
+    int r = (int)req->result;
+    uv_fs_req_cleanup(req);
+    finish(op, op->err ? op->err : (r < 0 ? r : 0));
+  });
+  if (rc < 0) finish(op, rc);
+}
+
+// write: open (truncate), write everything, close
+static void write_close(Op* op, int err);
+static void write_chunk(Op* op) {
+  uv_buf_t b = uv_buf_init(&op->data[op->written], (unsigned)(op->data.size() - op->written));
+  int rc = uv_fs_write(L, &op->req, op->fd, &b, 1, -1, [](uv_fs_t* req) {
+    Op* op = (Op*)req->data;
+    int r = (int)req->result;
+    uv_fs_req_cleanup(req);
+    if (r < 0) return write_close(op, r);
+    op->written += (size_t)r;
+    if (op->written < op->data.size() && r > 0) write_chunk(op);
+    else write_close(op, 0);
+  });
+  if (rc < 0) write_close(op, rc);
+}
+static void write_close(Op* op, int err) {
+  if (op->fd < 0) return finish(op, err);
+  op->err = err;
+  int fd = op->fd; op->fd = -1;
+  op->syscall = "close";
+  int rc = uv_fs_close(L, &op->req, fd, [](uv_fs_t* req) {
+    Op* op = (Op*)req->data;
+    int r = (int)req->result;
+    uv_fs_req_cleanup(req);
+    finish(op, op->err ? op->err : (r < 0 ? r : 0));
+  });
+  if (rc < 0) finish(op, rc);
+}
+
+static void simple_cb(uv_fs_t* req) {
+  Op* op = (Op*)req->data;
+  int r = (int)req->result;
+  uv_fs_req_cleanup(req);
+  finish(op, r < 0 ? r : 0);
+}
+
+static void start(Op* op) {
+  op->req.data = op;
+  int rc = 0;
+  switch (op->kind) {
+    case K_STAT:
+      op->syscall = "stat";
+      rc = uv_fs_stat(L, &op->req, op->a.c_str(), [](uv_fs_t* req) {
+        Op* op = (Op*)req->data;
+        int r = (int)req->result;
+        uv_stat_t s = req->statbuf;
+        uv_fs_req_cleanup(req);
+        if (r < 0) return finish(op, r);
+        op->st[0] = S_ISREG(s.st_mode) ? 1 : 0;
+        op->st[1] = S_ISDIR(s.st_mode) ? 1 : 0;
+        op->st[2] = (double)s.st_size;
+        op->st[3] = (double)s.st_mtim.tv_sec * 1000.0 + (double)s.st_mtim.tv_nsec / 1e6;
+        finish(op, 0);
+      });
+      break;
+    case K_READ:
+      op->syscall = "open";
+      rc = uv_fs_open(L, &op->req, op->a.c_str(), O_RDONLY, 0, [](uv_fs_t* req) {
+        Op* op = (Op*)req->data;
+        int r = (int)req->result;
+        uv_fs_req_cleanup(req);
+        if (r < 0) return finish(op, r);
+        op->fd = r;
+        op->syscall = "read";
+        read_chunk(op);
+      });
+      break;
+    case K_WRITE:
+      op->syscall = "open";
+      rc = uv_fs_open(L, &op->req, op->a.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666, [](uv_fs_t* req) {
+        Op* op = (Op*)req->data;
+        int r = (int)req->result;
+        uv_fs_req_cleanup(req);
+        if (r < 0) return finish(op, r);
+        op->fd = r;
+        op->syscall = "write";
+        if (op->data.empty()) return write_close(op, 0);
+        write_chunk(op);
+      });
+      break;
+    case K_READDIR:
+      op->syscall = "scandir";
+      rc = uv_fs_scandir(L, &op->req, op->a.c_str(), 0, [](uv_fs_t* req) {
+        Op* op = (Op*)req->data;
+        int r = (int)req->result;
+        if (r < 0) { uv_fs_req_cleanup(req); return finish(op, r); }
+        uv_dirent_t ent;
+        while (uv_fs_scandir_next(req, &ent) != UV_EOF) op->names.push_back(ent.name);
+        uv_fs_req_cleanup(req);
+        finish(op, 0);
+      });
+      break;
+    case K_REALPATH:
+      op->syscall = "realpath";
+      rc = uv_fs_realpath(L, &op->req, op->a.c_str(), [](uv_fs_t* req) {
+        Op* op = (Op*)req->data;
+        int r = (int)req->result;
+        if (r >= 0) op->data = (char*)req->ptr;
+        uv_fs_req_cleanup(req);
+        finish(op, r < 0 ? r : 0);
+      });
+      break;
+    case K_MKDIR: op->syscall = "mkdir"; rc = uv_fs_mkdir(L, &op->req, op->a.c_str(), 0777, simple_cb); break;
+    case K_UNLINK: op->syscall = "unlink"; rc = uv_fs_unlink(L, &op->req, op->a.c_str(), simple_cb); break;
+    case K_RMDIR: op->syscall = "rmdir"; rc = uv_fs_rmdir(L, &op->req, op->a.c_str(), simple_cb); break;
+    case K_RENAME: op->syscall = "rename"; rc = uv_fs_rename(L, &op->req, op->a.c_str(), op->b.c_str(), simple_cb); break;
+  }
+  if (rc < 0) finish(op, rc);
+}
+
+// ---- synchronous file operations (libuv in synchronous mode: callback NULL) ----
+static int sync_read(const std::string& p, std::string& out, const char** sc) {
+  uv_fs_t r;
+  *sc = "open";
+  int fd = uv_fs_open(L, &r, p.c_str(), O_RDONLY, 0, nullptr); uv_fs_req_cleanup(&r);
+  if (fd < 0) return fd;
+  size_t filled = 0; int err = 0;
+  *sc = "read";
+  for (;;) {
+    out.resize(filled + 65536);
+    uv_buf_t b = uv_buf_init(&out[filled], 65536);
+    int n = (int)uv_fs_read(L, &r, fd, &b, 1, -1, nullptr); uv_fs_req_cleanup(&r);
+    if (n < 0) { err = n; break; }
+    if (n == 0) break;
+    filled += (size_t)n;
+  }
+  out.resize(filled);
+  uv_fs_close(L, &r, fd, nullptr); uv_fs_req_cleanup(&r);
+  return err;
+}
+static int sync_write(const std::string& p, const std::string& data, const char** sc) {
+  uv_fs_t r;
+  *sc = "open";
+  int fd = uv_fs_open(L, &r, p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666, nullptr); uv_fs_req_cleanup(&r);
+  if (fd < 0) return fd;
+  size_t off = 0; int err = 0;
+  *sc = "write";
+  while (off < data.size()) {
+    uv_buf_t b = uv_buf_init(const_cast<char*>(data.data() + off), (unsigned)(data.size() - off));
+    int n = (int)uv_fs_write(L, &r, fd, &b, 1, -1, nullptr); uv_fs_req_cleanup(&r);
+    if (n <= 0) { err = n < 0 ? n : UV_EIO; break; }
+    off += (size_t)n;
+  }
+  uv_fs_close(L, &r, fd, nullptr); uv_fs_req_cleanup(&r);
+  return err;
+}
+
+// ---- timers ----
+struct Timer { uv_timer_t h; int id; };
+static std::map<int, Timer*> g_timers;
+static int g_nextTimer = 1;
+static void timer_free(uv_handle_t* h) { delete (Timer*)h->data; }
+static void on_timer(uv_timer_t* h) {
+  Timer* t = (Timer*)h->data;
+  int id = t->id;
+  if (uv_timer_get_repeat(h) == 0) { g_timers.erase(id); uv_close((uv_handle_t*)h, timer_free); }
+  Value fn = G->get_global("__timerFired");
+  std::vector<Value> args = {Value::number(id)};
+  Result res = G->call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
+
+int main(int argc, char** argv) {
+  if (argc < 3) { std::fprintf(stderr, "usage: host prelude.js entry.js\n"); return 2; }
+  std::string prelude;
+  if (!slurp(argv[1], prelude)) { std::fprintf(stderr, "no prelude\n"); return 2; }
+  L = uv_default_loop();
+  State S;
+  G = &S;
+  if (std::getenv("NFCAST_GC_STRESS")) S.gc_stress = true;
+  S.out = [](std::string_view s) { write_fd(1, s); };
+  S.err = [](std::string_view s) { write_fd(2, s); };
+
+  S.set_global("__readFile", S.native("__readFile", [](State& S, const CallArgs& a, void*) {
+    std::string p = S.str_utf8(a[0]), src;
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec) || !slurp(p, src)) return NRes::ret(Value());
+    return NRes::ret(S.str(src));
+  }));
+  S.set_global("__kind", S.native("__kind", [](State& S, const CallArgs& a, void*) {
+    std::string p = S.str_utf8(a[0]);
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec)) return NRes::ret(S.str("file"));
+    if (fs::is_directory(p, ec)) return NRes::ret(S.str("dir"));
+    return NRes::ret(Value());
+  }));
+  S.set_global("__cwd", S.native("__cwd", [](State& S, const CallArgs&, void*) {
+    return NRes::ret(S.str(fs::current_path().string()));
+  }));
+  S.set_global("__bridgeLoad", S.native("__bridgeLoad", [](State& S, const CallArgs& a, void*) {
+    std::string p = S.str_utf8(a[0]);
+    Result r = S.exec_module("__bridge:" + p, "");
+    if (r.status == Result::Error) return S.error("Error", r.message);
+    return NRes::ret();
+  }));
+  S.module_loader = [&S](const std::string& spec, const std::string& referrer, std::string& name, std::string& source) -> bool {
+    Value fn = S.get_global("__resolveESM");
+    std::vector<Value> args = {S.str(spec), S.str(referrer)};
+    Result r = S.call(fn, Value(), args);
+    if (r.status != Result::Done || !r.value.is_object()) return false;
+    Value e, n, s;
+    if (S.get(r.value, "error", &e) && !e.is_undefined()) { std::fprintf(stderr, "%s\n", S.str_utf8(e).c_str()); return false; }
+    if (!S.get(r.value, "name", &n) || !S.get(r.value, "source", &s)) return false;
+    name = S.str_utf8(n); source = S.str_utf8(s);
+    return true;
+  };
+
+  // ---- I/O natives ----
+  // __fsSync(kind, path, arg, asText) -> {err, result}
+  S.set_global("__fsSync", S.native("__fsSync", [](State& S, const CallArgs& a, void*) {
+    std::string kind = S.str_utf8(a[0]), p = S.str_utf8(a[1]), sc;
+    bool asText = S.truthy(a[3]);
+    int rc = 0; const char* syscall = kind.c_str();
+    Value res;
+    if (kind == "readFile") {
+      std::string out; const char* s2 = "open"; rc = sync_read(p, out, &s2); syscall = s2;
+      if (rc == 0) res = asText ? S.str(out) : S.array_buffer(out.data(), out.size());
+    } else if (kind == "writeFile") {
+      std::string data; if (!bytes_of(S, a[2], data)) return S.error("TypeError", "data must be a string or a buffer");
+      const char* s2 = "open"; rc = sync_write(p, data, &s2); syscall = s2;
+    } else if (kind == "stat") {
+      uv_fs_t r; rc = uv_fs_stat(L, &r, p.c_str(), nullptr);
+      if (rc == 0) {
+        uv_stat_t s = r.statbuf;
+        std::vector<Value> v = {Value::boolean(S_ISREG(s.st_mode)), Value::boolean(S_ISDIR(s.st_mode)),
+          Value::number((double)s.st_size), Value::number((double)s.st_mtim.tv_sec * 1000.0 + (double)s.st_mtim.tv_nsec / 1e6)};
+        res = S.array(v);
+      }
+      uv_fs_req_cleanup(&r);
+    } else if (kind == "readdir") {
+      uv_fs_t r; rc = (int)uv_fs_scandir(L, &r, p.c_str(), 0, nullptr);
+      if (rc >= 0) {
+        std::vector<Value> v; uv_dirent_t ent;
+        while (uv_fs_scandir_next(&r, &ent) != UV_EOF) v.push_back(S.str(ent.name));
+        res = S.array(v);
+      }
+      uv_fs_req_cleanup(&r);
+    } else if (kind == "realpath") {
+      uv_fs_t r; rc = uv_fs_realpath(L, &r, p.c_str(), nullptr);
+      if (rc == 0) res = S.str((char*)r.ptr);
+      uv_fs_req_cleanup(&r);
+    } else {
+      uv_fs_t r; std::string b = S.str_utf8(a[2]);
+      if (kind == "mkdir") rc = uv_fs_mkdir(L, &r, p.c_str(), 0777, nullptr);
+      else if (kind == "unlink") rc = uv_fs_unlink(L, &r, p.c_str(), nullptr);
+      else if (kind == "rmdir") rc = uv_fs_rmdir(L, &r, p.c_str(), nullptr);
+      else if (kind == "rename") rc = uv_fs_rename(L, &r, p.c_str(), b.c_str(), nullptr);
+      uv_fs_req_cleanup(&r);
+    }
+    Value o = S.object();
+    S.define(o, "err", rc < 0 ? err_obj(S, rc, syscall, p) : Value());
+    S.define(o, "result", res);
+    return NRes::ret(o);
+  }));
+  // __fsAsync(kind, path, arg, asText, id): completes through globalThis.__ioDone(id, err, result)
+  S.set_global("__fsAsync", S.native("__fsAsync", [](State& S, const CallArgs& a, void*) {
+    Op* op = new Op();
+    std::string kind = S.str_utf8(a[0]);
+    op->a = S.str_utf8(a[1]);
+    op->asText = S.truthy(a[3]);
+    op->id = (int)num(S, a[4]);
+    if (kind == "stat") op->kind = K_STAT;
+    else if (kind == "readFile") op->kind = K_READ;
+    else if (kind == "writeFile") { op->kind = K_WRITE; if (!bytes_of(S, a[2], op->data)) { delete op; return S.error("TypeError", "data must be a string or a buffer"); } }
+    else if (kind == "readdir") op->kind = K_READDIR;
+    else if (kind == "mkdir") op->kind = K_MKDIR;
+    else if (kind == "unlink") op->kind = K_UNLINK;
+    else if (kind == "rmdir") op->kind = K_RMDIR;
+    else if (kind == "realpath") op->kind = K_REALPATH;
+    else if (kind == "rename") { op->kind = K_RENAME; op->b = S.str_utf8(a[2]); }
+    else { delete op; return S.error("TypeError", "unknown fs operation " + kind); }
+    start(op);
+    return NRes::ret();
+  }));
+  // timers
+  S.set_global("__timerStart", S.native("__timerStart", [](State& S, const CallArgs& a, void*) {
+    Timer* t = new Timer();
+    t->id = g_nextTimer++;
+    uv_timer_init(L, &t->h);
+    t->h.data = t;
+    uint64_t ms = (uint64_t)num(S, a[0]);
+    bool repeat = S.truthy(a[1]);
+    uv_timer_start(&t->h, on_timer, ms, repeat ? ms : 0);
+    g_timers[t->id] = t;
+    return NRes::ret(Value::number(t->id));
+  }));
+  S.set_global("__timerStop", S.native("__timerStop", [](State& S, const CallArgs& a, void*) {
+    int id = (int)num(S, a[0]);
+    auto it = g_timers.find(id);
+    if (it != g_timers.end()) {
+      Timer* t = it->second;
+      g_timers.erase(it);
+      uv_timer_stop(&t->h);
+      uv_close((uv_handle_t*)&t->h, timer_free);
+    }
+    return NRes::ret();
+  }));
+  S.set_global("__writeFd", S.native("__writeFd", [](State& S, const CallArgs& a, void*) {
+    std::string data;
+    if (!bytes_of(S, a[1], data)) return S.error("TypeError", "chunk must be a string or a buffer");
+    write_fd((int)num(S, a[0]), data);
+    return NRes::ret();
+  }));
+  S.set_global("__sysinfo", S.native("__sysinfo", [](State& S, const CallArgs&, void*) {
+    struct utsname u; uname(&u);
+    const char* home = std::getenv("HOME");
+    struct passwd* pw = getpwuid(getuid());
+    Value o = S.object();
+    S.define(o, "hostname", S.str(u.nodename));
+    S.define(o, "sysname", S.str(u.sysname));
+    S.define(o, "release", S.str(u.release));
+    S.define(o, "machine", S.str(u.machine));
+    S.define(o, "cpus", Value::number((double)sysconf(_SC_NPROCESSORS_ONLN)));
+    S.define(o, "home", S.str(home ? home : (pw ? pw->pw_dir : "/")));
+    S.define(o, "username", S.str(pw ? pw->pw_name : ""));
+    S.define(o, "uid", Value::number((double)getuid()));
+    S.define(o, "gid", Value::number((double)getgid()));
+    S.define(o, "tmp", S.str(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp"));
+    return NRes::ret(o);
+  }));
+  S.set_global("__isatty", S.native("__isatty", [](State& S, const CallArgs& a, void*) {
+    return NRes::ret(Value::boolean(isatty((int)num(S, a[0])) == 1));
+  }));
+  // __digest(algo, bytes) -> ArrayBuffer, or undefined when OpenSSL has no such digest
+  S.set_global("__digest", S.native("__digest", [](State& S, const CallArgs& a, void*) {
+    const EVP_MD* md = EVP_get_digestbyname(S.str_utf8(a[0]).c_str());
+    if (!md) return NRes::ret(Value());
+    std::size_t n = 0;
+    std::uint8_t* p = S.buffer_bytes(a[1], &n);
+    static const unsigned char empty[1] = {0};
+    unsigned char out[EVP_MAX_MD_SIZE]; unsigned int len = 0;
+    if (EVP_Digest(p ? p : empty, n, out, &len, md, nullptr) != 1) return NRes::ret(Value());
+    return NRes::ret(S.array_buffer(out, len));
+  }));
+  // __hmac(algo, key, bytes) -> ArrayBuffer, or undefined
+  S.set_global("__hmac", S.native("__hmac", [](State& S, const CallArgs& a, void*) {
+    const EVP_MD* md = EVP_get_digestbyname(S.str_utf8(a[0]).c_str());
+    if (!md) return NRes::ret(Value());
+    std::size_t kn = 0, n = 0;
+    std::uint8_t* k = S.buffer_bytes(a[1], &kn);
+    std::uint8_t* p = S.buffer_bytes(a[2], &n);
+    static const unsigned char empty[1] = {0};
+    unsigned char out[EVP_MAX_MD_SIZE]; unsigned int len = 0;
+    if (!HMAC(md, k ? k : empty, (int)kn, p ? p : empty, n, out, &len)) return NRes::ret(Value());
+    return NRes::ret(S.array_buffer(out, len));
+  }));
+  // __env() -> JSON object of the process environment
+  S.set_global("__env", S.native("__env", [](State& S, const CallArgs&, void*) {
+    extern char** environ;
+    std::string j = "{";
+    bool first = true;
+    for (char** e = environ; e && *e; e++) {
+      std::string kv = *e;
+      size_t eq = kv.find('=');
+      if (eq == std::string::npos) continue;
+      j += (first ? "" : ",") + json_str(kv.substr(0, eq)) + ":" + json_str(kv.substr(eq + 1));
+      first = false;
+    }
+    return NRes::ret(S.str(j + "}"));
+  }));
+  // __random(n) -> ArrayBuffer of n bytes from getrandom(2)
+  S.set_global("__random", S.native("__random", [](State& S, const CallArgs& a, void*) {
+    std::size_t n = (std::size_t)num(S, a[0]);
+    std::vector<unsigned char> buf(n);
+    std::size_t off = 0;
+    while (off < n) {
+      ssize_t r = getrandom(buf.data() + off, n - off, 0);
+      if (r <= 0) return S.error("Error", "getrandom failed");
+      off += (std::size_t)r;
+    }
+    return NRes::ret(S.array_buffer(buf.data(), n));
+  }));
+  // ---- zlib natives (dlopen; see helpers above) ----
+  S.set_global("__zlibAvailable", S.native("__zlibAvailable", [](State& S, const CallArgs&, void*) {
+    return NRes::ret(Value::boolean(zlib_load()));
+  }));
+  // __zlib(mode, bytes, level): mode is deflate, gzip, raw, inflate, gunzip or inflateRaw
+  S.set_global("__zlib", S.native("__zlib", [](State& S, const CallArgs& a, void*) {
+    if (!zlib_load()) return S.error("Error", "zlib is not available on this system");
+    std::string mode = S.str_utf8(a[0]);
+    std::string in;
+    if (!bytes_of(S, a[1], in)) return S.error("TypeError", "data must be a string or a buffer");
+    int level = (int)num(S, a[2]);
+    bool inflating = mode == "inflate" || mode == "gunzip" || mode == "inflateRaw";
+    int wbits = (mode == "deflate" || mode == "inflate") ? 15 : (mode == "gzip" || mode == "gunzip") ? 31 : -15;
+    ZS z; std::memset(&z, 0, sizeof z);
+    std::string out;
+    std::vector<unsigned char> buf(1 << 16);
+    int rc;
+    if (!inflating) {
+      if (z_deflateInit2(&z, level, 8, wbits, 8, 0, z_version(), (int)sizeof z) != 0) return S.error("Error", "deflateInit2 failed");
+      z.next_in = (const unsigned char*)in.data(); z.avail_in = (unsigned)in.size();
+      do {
+        z.next_out = buf.data(); z.avail_out = (unsigned)buf.size();
+        rc = z_deflate(&z, 4 /* Z_FINISH */);
+        out.append((char*)buf.data(), buf.size() - z.avail_out);
+      } while (rc == 0);
+      z_deflateEnd(&z);
+      if (rc != 1) return S.error("Error", "deflate failed");
+    } else {
+      if (z_inflateInit2(&z, wbits, z_version(), (int)sizeof z) != 0) return S.error("Error", "inflateInit2 failed");
+      z.next_in = (const unsigned char*)in.data(); z.avail_in = (unsigned)in.size();
+      for (;;) {
+        z.next_out = buf.data(); z.avail_out = (unsigned)buf.size();
+        rc = z_inflate(&z, 0 /* Z_NO_FLUSH */);
+        out.append((char*)buf.data(), buf.size() - z.avail_out);
+        if (rc == 1 /* Z_STREAM_END */) break;
+        if (rc == -5 /* Z_BUF_ERROR */ && z.avail_in == 0) { z_inflateEnd(&z); return S.error("Error", "unexpected end of file"); }
+        if (rc != 0 && rc != -5) {
+          std::string msg = z.msg ? z.msg : "invalid input";
+          z_inflateEnd(&z);
+          return S.error("Error", "zlib: " + msg);
+        }
+      }
+      z_inflateEnd(&z);
+    }
+    return NRes::ret(S.array_buffer(out.data(), out.size()));
+  }));
+  // __httpParseRequest(bytes) -> JSON text of the request line and headers as http_parser reads them
+  S.set_global("__httpParseRequest", S.native("__httpParseRequest", [](State& S, const CallArgs& a, void*) {
+    std::string in;
+    if (!bytes_of(S, a[0], in)) return S.error("TypeError", "data must be a string or a buffer");
+    HttpReq r;
+    http_parser p; http_parser_init(&p, HTTP_REQUEST);
+    http_parser_settings st; std::memset(&st, 0, sizeof st);
+    st.on_url = [](http_parser* p, const char* at, size_t n) { ((HttpReq*)p->data)->url.append(at, n); return 0; };
+    st.on_header_field = [](http_parser* p, const char* at, size_t n) {
+      HttpReq* r = (HttpReq*)p->data;
+      if (r->in_value || r->headers.empty()) { r->headers.push_back({}); r->in_value = false; }
+      r->headers.back().first.append(at, n); return 0;
+    };
+    st.on_header_value = [](http_parser* p, const char* at, size_t n) {
+      HttpReq* r = (HttpReq*)p->data;
+      r->in_value = true;
+      r->headers.back().second.append(at, n); return 0;
+    };
+    st.on_headers_complete = [](http_parser* p) { ((HttpReq*)p->data)->headers_done = true; return 0; };
+    p.data = &r;
+    r.consumed = http_parser_execute(&p, &st, in.data(), in.size());
+    enum http_errno e = HTTP_PARSER_ERRNO(&p);
+    if (e != HPE_OK) r.error = http_errno_description(e);
+    r.method = http_method_str((enum http_method)p.method);
+    r.major = p.http_major; r.minor = p.http_minor;
+    std::string j = "{\"complete\":" + std::string(r.headers_done ? "true" : "false")
+      + ",\"error\":" + json_str(r.error) + ",\"method\":" + json_str(r.method) + ",\"url\":" + json_str(r.url)
+      + ",\"httpVersion\":" + json_str(std::to_string(r.major) + "." + std::to_string(r.minor))
+      + ",\"consumed\":" + std::to_string(r.consumed) + ",\"headers\":[";
+    for (size_t i = 0; i < r.headers.size(); i++) {
+      if (i) j += ",";
+      j += "[" + json_str(r.headers[i].first) + "," + json_str(r.headers[i].second) + "]";
+    }
+    return NRes::ret(S.str(j + "]}"));
+  }));
+  S.set_global("__exit", S.native("__exit", [](State& S, const CallArgs& a, void*) {
+    std::fflush(stdout); std::fflush(stderr);
+    std::_Exit((int)num(S, a[0]));
+    return NRes::ret();
+  }));
+
+  Result r = S.exec(prelude, "prelude.js");
+  if (r.status == Result::Error) { std::fprintf(stderr, "prelude: %s: %s\n", r.exc_type.c_str(), r.message.c_str()); return 1; }
+  std::string abs = fs::absolute(argv[2]).string();
+  S.set_global("__entry", S.str(abs));
+  r = S.exec("__main(__entry);", "main.js");
+  if (r.status == Result::Error) { fatal(r); return 1; }
+  uv_run(L, UV_RUN_DEFAULT);
+  if (g_exit >= 0) return g_exit;
+  Value proc = S.get_global("process"), code;
+  if (S.get(proc, "exitCode", &code) && code.is_number()) return (int)code.n;
+  return 0;
+}

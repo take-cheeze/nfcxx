@@ -1,0 +1,15 @@
+import Greeter, { answer, greet } from './lib/util.mjs';
+import cjs from 'cjsdep';
+const { alpha } = cjs;
+import { kind } from 'dual';
+import path from 'node:path';
+import EventEmitter from 'events';
+const out = (l, v) => console.log(l + ' ' + JSON.stringify(v));
+out('esm', [answer, greet('x'), new Greeter().hello()]);
+out('cjs-interop', [cjs.alpha, alpha, cjs.beta()]);
+out('exports-cond', kind);
+out('path', [path.join('/a/b', '../c', 'd.js'), path.basename('/x/y.txt', '.txt'), path.extname('a.tar.gz'), path.dirname('/a/b/c'), path.relative('/a/b', '/a/c/d'), path.normalize('a//b/../c/')]);
+const em = new EventEmitter(); const seen = [];
+em.on('ev', (x) => seen.push('on:' + x)); em.once('ev', (x) => seen.push('once:' + x));
+em.emit('ev', 1); em.emit('ev', 2);
+out('events', [seen, em.listenerCount('ev'), em.eventNames()]);

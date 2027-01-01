@@ -1,0 +1,35 @@
+const os = require('os');
+const mod = require('module');
+const { Readable, Writable, Transform, PassThrough, pipeline } = require('stream');
+const out = (l, v) => console.log(l + ' ' + (typeof v === 'string' ? v : JSON.stringify(v)));
+out('os', [os.EOL === '\n', os.platform(), os.type(), os.arch(), os.homedir(), os.tmpdir(), typeof os.hostname(), typeof os.release(), os.availableParallelism() >= 1, os.userInfo().username, os.endianness()]);
+out('cpus', os.cpus().length >= 1);
+out('module', [mod.isBuiltin('fs'), mod.isBuiltin('node:path'), mod.isBuiltin('left-pad'), mod.builtinModules.includes('stream'), typeof mod.createRequire]);
+const req = mod.createRequire(__dirname + '/x.js');
+out('createRequire', req('./helper.js'));
+
+const log = [];
+const src = new Readable({ read() {} });
+const up = new Transform({ transform(chunk, enc, cb) { cb(null, String(chunk).toUpperCase()); } });
+const collected = [];
+const sink = new Writable({ write(chunk, enc, cb) { collected.push(String(chunk)); cb(); } });
+sink.on('finish', () => log.push('sink:finish'));
+sink.on('error', (e) => log.push('error ' + e.message));
+src.on('end', () => log.push('src:end'));
+pipeline(src, up, sink, (err) => {
+  log.push('pipeline cb ' + (err === undefined || err === null ? 'ok' : err.message));
+  out('collected', collected);
+  out('log', log);
+  const r2 = Readable.from(['a', 'b', 'c']);
+  const got = [];
+  r2.on('data', (d) => got.push(d));
+  r2.on('end', () => out('from', got));
+});
+src.push('hello ');
+src.push('world');
+src.push(null);
+const pt = new PassThrough();
+const seen = [];
+pt.on('data', (d) => seen.push(String(d)));
+pt.on('end', () => out('passthrough', seen));
+pt.write('x'); pt.write('y'); pt.end();
