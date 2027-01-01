@@ -1565,7 +1565,8 @@ jobs:
 
       - name: Install Arm cross compilers and emulators
         if: matrix.arm
-        timeout-minutes: 10
+        # the install is network-bound: a slow apt mirror took 10 minutes on a main run (the apt options already retry)
+        timeout-minutes: 20
         run: |
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${apt_options[@]}" update || true
