@@ -1,7 +1,6 @@
 // What the checker's IR only approximates is left out: a Vec (modelled by one element), a slice (without its
 // indexes) and library calls. `plain` is the program's own and exact.
 
-
 fn vecs(k: u32) -> u32 {
     let mut v = vec![1u32, 2, 3];
     v[1] = k;

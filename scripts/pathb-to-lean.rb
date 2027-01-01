@@ -65,7 +65,9 @@ module PathbLean
   # (`borrow-layout`, which both front ends write for the checker).
   class Types
     Field = Struct.new(:name, :offset, :type)
-    Layout = Struct.new(:lean, :size, :fields, :bytes)
+    # `refs` are the fields of a Rust struct that hold references: they are followed like pointer variables, and are no
+    # part of the value.
+    Layout = Struct.new(:lean, :size, :fields, :bytes, :refs)
     BOX = /\AZRG\dcF10alloc0_0_05boxed3Box/
 
     def struct_of(node)
@@ -110,7 +112,7 @@ module PathbLean
         # An enum's layout says only how many bytes it is. It becomes a record of the parts the program uses: the tag
         # and each payload, by offset and type.
         bytes = fields.size == 1 && fields[0].name == "<bytes>"
-        @structs[name] = Layout.new(PathbLean.lean_name(short), f[2].to_s.to_i, bytes ? [] : fields, bytes)
+        @structs[name] = Layout.new(PathbLean.lean_name(short), f[2].to_s.to_i, bytes ? [] : fields, bytes, [])
         next @boxes << name if box
         # The checker's layout numbers a Rust struct's fields (f0, f1, ...); the program's names are in mrustc's HIR.
         real = lang == "rust" && names[short]
@@ -118,6 +120,9 @@ module PathbLean
 
         @structs[name].fields.each { |fl| fl.name = real[Integer(fl.name.delete_prefix("f"))] || fl.name }
       end
+      return unless lang == "rust"
+
+      @structs.each_value { |l| l.refs, l.fields = l.fields.partition { |x| pointer?(x.type) } }
     end
 
     def pointer?(node)
@@ -145,7 +150,9 @@ module PathbLean
       if h == "array"
         count = Integer(node[1].to_s)
         PathbLean.refuse("an array of #{count} elements") unless count.between?(1, 256)
-        return "A:#{count}:#{key(node[2])}"
+        elem = key(node[2])
+        PathbLean.refuse("references in an array") unless ref_fields(elem).empty?
+        return "A:#{count}:#{elem}"
       end
 
       if h == "struct"
@@ -163,8 +170,15 @@ module PathbLean
     def use(name)
       return if @used.include?(name)
 
-      @structs[name].fields.each { |f| key(f.type) }
+      @structs[name].fields.each do |f|
+        PathbLean.refuse("a reference in a struct inside a struct") unless ref_fields(key(f.type)).empty?
+      end
       @used << name
+    end
+
+    # The fields of a value of this type that hold references.
+    def ref_fields(key)
+      key.start_with?("S:") ? @structs[key[2..]].refs : []
     end
 
     def bytes?(key)
@@ -448,6 +462,7 @@ module PathbLean
       when "unreachable", "trap"
         terminate([:fail, "undefined"])
         continue_at(new_block)
+      when "through-mut" then nil
       when "decl", "scope-end", "store", "let", "set", "eval", "copy", "move", "zero-fill"
         emit(s)
       else
@@ -530,10 +545,23 @@ module PathbLean
       (ty = @fn.slots[name]) && @types.pointer?(ty)
     end
 
+    # The names under which the references a variable holds are followed.
+    def field_slots(name)
+      return [] unless (node = @fn.slots[name]) && !@types.pointer?(node) && PathbLean.head(node) == "struct"
+
+      @types.ref_fields("S:#{PathbLean.text(node[1])}").map { |f| "$#{name}@#{f.offset}" }
+    rescue KeyError, NoMethodError
+      []
+    end
+
     def pointer_keys(node, out)
       case node
       when Array then node.each { |n| pointer_keys(n, out) }
-      when Sym then out << "$#{node.name}" if node.sigil == "$" && pointer_slot?(node.name)
+      when Sym
+        return out unless node.sigil == "$"
+
+        out << "$#{node.name}" if pointer_slot?(node.name)
+        out.concat(field_slots(node.name))
       when String then out << node.to_s if @pointer_regs.include?(node.to_s)
       end
       out
@@ -592,7 +620,11 @@ module PathbLean
         # A live pointer to a pointer variable keeps that variable.
         live = live.to_set
         loop do
-          more = kept.env.filter_map { |k, v| "$#{v[1]}" if live.include?(k) && v && v[0] == :slot }.reject { |k| live.include?(k) }
+          more = kept.env.flat_map do |k, v|
+            next [] unless live.include?(k) && v
+
+            v[0] == :slot ? ["$#{v[1]}"] : kept.env.keys.select { |f| f.start_with?("$#{v[0]}@") }
+          end.reject { |k| live.include?(k) }
           break if more.empty?
 
           live.merge(more)
@@ -890,6 +922,7 @@ module PathbLean
         name = st[1].is_a?(Sym) ? st[1].name : nil
         return unless name
 
+        forget_refs(name)
         if pointer_slot?(name)
           @state.env.delete("$#{name}")
         elsif @type[var(name)]
@@ -931,12 +964,27 @@ module PathbLean
 
       name = st[1].name
       return @state.env.delete("$#{name}") if pointer_slot?(name)
+
+      forget_refs(name) unless @param_names.include?(name)
       return if @param_names.include?(name)
 
       type = @type[var(name)] ||= @types.key(@fn.slots.fetch(name))
       @state.loans.delete_if { |l| l.root == name }
       @state.dead.delete(name)
       @code << [:decl, var(name), type]
+    end
+
+    def forget_refs(name)
+      @state.env.delete_if { |k, _| k.start_with?("$#{name}@") }
+    end
+
+    # The name of the reference field at a place, or nil where there is none.
+    def ref_field(place)
+      return nil unless place && place[0] != :slot && !place[2]
+
+      root, offset = place
+      type = @type[var(root)] or return nil
+      "$#{root}@#{offset}" if @types.ref_fields(type).any? { |f| f.offset == offset }
     end
 
     def store(st)
@@ -949,7 +997,13 @@ module PathbLean
         @state.env["$#{to[1]}"] = pointer(val)
         return
       end
-      PathbLean.refuse("a reference kept in memory") if @types.pointer?(ty)
+      if @types.pointer?(ty)
+        field = ref_field(pointer(addr)) or PathbLean.refuse("a reference kept in memory")
+        # In a struct the caller sees, the new reference would have to be given back.
+        PathbLean.refuse("a reference stored into a parameter") if @seen_by_caller.include?(field[1..].split("@").first)
+        @state.env[field] = pointer(val)
+        return
+      end
       type = @types.key(ty)
       place = pointer(addr) or PathbLean.refuse("a store through a null pointer")
       # A parameter stored into its own variable.
@@ -967,10 +1021,25 @@ module PathbLean
       size = Integer(st[1].to_s)
       dst = pointer(st[2]) or PathbLean.refuse("a copy to a null pointer")
       src = pointer(st[3]) or PathbLean.refuse("a copy from a null pointer")
+      return if dst == src
+
       root, path = locate(src, size)
       type = @types.at(@type[var(root)], path)
       e, uses, needs = read(src, type)
       write(dst, type, e, uses, needs)
+      copy_refs(type, src, dst)
+    end
+
+    def copy_refs(type, src, dst)
+      return if @types.ref_fields(type).empty?
+
+      PathbLean.refuse("a reference copied into a parameter") if @seen_by_caller.include?(dst[0])
+      PathbLean.refuse("references in an element of an array") if src[2] || dst[2]
+      @types.ref_fields(type).each do |f|
+        from = "$#{src[0]}@#{src[1] + f.offset}"
+        to = "$#{dst[0]}@#{dst[1] + f.offset}"
+        @state.env.key?(from) ? @state.env[to] = @state.env[from] : @state.env.delete(to)
+      end
     end
 
     # An enum's constructor zero-fills it, writes its parts and zero-fills the padding between them: the first is the
@@ -1015,8 +1084,12 @@ module PathbLean
           case head(expr)
           when "load"
             from = pointer(expr[2])
-            PathbLean.refuse("a pointer kept in memory") unless from && from[0] == :slot
-            @state.env.fetch("$#{from[1]}") { PathbLean.refuse("the pointer #{from[1]} before it is set") }
+            if from && from[0] == :slot
+              @state.env.fetch("$#{from[1]}") { PathbLean.refuse("the pointer #{from[1]} before it is set") }
+            else
+              field = ref_field(from) or PathbLean.refuse("a pointer kept in memory")
+              @state.env.fetch(field) { PathbLean.refuse("a reference in a struct before it is set") }
+            end
           when "borrow" then pointer(expr[4])
           when "reborrow" then pointer(expr[5])
           when "call" then return call(reg, expr, ty)
@@ -1234,16 +1307,31 @@ module PathbLean
         end
         args = args.drop(1)
       end
-      PathbLean.refuse("a call with #{args.size} arguments of #{callee.params.size}") unless args.size == callee.params.size
+      taken = callee.params.count { |kind, _| kind != :field }
+      PathbLean.refuse("a call with #{args.size} arguments of #{taken}") unless args.size == taken
       target = @fn.slots.key?(callee.lean) ? "#{@namespace}.#{callee.lean}" : callee.lean
 
       vals = []
       targets = []          # [root, [place, type]] of the reference arguments
       uses = []
       needs = []
-      callee.params.zip(args).each_with_index do |((kind, type), arg), k|
-        if kind == :ref
-          place = pointer(arg) or PathbLean.refuse("a null reference")
+      given = args.dup
+      holder = nil          # the place of the last struct argument, whose references the fields after it are
+      callee.params.each_with_index do |(kind, type, offset), k|
+        arg = given.shift unless kind == :field
+        unless @types.ref_fields(type).empty? || kind == :field
+          holder = pointer(head(arg) == "byval" ? arg[2] : arg) or PathbLean.refuse("a null reference")
+        end
+        next if kind == :env
+
+        if kind == :ref || kind == :field
+          place =
+            if kind == :field
+              PathbLean.refuse("references in an element of an array") if holder[2]
+              @state.env["$#{holder[0]}@#{holder[1] + offset}"] or PathbLean.refuse("a reference in a struct before it is set")
+            else
+              pointer(arg) or PathbLean.refuse("a null reference")
+            end
           e, u, n = read(place, type)
           targets << [place[0], [place, type], callee.written.include?(k)]
           vals << paren(e)
@@ -1541,6 +1629,7 @@ module PathbLean
       @param_regs = {}
       @ref_roots = []
       @params = []
+      @seen_by_caller = []  # the objects the parameters point to, which the caller has after the call
       env = {}
       kinds = @fn.body.filter_map { |s| [s[1].to_s, s[2].to_s] if head(s) == "decl" && !s[1].is_a?(Sym) }.to_h
       @fn.params.each_with_index do |(reg, name, node, sret), index|
@@ -1567,6 +1656,7 @@ module PathbLean
         if sret
           @sret = true
           @ret = @types.key(node)
+          PathbLean.refuse("a returned struct that holds a reference") unless @types.ref_fields(@ret).empty?
           env[reg] = ["ret__", 0]
           @type["ret__"] = @ret
           next
@@ -1574,21 +1664,40 @@ module PathbLean
         if @types.pointer?(node)
           type = @types.pointee(node)
           env[reg] = [name, 0]
-          if head(node) == "byval"
-            @params << [:val, type]
-          else
+          if head(node) != "byval"
             # In C++ a pointer may be null or walk an array; a Rust one is a reference (or one used as one).
             PathbLean.refuse("the pointer parameter #{name}") unless kinds[reg] == "ref" || @lang == "rust"
-            @params << [:ref, type]
-            @ref_roots << name
+            kind = :ref
+          else
+            kind = :val
           end
         else
           type = @types.key(node)
           @param_regs[reg] = name
-          @params << [:val, type]
+          kind = :val
         end
-        @param_names << name
+        @seen_by_caller << name if kind == :ref
         @type[var(name)] = type
+        held = @types.ref_fields(type)
+        # A struct of references only has no value to pass.
+        if !held.empty? && @types.fields(type).empty?
+          @params << [:env, type]
+        else
+          @params << [kind, type]
+          @ref_roots << name if kind == :ref
+          @param_names << name
+        end
+        # Each reference it holds is a reference parameter of its own.
+        held.each do |f|
+          part = "#{name}_#{f.name}"
+          of = @types.pointee(f.type)
+          PathbLean.refuse("a reference to a struct that holds references") unless @types.ref_fields(of).empty?
+          env["$#{name}@#{f.offset}"] = [part, 0]
+          @params << [:field, of, f.offset]
+          @ref_roots << part
+          @param_names << part
+          @type[var(part)] = of
+        end
       end
       PathbLean.refuse("a parameter without a name") if @param_names.uniq.size != @param_names.size
       @entry_state = State.new(env, [], Set.new, {})
@@ -1609,6 +1718,7 @@ module PathbLean
         @ret = "void"
       else
         @ret = @types.key(@fn.ret)
+        PathbLean.refuse("a returned struct that holds a reference") unless @types.ref_fields(@ret).empty?
       end
       enter
       @void = @ret == "void" && !@ref_result
@@ -1618,7 +1728,7 @@ module PathbLean
       end
       # A function may call itself: which reference parameters it writes is known only once it is written out, so
       # assume each.
-      all_refs = @params.each_index.select { |k| @params[k][0] == :ref }
+      all_refs = @params.each_index.select { |k| %i[ref field].include?(@params[k][0]) }
       @done = @done.merge(@fn.name => Done.new(@lean, @params, all_refs, @ret, @ref_result, @sret))
       flatten
       find_live_pointers
@@ -1636,7 +1746,7 @@ module PathbLean
         units[id] = ["#{block_name(id)}#{params.join} : #{result_type}", emit_block(id)]
         names[id] = block_name(id)
       end
-      signature = @param_names.zip(@params).map { |n, (_, t)| " (#{var(n)} : #{lean_type(t)})" }.join
+      signature = @param_names.zip(@params.reject { |k, _| k == :env }).map { |n, (_, t)| " (#{var(n)} : #{lean_type(t)})" }.join
       units[0] = ["#{@lean}#{signature} : #{result_type}", emit_block(0)]
       names[0] = @lean
       info = Done.new(@lean, @params, written, @ret, @ref_result, @sret)
