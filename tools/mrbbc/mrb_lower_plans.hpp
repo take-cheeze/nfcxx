@@ -3852,13 +3852,15 @@ bool flow_map_site(const Shared &sh, const mrb::Irep &irep, const std::vector<mr
   const std::uint32_t a = in.args[0];
   const std::size_t b = flow_made_at(insns, landing, i, a + 1);
   if (b == static_cast<std::size_t>(-1) || insns[b].op != mrb::OP_BLOCK || insns[b].args.at(1) >= irep.reps.size()) return false;
+  // (an Array's and a Range's map are Enumerable's: a module's method of the name is not below the builtin)
+  if (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0) return false;
   const std::size_t r = flow_made_at(insns, landing, i, a);
   if (r == static_cast<std::size_t>(-1)) return false;
   const int op = insns[r].op;
   if (op == mrb::OP_ARRAY || op == mrb::OP_ARRAY2) {
-    if (!arrs_core_name(sh, name) || !arrs_core_name(sh, "each")) return false;
+    if (!arrs_core_name(sh, "each")) return false;
   } else if (op == mrb::OP_RANGE_INC || op == mrb::OP_RANGE_EXC) {
-    if (!flow_class_core(sh, name, "Range") || !flow_class_core(sh, "each", "Range")) return false;
+    if (!flow_class_core(sh, "each", "Range")) return false;
   } else {
     return false;
   }

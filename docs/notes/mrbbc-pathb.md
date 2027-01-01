@@ -1812,7 +1812,8 @@ Integer (small when the receiver, and for `step` the limit and step, are; `step`
 
 `MAP_SITES` (`--no-flow-map-sites`): `map` or `collect`, with a block written at the call, of an Array or Range literal made
 just before, makes an Array of a site of its own (`ARRAY_ELEMS`) whose elements are the block's values. Not with a `break`
-in the block, and only where `map` and `each` of the receiver's class are the builtin's. It is decided from the instructions
+in the block, and only where the program and its natives have no method of the name at all (an Array's and a Range's `map`
+are `Enumerable`'s, which a module's method of the name may replace) and the receiver's `each` is the builtin's. It is decided from the instructions
 alone. A `map` of any other receiver gives an Array with no element kinds, as before.
 
 Measured on optcarrot (2027-01-01, callgrind, 180 less 60 frames): sends with no receiver kind 1230 of 2003 before, 1192

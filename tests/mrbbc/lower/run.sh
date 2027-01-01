@@ -2400,6 +2400,8 @@ map_array~int~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    @x = 
 map_next~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { |v| next "s" if v == 2; 7 }\n    @x = a[0] + 1
 map_break~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { break ["s"] }\n    @x = a[0] + 1
 map_pushed~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    a << "s"\n    @x = a[0] + 1
+map_enum_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = [1].map { 7 }\n    @x = a[0] + 1
+map_enum_range_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
 map_own~none~none~--no-flow-map-sites~class Array; def map = ["s"]; end~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
 map_module_own~none~none~--no-flow-map-sites~module M; def map = ["s"]; end\nclass Range; prepend M; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
 TABLE
