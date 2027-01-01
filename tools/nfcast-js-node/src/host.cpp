@@ -179,6 +179,74 @@ static void sync_exit(uv_process_t* h, int64_t status, int sig) {
   uv_close((uv_handle_t*)h, sync_closed);
 }
 static void sync_shutdown_done(uv_shutdown_t* s, int) { uv_close((uv_handle_t*)s->handle, sync_closed); delete (SReq*)s; }
+// ---- TCP sockets over libuv; events go to globalThis.__netEvent(id, type, a, b): "accept" (childId), "connect",
+// "data" (bytes), "end", "error" (message), "closed". IPv4 literals and localhost only.
+struct NetSock { int id = 0; uv_tcp_t h; bool open = true; };
+static std::map<int, NetSock*> g_socks;
+static int g_nextSock = 1;
+static void net_release_cb(uv_handle_t* h) { NetSock* s = (NetSock*)h->data; g_socks.erase(s->id); delete s; }
+static void net_emit(int id, const char* type, Value a, Value b) {
+  State& S = *G;
+  Ref ra(S, a), rb(S, b);
+  Value fn = S.get_global("__netEvent");
+  std::vector<Value> args = {Value::number(id), S.str(type), ra.get(), rb.get()};
+  Result res = S.call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
+static NetSock* net_new() { NetSock* s = new NetSock(); s->id = g_nextSock++; uv_tcp_init(L, &s->h); s->h.data = s; g_socks[s->id] = s; return s; }
+static void net_close_sock(NetSock* s) { if (!s->open) return; s->open = false; uv_close((uv_handle_t*)&s->h, net_release_cb); }
+static void net_read(uv_stream_t* st, ssize_t n, const uv_buf_t* b) {
+  NetSock* s = (NetSock*)st->data;
+  if (n > 0) {
+    net_emit(s->id, "data", G->array_buffer(b->base, (size_t)n), Value());
+  } else if (n == UV_EOF) {
+    uv_read_stop(st);
+    net_emit(s->id, "end", Value(), Value());
+  } else if (n < 0) {
+    uv_read_stop(st);
+    net_emit(s->id, "error", G->str(uv_err_name((int)n)), Value());
+    net_close_sock(s);
+  }
+  std::free(b->base);
+}
+static void net_connect_cb(uv_connect_t* req, int status) {
+  NetSock* s = (NetSock*)req->handle->data;
+  delete req;
+  if (!s->open) return;
+  if (status < 0) {
+    net_emit(s->id, "error", G->str(uv_err_name(status)), Value());
+    net_close_sock(s);
+    return;
+  }
+  uv_read_start((uv_stream_t*)&s->h, child_alloc, net_read);
+  net_emit(s->id, "connect", Value(), Value());
+}
+static void net_accept_cb(uv_stream_t* server, int status) {
+  NetSock* srv = (NetSock*)server->data;
+  if (status < 0) { net_emit(srv->id, "error", G->str(uv_err_name(status)), Value()); return; }
+  NetSock* c = net_new();
+  if (uv_accept(server, (uv_stream_t*)&c->h) != 0) { net_close_sock(c); return; }
+  uv_read_start((uv_stream_t*)&c->h, child_alloc, net_read);
+  net_emit(srv->id, "accept", Value::number(c->id), Value());
+}
+static bool net_addr(const std::string& host, int port, sockaddr_in* out) {
+  std::string h = host.empty() || host == "localhost" ? "127.0.0.1" : host;
+  return uv_ip4_addr(h.c_str(), port, out) == 0;
+}
+struct HttpStream {
+  http_parser p; int id = 0; bool response = false, in_value = false;
+  std::string url, status, method; std::vector<std::pair<std::string, std::string>> headers;
+};
+static std::map<int, HttpStream*> g_http;
+static int g_nextHttp = 1;
+static void http_emit(int id, const char* type, Value a, Value b) {
+  State& S = *G;
+  Ref ra(S, a), rb(S, b);
+  Value fn = S.get_global("__httpEvent");
+  std::vector<Value> args = {Value::number(id), S.str(type), ra.get(), rb.get()};
+  Result res = S.call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
 static Value err_obj(State& S, int code, const std::string& syscall, const std::string& path) {
   std::string name = uv_err_name(code), text = name + ": " + uv_strerror(code) + ", " + syscall;
   if (!path.empty()) text += " '" + path + "'";
@@ -777,6 +845,124 @@ int main(int argc, char** argv) {
     }
     delete c;
     return NRes::ret(o);
+  }));
+  // ---- TCP natives (see the helpers above) ----
+  S.set_global("__netListen", S.native("__netListen", [](State& S, const CallArgs& a, void*) {
+    sockaddr_in addr;
+    if (!net_addr(S.str_utf8(a[0]), (int)num(S, a[1]), &addr)) return NRes::ret(S.str("EINVAL"));
+    NetSock* s = net_new();
+    int rc = uv_tcp_bind(&s->h, (const sockaddr*)&addr, 0);
+    if (rc == 0) rc = uv_listen((uv_stream_t*)&s->h, 511, net_accept_cb);
+    if (rc != 0) { net_close_sock(s); return NRes::ret(S.str(uv_err_name(rc))); }
+    return NRes::ret(Value::number(s->id));
+  }));
+  S.set_global("__netAddress", S.native("__netAddress", [](State& S, const CallArgs& a, void*) {
+    auto it = g_socks.find((int)num(S, a[0]));
+    if (it == g_socks.end()) return NRes::ret(S.str("null"));
+    sockaddr_storage ss; int len = sizeof ss;
+    if (uv_tcp_getsockname(&it->second->h, (sockaddr*)&ss, &len) != 0) return NRes::ret(S.str("null"));
+    char ip[64] = {0};
+    int port = 0;
+    if (ss.ss_family == AF_INET) { sockaddr_in* i4 = (sockaddr_in*)&ss; uv_ip4_name(i4, ip, sizeof ip); port = ntohs(i4->sin_port); }
+    else { sockaddr_in6* i6 = (sockaddr_in6*)&ss; uv_ip6_name(i6, ip, sizeof ip); port = ntohs(i6->sin6_port); }
+    std::string fam = ss.ss_family == AF_INET ? "IPv4" : "IPv6";
+    return NRes::ret(S.str("{\"address\":" + json_str(ip) + ",\"family\":\"" + fam + "\",\"port\":" + std::to_string(port) + "}"));
+  }));
+  S.set_global("__netConnect", S.native("__netConnect", [](State& S, const CallArgs& a, void*) {
+    sockaddr_in addr;
+    if (!net_addr(S.str_utf8(a[0]), (int)num(S, a[1]), &addr)) return NRes::ret(S.str("ENOTFOUND"));
+    NetSock* s = net_new();
+    uv_connect_t* req = new uv_connect_t();
+    int rc = uv_tcp_connect(req, &s->h, (const sockaddr*)&addr, net_connect_cb);
+    if (rc != 0) { delete req; net_close_sock(s); return NRes::ret(S.str(uv_err_name(rc))); }
+    return NRes::ret(Value::number(s->id));
+  }));
+  S.set_global("__netWrite", S.native("__netWrite", [](State& S, const CallArgs& a, void*) {
+    auto it = g_socks.find((int)num(S, a[0]));
+    std::string data;
+    if (it == g_socks.end() || !it->second->open || !bytes_of(S, a[1], data)) return NRes::ret(Value::boolean(false));
+    WReq* r = new WReq();
+    r->data = data;
+    r->buf = uv_buf_init(&r->data[0], r->data.size());
+    uv_write(&r->w, (uv_stream_t*)&it->second->h, &r->buf, 1, child_write_done);
+    return NRes::ret(Value::boolean(true));
+  }));
+  S.set_global("__netEnd", S.native("__netEnd", [](State& S, const CallArgs& a, void*) {
+    auto it = g_socks.find((int)num(S, a[0]));
+    if (it == g_socks.end() || !it->second->open) return NRes::ret(Value::boolean(false));
+    SReq* r = new SReq();
+    uv_shutdown(&r->s, (uv_stream_t*)&it->second->h, [](uv_shutdown_t* s, int) { delete (SReq*)s; });
+    return NRes::ret(Value::boolean(true));
+  }));
+  S.set_global("__netClose", S.native("__netClose", [](State& S, const CallArgs& a, void*) {
+    auto it = g_socks.find((int)num(S, a[0]));
+    if (it != g_socks.end()) net_close_sock(it->second);
+    return NRes::ret(Value());
+  }));
+  // ---- HTTP/1 parser, streaming (http_parser): __httpNew(isResponse) -> id; __httpFeed(id, bytes); __httpFree(id)
+  S.set_global("__httpNew", S.native("__httpNew", [](State& S, const CallArgs& a, void*) {
+    HttpStream* h = new HttpStream();
+    h->id = g_nextHttp++;
+    h->response = S.truthy(a[0]);
+    http_parser_init(&h->p, h->response ? HTTP_RESPONSE : HTTP_REQUEST);
+    h->p.data = h;
+    g_http[h->id] = h;
+    return NRes::ret(Value::number(h->id));
+  }));
+  S.set_global("__httpFree", S.native("__httpFree", [](State& S, const CallArgs& a, void*) {
+    auto it = g_http.find((int)num(S, a[0]));
+    if (it != g_http.end()) { delete it->second; g_http.erase(it); }
+    return NRes::ret(Value());
+  }));
+  S.set_global("__httpFeed", S.native("__httpFeed", [](State& S, const CallArgs& a, void*) {
+    auto it = g_http.find((int)num(S, a[0]));
+    if (it == g_http.end()) return NRes::ret(Value::boolean(false));
+    HttpStream* h = it->second;
+    std::string in;
+    if (!bytes_of(S, a[1], in)) in.clear();
+    static http_parser_settings st;
+    static bool init = false;
+    if (!init) {
+      std::memset(&st, 0, sizeof st);
+      st.on_message_begin = [](http_parser* p) { HttpStream* h = (HttpStream*)p->data; h->url.clear(); h->status.clear(); h->headers.clear(); h->in_value = false; h->method = http_method_str((enum http_method)p->method); return 0; };
+      st.on_url = [](http_parser* p, const char* at, size_t n) { ((HttpStream*)p->data)->url.append(at, n); return 0; };
+      st.on_status = [](http_parser* p, const char* at, size_t n) { ((HttpStream*)p->data)->status.append(at, n); return 0; };
+      st.on_header_field = [](http_parser* p, const char* at, size_t n) {
+        HttpStream* h = (HttpStream*)p->data;
+        if (h->in_value || h->headers.empty()) { h->headers.push_back({}); h->in_value = false; }
+        h->headers.back().first.append(at, n); return 0;
+      };
+      st.on_header_value = [](http_parser* p, const char* at, size_t n) {
+        HttpStream* h = (HttpStream*)p->data;
+        h->in_value = true;
+        h->headers.back().second.append(at, n); return 0;
+      };
+      st.on_headers_complete = [](http_parser* p) {
+        HttpStream* h = (HttpStream*)p->data;
+        std::string j = "{\"method\":" + json_str(h->response ? "" : h->method)
+          + ",\"url\":" + json_str(h->url) + ",\"status\":" + std::to_string(p->status_code)
+          + ",\"statusText\":" + json_str(h->status)
+          + ",\"httpVersion\":" + json_str(std::to_string(p->http_major) + "." + std::to_string(p->http_minor))
+          + ",\"keepAlive\":" + (http_should_keep_alive(p) ? "true" : "false") + ",\"headers\":[";
+        for (size_t i = 0; i < h->headers.size(); i++) {
+          if (i) j += ",";
+          j += "[" + json_str(h->headers[i].first) + "," + json_str(h->headers[i].second) + "]";
+        }
+        http_emit(h->id, "headers", G->str(j + "]}"), Value());
+        return 0;
+      };
+      st.on_body = [](http_parser* p, const char* at, size_t n) { HttpStream* h = (HttpStream*)p->data; http_emit(h->id, "body", G->array_buffer(at, n), Value()); return 0; };
+      st.on_message_complete = [](http_parser* p) { HttpStream* h = (HttpStream*)p->data; http_emit(h->id, "complete", Value(), Value()); return 0; };
+      init = true;
+    }
+    size_t used = http_parser_execute(&h->p, &st, in.data(), in.size());
+    enum http_errno e = HTTP_PARSER_ERRNO(&h->p);
+    if (e != HPE_OK) {
+      http_emit(h->id, "error", G->str(http_errno_description(e)), Value());
+      return NRes::ret(Value::boolean(false));
+    }
+    (void)used;
+    return NRes::ret(Value::boolean(true));
   }));
   // __env() -> JSON object of the process environment
   S.set_global("__env", S.native("__env", [](State& S, const CallArgs&, void*) {

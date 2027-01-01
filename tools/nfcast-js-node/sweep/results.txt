@@ -1,14 +1,14 @@
 @isaacs/cliui | OK 
 @isaacs/fs-minipass | OK 
 @isaacs/string-locale-compare | OK 
-@npmcli/agent | FAIL Cannot find module 'dns' 
-@npmcli/arborist | FAIL Cannot find module 'http' 
+@npmcli/agent | OK 
+@npmcli/arborist | OK 
 @npmcli/config | OK 
 @npmcli/fs | OK 
 @npmcli/git | OK 
 @npmcli/installed-package-contents | OK 
 @npmcli/map-workspaces | OK 
-@npmcli/metavuln-calculator | FAIL Cannot find module 'http' 
+@npmcli/metavuln-calculator | OK 
 @npmcli/name-from-folder | OK 
 @npmcli/node-gyp | OK 
 @npmcli/package-json | OK 
@@ -20,12 +20,12 @@
 @sigstore/bundle | OK 
 @sigstore/core | OK 
 @sigstore/protobuf-specs | OK 
-@sigstore/sign | FAIL Cannot find module 'http' 
-@sigstore/tuf | FAIL Cannot find module 'http' 
+@sigstore/sign | OK 
+@sigstore/tuf | OK 
 @sigstore/verify | OK 
 @tufjs/canonical-json | OK 
 abbrev | OK 
-agent-base | FAIL Cannot find module 'net' 
+agent-base | OK 
 ansi-regex | OK 
 ansi-styles | OK 
 aproba | OK 
@@ -62,13 +62,13 @@ glob | OK
 graceful-fs | OK 
 hosted-git-info | OK 
 http-cache-semantics | OK 
-http-proxy-agent | FAIL Cannot find module 'net' 
-https-proxy-agent | FAIL Cannot find module 'net' 
+http-proxy-agent | OK 
+https-proxy-agent | OK 
 iconv-lite | OK 
 ignore-walk | OK 
 imurmurhash | OK 
 ini | OK 
-init-package-json | FAIL Cannot find module 'vm' 
+init-package-json | OK 
 ip-address | OK 
 ip-regex | OK 
 is-cidr | OK 
@@ -80,22 +80,22 @@ json-stringify-nice | OK
 jsonparse | OK 
 just-diff-apply | OK 
 just-diff | OK 
-libnpmaccess | FAIL Cannot find module 'http' 
-libnpmdiff | FAIL Cannot find module 'http' 
-libnpmexec | FAIL Cannot find module 'http' 
-libnpmfund | FAIL Cannot find module 'http' 
-libnpmhook | FAIL Cannot find module 'http' 
-libnpmorg | FAIL Cannot find module 'http' 
-libnpmpack | FAIL Cannot find module 'http' 
-libnpmpublish | FAIL Cannot find module 'http' 
-libnpmsearch | FAIL Cannot find module 'http' 
-libnpmteam | FAIL Cannot find module 'http' 
+libnpmaccess | OK 
+libnpmdiff | OK 
+libnpmexec | OK 
+libnpmfund | OK 
+libnpmhook | OK 
+libnpmorg | OK 
+libnpmpack | OK 
+libnpmpublish | OK 
+libnpmsearch | OK 
+libnpmteam | OK 
 libnpmversion | OK 
 lru-cache | OK 
-make-fetch-happen | FAIL Cannot find module 'http' 
+make-fetch-happen | OK 
 minimatch | OK 
 minipass-collect | OK 
-minipass-fetch | FAIL Cannot find module 'http' 
+minipass-fetch | OK 
 minipass-flush | OK 
 minipass-pipeline | OK 
 minipass-sized | OK 
@@ -114,12 +114,12 @@ npm-normalize-package-bin | OK
 npm-package-arg | OK 
 npm-packlist | OK 
 npm-pick-manifest | OK 
-npm-profile | FAIL Cannot find module 'http' 
-npm-registry-fetch | FAIL Cannot find module 'http' 
+npm-profile | OK 
+npm-registry-fetch | OK 
 npm-user-validate | OK 
 p-map | OK 
 package-json-from-dist | OK 
-pacote | FAIL Cannot find module 'http' 
+pacote | OK 
 parse-conflict-json | OK 
 path-key | OK 
 path-scurry | OK 
@@ -130,21 +130,21 @@ proggy | OK
 promise-all-reject-late | OK 
 promise-call-limit | OK 
 promise-retry | OK 
-promzard | FAIL Cannot find module 'vm' 
+promzard | OK 
 qrcode-terminal | OK 
 read-cmd-shim | OK 
 read-package-json-fast | OK 
-read | FAIL Cannot find module 'readline' 
+read | OK 
 retry | OK 
 safer-buffer | OK 
 semver | OK 
 shebang-command | OK 
 shebang-regex | OK 
 signal-exit | OK 
-sigstore | FAIL Cannot find module 'http' 
+sigstore | OK 
 smart-buffer | OK 
-socks-proxy-agent | FAIL Cannot find module 'net' 
-socks | FAIL Cannot find module 'net' 
+socks-proxy-agent | OK 
+socks | OK 
 spdx-correct | OK 
 spdx-exceptions | OK 
 spdx-expression-parse | OK 
@@ -160,7 +160,7 @@ text-table | OK
 tiny-relative-date | OK 
 tinyglobby | OK 
 treeverse | OK 
-tuf-js | FAIL Cannot find module 'http' 
+tuf-js | OK 
 unique-filename | OK 
 unique-slug | OK 
 util-deprecate | OK 

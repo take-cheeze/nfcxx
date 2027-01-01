@@ -244,6 +244,18 @@
   function makeRequire(dir) {
     var req = function (spec) { return requireFrom(dir, spec); };
     req.cache = cache;
+    req.resolve = function (spec) {
+      if (builtinOf(spec) !== null) return spec;
+      var r;
+      if (spec.charAt(0) === '.' || spec.charAt(0) === '/') {
+        var base = normalize(spec.charAt(0) === '/' ? spec : dir + '/' + spec);
+        r = resolveFile(base) || resolveDirOrFile(base, CJS_CONDS);
+      } else {
+        r = resolveBare(dir, spec, CJS_CONDS);
+      }
+      if (!r) { var e = new Error("Cannot find module '" + spec + "'"); e.code = "MODULE_NOT_FOUND"; throw e; }
+      return r.file;
+    };
     return req;
   }
   function requireFrom(dir, spec) {
@@ -1861,5 +1873,631 @@
   __builtinModules.child_process = {
     spawn: spawn, exec: exec, execFile: execFile,
     spawnSync: spawnSync, execSync: execSync, execFileSync: execFileSync, ChildProcess: ChildProcess
+  };
+})();
+
+// ---- vm, readline, dns: the parts npm's packages load (no network lookups, no terminal) ----
+(function () {
+  var EE = __builtinModules.events;
+
+  // vm: code runs in the one global scope (no separate contexts)
+  function Script(code) { this.code = String(code); }
+  Script.prototype.runInThisContext = function () { return (0, eval)(this.code); };
+  function notSupported(name) {
+    return function () { var e = new Error('vm.' + name + ' (separate contexts) is not supported by nfcast-node'); e.code = 'ERR_NOT_SUPPORTED'; throw e; };
+  }
+  __builtinModules.vm = {
+    Script: Script,
+    runInThisContext: function (code) { return new Script(code).runInThisContext(); },
+    runInNewContext: notSupported('runInNewContext'),
+    createContext: notSupported('createContext'),
+    isContext: function () { return false; }
+  };
+
+  // readline: an interface that reports closed; questions and lines need a terminal
+  function Interface(opts) {
+    EE.call(this);
+    this.terminal = false; this.line = ''; this.closed = false;
+    this._prompt = (opts && opts.prompt) || '> ';
+  }
+  Interface.prototype = Object.create(EE.prototype);
+  Interface.prototype.constructor = Interface;
+  Interface.prototype.close = function () { if (!this.closed) { this.closed = true; this.emit('close'); } };
+  Interface.prototype.setPrompt = function (p) { this._prompt = p; };
+  Interface.prototype.getPrompt = function () { return this._prompt; };
+  Interface.prototype.prompt = function () {};
+  Interface.prototype.question = function (q, cb) {};
+  Interface.prototype.write = function () {};
+  Interface.prototype.pause = function () { return this; };
+  Interface.prototype.resume = function () { return this; };
+  Interface.prototype[Symbol.asyncIterator] = function () {
+    return { next: function () { return Promise.resolve({ value: undefined, done: true }); }, return: function () { return Promise.resolve({ done: true }); } };
+  };
+  __builtinModules.readline = {
+    Interface: Interface,
+    createInterface: function (opts) { return new Interface(opts); },
+    clearLine: function (s, d, cb) { if (cb) cb(); return true; },
+    clearScreenDown: function (s, cb) { if (cb) cb(); return true; },
+    cursorTo: function (s, x, y, cb) { if (typeof y === 'function') y(); else if (cb) cb(); return true; },
+    moveCursor: function (s, dx, dy, cb) { if (cb) cb(); return true; },
+    emitKeypressEvents: function () {}
+  };
+
+  // dns: lookup answers for localhost from the loopback; other names need a resolver, which is not implemented
+  function lookupError(host, cb) {
+    var e = new Error('getaddrinfo ENOTFOUND ' + host);
+    e.code = 'ENOTFOUND'; e.errno = 'ENOTFOUND'; e.syscall = 'getaddrinfo'; e.hostname = host;
+    cb(e);
+  }
+  function lookup(host, opts, cb) {
+    if (typeof opts === 'function') { cb = opts; opts = {}; }
+    if (typeof opts === 'number') opts = { family: opts };
+    opts = opts || {};
+    process.nextTick(function () {
+      if (host === 'localhost') cb(null, '127.0.0.1', 4);
+      else lookupError(host, function (e) { cb(e); });
+    });
+  }
+  function resolve(host, rrtype, cb) {
+    if (typeof rrtype === 'function') cb = rrtype;
+    process.nextTick(function () { var e = new Error('queryA ENOTSUP ' + host); e.code = 'ENOTSUP'; cb(e); });
+  }
+  __builtinModules.dns = {
+    lookup: lookup, resolve: resolve,
+    ADDRCONFIG: 32, V4MAPPED: 8, ALL: 16,
+    promises: {
+      lookup: function (host, opts) { return new Promise(function (res, rej) { lookup(host, opts, function (e, a, f) { if (e) rej(e); else res({ address: a, family: f }); }); }); }
+    }
+  };
+})();
+
+// ---- net, http, https, tls over the libuv TCP natives and the streaming HTTP/1 parser ----
+(function () {
+  var EE = __builtinModules.events;
+  var stream = __builtinModules.stream;
+  var objs = Object.create(null);    // native id -> Socket or Server
+  var parsers = Object.create(null); // parser id -> { fn(type, a, b) }
+
+  function codeError(name, extra) {
+    var e = new Error(name); e.code = name; e.errno = name; e.syscall = extra || 'connect';
+    return e;
+  }
+  function isIP(s) {
+    s = String(s);
+    if (/^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(s)) return 4;
+    if (s.indexOf(':') >= 0 && /^[0-9a-fA-F:.]+$/.test(s)) return 6;
+    return 0;
+  }
+
+  // ---- Socket ----
+  function Socket(id) {
+    EE.call(this);
+    this._id = id; this._enc = null; this.destroyed = false; this.connecting = false;
+    this.readable = true; this.writable = true; this.bytesWritten = 0;
+    this.remoteAddress = undefined; this.remotePort = undefined;
+    objs[id] = this;
+  }
+  Socket.prototype = Object.create(EE.prototype);
+  Socket.prototype.constructor = Socket;
+  Socket.prototype.setEncoding = function (enc) { this._enc = enc || 'utf8'; return this; };
+  Socket.prototype.setNoDelay = function () { return this; };
+  Socket.prototype.setKeepAlive = function () { return this; };
+  Socket.prototype.setTimeout = function () { return this; };
+  Socket.prototype.ref = function () { return this; };
+  Socket.prototype.unref = function () { return this; };
+  Socket.prototype.write = function (chunk, enc, cb) {
+    if (typeof enc === 'function') { cb = enc; enc = undefined; }
+    if (this.destroyed || !this.writable) { var e = new Error('This socket has been ended by the other party'); e.code = 'EPIPE'; if (cb) process.nextTick(function () { cb(e); }); return false; }
+    var b = typeof chunk === 'string' ? Buffer.from(chunk, enc) : Buffer.from(chunk);
+    this.bytesWritten += b.length;
+    __netWrite(this._id, b);
+    if (cb) process.nextTick(cb);
+    return true;
+  };
+  Socket.prototype.end = function (chunk, enc, cb) {
+    if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+    if (typeof enc === 'function') { cb = enc; enc = undefined; }
+    if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+    if (this.writable && !this.destroyed) { this.writable = false; __netEnd(this._id); }
+    if (cb) this.once('finish', cb);
+    var self = this;
+    process.nextTick(function () { self.emit('finish'); if (!self.readable) self.destroy(); });
+    return this;
+  };
+  Socket.prototype.destroy = function (err) {
+    if (this.destroyed) return this;
+    this.destroyed = true; this.readable = false; this.writable = false;
+    __netClose(this._id);
+    var self = this;
+    process.nextTick(function () {
+      if (err) self.emit('error', err);
+      self.emit('close', !!err);
+    });
+    return this;
+  };
+  Socket.prototype.address = function () {
+    var a = JSON.parse(__netAddress(this._id) || 'null');
+    return a || {};
+  };
+  Socket.prototype._onData = function (ab) {
+    var b = Buffer.from(new Uint8Array(ab));
+    this.emit('data', this._enc ? b.toString(this._enc) : b);
+  };
+  Socket.prototype._onEvent = function (type, a) {
+    if (type === 'connect') {
+      this.connecting = false;
+      var addr = JSON.parse(__netAddress(this._id) || 'null');
+      this.remoteAddress = '127.0.0.1'; this.remotePort = this._port;
+      this.emit('connect'); this.emit('ready');
+    } else if (type === 'data') {
+      this._onData(a);
+    } else if (type === 'end') {
+      this.readable = false;
+      this.emit('end');
+      if (!this.writable) this.destroy();
+      else { var self = this; this.once('finish', function () { self.destroy(); }); }
+    } else if (type === 'error') {
+      this.connecting = false;
+      this.destroy(codeError(a));
+    }
+  };
+  Socket.prototype.connect = function (port, host, cb) {
+    return connectSocket(this, port, host, cb);
+  };
+
+  function connectSocket(sock, port, host, cb) {
+    host = host || 'localhost';
+    if (typeof cb === 'function') sock.once('connect', cb);
+    sock._port = port;
+    var id = __netConnect(host === 'localhost' ? 'localhost' : host, port | 0);
+    if (typeof id === 'string') {
+      process.nextTick(function () { sock.emit('error', codeError(id, 'getaddrinfo')); sock.destroy(); });
+      return sock;
+    }
+    // the socket registered itself under a fresh id: re-key it to the native id
+    delete objs[sock._id];
+    sock._id = id; objs[id] = sock; sock.connecting = true;
+    return sock;
+  }
+  function createConnection(port, host, cb) {
+    if (port !== null && typeof port === 'object') { var o = port; cb = host; port = o.port; host = o.host; }
+    var sock = new Socket(-1);
+    delete objs[-1];
+    sock.connecting = true;
+    // connect is called on the next turn so that listeners added after this call still see the events
+    process.nextTick(function () { connectSocket(sock, port, typeof host === 'string' ? host : 'localhost', cb); });
+    return sock;
+  }
+
+  // ---- Server ----
+  function Server(opts, handler) {
+    EE.call(this);
+    if (typeof opts === 'function') { handler = opts; opts = {}; }
+    this._id = null; this.listening = false; this._opts = opts || {};
+    if (handler) this.on('connection', handler);
+  }
+  Server.prototype = Object.create(EE.prototype);
+  Server.prototype.constructor = Server;
+  Server.prototype.listen = function (port, host, cb) {
+    if (port !== null && typeof port === 'object') { var o = port; cb = host; port = o.port; host = o.host; }
+    if (typeof host === 'function') { cb = host; host = undefined; }
+    if (typeof port === 'function') { cb = port; port = 0; }
+    host = host === undefined || host === '::' || host === '0.0.0.0' ? '0.0.0.0' : host;
+    if (cb) this.once('listening', cb);
+    var id = __netListen(host === 'localhost' ? '127.0.0.1' : host, (port | 0));
+    var self = this;
+    if (typeof id === 'string') {
+      process.nextTick(function () { self.emit('error', codeError(id, 'listen')); });
+      return this;
+    }
+    this._id = id; objs[id] = this; this.listening = true;
+    process.nextTick(function () { self.emit('listening'); });
+    return this;
+  };
+  Server.prototype.address = function () {
+    if (this._id === null || !this.listening) return null;
+    return JSON.parse(__netAddress(this._id) || 'null');
+  };
+  Server.prototype.close = function (cb) {
+    if (cb) this.once('close', cb);
+    if (this._id !== null && this.listening) { __netClose(this._id); this.listening = false; }
+    var self = this;
+    process.nextTick(function () { self.emit('close'); });
+    return this;
+  };
+  Server.prototype.ref = function () { return this; };
+  Server.prototype.unref = function () { return this; };
+  Server.prototype._onEvent = function (type, a) {
+    if (type === 'accept') {
+      var s = new Socket(a);
+      this.emit('connection', s);
+    } else if (type === 'error') {
+      this.emit('error', codeError(a, 'listen'));
+    }
+  };
+
+  globalThis.__netEvent = function (id, type, a, b) {
+    var o = objs[id];
+    if (!o) return;
+    o._onEvent(type, a, b);
+  };
+
+  var net = {
+    Socket: Socket, Server: Server,
+    createServer: function (opts, handler) { return new Server(opts, handler); },
+    connect: createConnection, createConnection: createConnection,
+    isIP: isIP,
+    isIPv4: function (s) { return isIP(s) === 4; },
+    isIPv6: function (s) { return isIP(s) === 6; }
+  };
+  __builtinModules.net = net;
+
+  // ---- tls (not implemented: no TLS library is linked) ----
+  function notSupported(what) {
+    return function () { var e = new Error(what + ' is not supported by nfcast-node (no TLS)'); e.code = 'ERR_NOT_SUPPORTED'; throw e; };
+  }
+  __builtinModules.tls = {
+    connect: notSupported('tls.connect'), createServer: notSupported('tls.createServer'),
+    createSecureContext: notSupported('tls.createSecureContext'),
+    Socket: function TLSSocket() { notSupported('tls.Socket')(); },
+    TLSSocket: function TLSSocket() { notSupported('tls.TLSSocket')(); },
+    DEFAULT_MIN_VERSION: 'TLSv1.2', DEFAULT_MAX_VERSION: 'TLSv1.3'
+  };
+
+  // ---- http ----
+  var STATUS_CODES_HOLDER;
+  var STATUS_CODES = {"100":"Continue","101":"Switching Protocols","102":"Processing","103":"Early Hints","200":"OK","201":"Created","202":"Accepted","203":"Non-Authoritative Information","204":"No Content","205":"Reset Content","206":"Partial Content","207":"Multi-Status","208":"Already Reported","226":"IM Used","300":"Multiple Choices","301":"Moved Permanently","302":"Found","303":"See Other","304":"Not Modified","305":"Use Proxy","307":"Temporary Redirect","308":"Permanent Redirect","400":"Bad Request","401":"Unauthorized","402":"Payment Required","403":"Forbidden","404":"Not Found","405":"Method Not Allowed","406":"Not Acceptable","407":"Proxy Authentication Required","408":"Request Timeout","409":"Conflict","410":"Gone","411":"Length Required","412":"Precondition Failed","413":"Payload Too Large","414":"URI Too Long","415":"Unsupported Media Type","416":"Range Not Satisfiable","417":"Expectation Failed","418":"I'm a Teapot","421":"Misdirected Request","422":"Unprocessable Entity","423":"Locked","424":"Failed Dependency","425":"Too Early","426":"Upgrade Required","428":"Precondition Required","429":"Too Many Requests","431":"Request Header Fields Too Large","451":"Unavailable For Legal Reasons","500":"Internal Server Error","501":"Not Implemented","502":"Bad Gateway","503":"Service Unavailable","504":"Gateway Timeout","505":"HTTP Version Not Supported","506":"Variant Also Negotiates","507":"Insufficient Storage","508":"Loop Detected","509":"Bandwidth Limit Exceeded","510":"Not Extended","511":"Network Authentication Required"};
+  var METHODS = ["ACL","BIND","CHECKOUT","CONNECT","COPY","DELETE","GET","HEAD","LINK","LOCK","M-SEARCH","MERGE","MKACTIVITY","MKCALENDAR","MKCOL","MOVE","NOTIFY","OPTIONS","PATCH","POST","PROPFIND","PROPPATCH","PURGE","PUT","QUERY","REBIND","REPORT","SEARCH","SOURCE","SUBSCRIBE","TRACE","UNBIND","UNLINK","UNLOCK","UNSUBSCRIBE"];
+  
+
+  function IncomingMessage(socket) {
+    stream.Readable.call(this, { read: function () {} });
+    this.socket = socket; this.connection = socket;
+    this.headers = {}; this.rawHeaders = []; this.complete = false;
+    this.method = null; this.url = ''; this.httpVersion = '1.1';
+    this.statusCode = null; this.statusMessage = null;
+  }
+  IncomingMessage.prototype = Object.create(stream.Readable.prototype);
+  IncomingMessage.prototype.constructor = IncomingMessage;
+
+  function headerKey(n) { return String(n).toLowerCase(); }
+  function setHeaders(h, list) {
+    list.forEach(function (kv) {
+      var k = headerKey(kv[0]), v = kv[1];
+      if (h[k] === undefined) h[k] = v;
+      else if (k === 'set-cookie') h[k] = [].concat(h[k], v);
+      else h[k] = h[k] + ', ' + v;
+    });
+  }
+
+  function OutgoingMessage() {
+    EE.call(this);
+    this._hdr = {};   // lowercase name -> { name, value }
+    this.headersSent = false; this.finished = false; this._chunked = false;
+  }
+  OutgoingMessage.prototype = Object.create(EE.prototype);
+  OutgoingMessage.prototype.constructor = OutgoingMessage;
+  OutgoingMessage.prototype.setHeader = function (name, value) { this._hdr[headerKey(name)] = { name: String(name), value: value }; return this; };
+  OutgoingMessage.prototype.getHeader = function (name) { var e = this._hdr[headerKey(name)]; return e ? e.value : undefined; };
+  OutgoingMessage.prototype.hasHeader = function (name) { return this._hdr[headerKey(name)] !== undefined; };
+  OutgoingMessage.prototype.removeHeader = function (name) { delete this._hdr[headerKey(name)]; };
+  OutgoingMessage.prototype.getHeaders = function () { var o = {}; Object.keys(this._hdr).forEach(function (k) { o[k] = this._hdr[k].value; }, this); return o; };
+  OutgoingMessage.prototype.getHeaderNames = function () { return Object.keys(this._hdr); };
+  OutgoingMessage.prototype._headBlock = function () {
+    var lines = [];
+    var self = this;
+    Object.keys(this._hdr).forEach(function (k) { lines.push(self._hdr[k].name + ': ' + self._hdr[k].value); });
+    return lines;
+  };
+
+  function ServerResponse(socket) {
+    OutgoingMessage.call(this);
+    this.socket = socket; this.connection = socket;
+    this.statusCode = 200; this.statusMessage = undefined;
+  }
+  ServerResponse.prototype = Object.create(OutgoingMessage.prototype);
+  ServerResponse.prototype.constructor = ServerResponse;
+  ServerResponse.prototype.writeHead = function (code, msg, headers) {
+    if (typeof msg !== 'string') { headers = msg; msg = undefined; }
+    this.statusCode = code | 0;
+    this.statusMessage = msg || STATUS_CODES[this.statusCode] || 'unknown';
+    if (headers) Object.keys(headers).forEach(function (k) { this.setHeader(k, headers[k]); }, this);
+    return this;
+  };
+  ServerResponse.prototype._sendHead = function (chunked) {
+    if (this.headersSent) return;
+    this.headersSent = true;
+    this._chunked = chunked;
+    if (chunked) this.setHeader('Transfer-Encoding', 'chunked');
+    this.setHeader('Connection', 'close');
+    var status = this.statusMessage || STATUS_CODES[this.statusCode] || 'unknown';
+    var head = 'HTTP/1.1 ' + this.statusCode + ' ' + status + '\r\n' + this._headBlock().join('\r\n') + '\r\n\r\n';
+    this.socket.write(head);
+  };
+  ServerResponse.prototype.write = function (chunk, enc, cb) {
+    if (typeof enc === 'function') { cb = enc; enc = undefined; }
+    if (!this.headersSent) this._sendHead(!this.hasHeader('content-length'));
+    var b = typeof chunk === 'string' ? Buffer.from(chunk, enc) : Buffer.from(chunk);
+    if (this._chunked) {
+      if (b.length === 0) return true;
+      this.socket.write(b.length.toString(16) + '\r\n');
+      this.socket.write(b);
+      this.socket.write('\r\n');
+    } else {
+      this.socket.write(b);
+    }
+    if (cb) process.nextTick(cb);
+    return true;
+  };
+  ServerResponse.prototype.end = function (chunk, enc, cb) {
+    if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+    if (typeof enc === 'function') { cb = enc; enc = undefined; }
+    if (chunk !== undefined && chunk !== null) {
+      if (!this.headersSent && !this.hasHeader('content-length') && !this.hasHeader('transfer-encoding')) {
+        this.setHeader('Content-Length', Buffer.from(chunk, enc).length);
+      }
+      this.write(chunk, enc);
+    } else if (!this.headersSent) {
+      this.setHeader('Content-Length', 0);
+    }
+    if (!this.headersSent) this._sendHead(false);
+    if (this._chunked) this.socket.write('0\r\n\r\n');
+    this.finished = true;
+    this.socket.end();
+    var self = this;
+    process.nextTick(function () { self.emit('finish'); if (cb) cb(); });
+    return this;
+  };
+
+  // ---- server side: one request per connection (Connection: close), parsed by the native streaming parser ----
+  var serverState = Object.create(null);
+  function Server_http(opts, handler) {
+    if (typeof opts === 'function') { handler = opts; opts = {}; }
+    Server.call(this, opts, undefined);
+    if (handler) this.on('request', handler);
+    this.on('connection', onConnection.bind(null, this));
+  }
+  Server_http.prototype = Object.create(Server.prototype);
+  Server_http.prototype.constructor = Server_http;
+
+  function onConnection(server, sock) {
+    var pid = __httpNew(false);
+    var st = serverState[pid] = { sock: sock, req: null, res: null, pid: pid };
+    sock.on('data', function (d) { __httpFeed(pid, d); });
+    var done = function () { if (serverState[pid]) { delete serverState[pid]; __httpFree(pid); } };
+    sock.on('end', done);
+    sock.on('close', done);
+    sock.on('error', done);
+    st.server = server;
+  }
+  globalThis.__httpEvent = function (pid, type, a) {
+    var st = serverState[pid] || clientState[pid];
+    if (!st) return;
+    if (st.kind === 'client') return clientEvent(st, type, a);
+    if (type === 'headers') {
+      var info = JSON.parse(a);
+      var req = new IncomingMessage(st.sock);
+      req.method = info.method; req.url = info.url; req.httpVersion = info.httpVersion;
+      req.rawHeaders = [].concat.apply([], info.headers);
+      setHeaders(req.headers, info.headers);
+      var res = new ServerResponse(st.sock);
+      st.req = req; st.res = res;
+      st.server.emit('request', req, res);
+    } else if (type === 'body') {
+      if (st.req) st.req.push(Buffer.from(new Uint8Array(a)));
+    } else if (type === 'complete') {
+      if (st.req) { st.req.complete = true; st.req.push(null); }
+    } else if (type === 'error') {
+      st.sock.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    }
+  };
+
+  // ---- client side ----
+  var clientState = Object.create(null);
+  function clientEvent(st, type, a) {
+    var req = st.req;
+    if (type === 'headers') {
+      var info = JSON.parse(a);
+      var res = new IncomingMessage(st.sock);
+      res.statusCode = info.status; res.statusMessage = info.statusText;
+      res.httpVersion = info.httpVersion; res.method = req.method; res.url = req.path;
+      res.rawHeaders = [].concat.apply([], info.headers);
+      setHeaders(res.headers, info.headers);
+      st.res = res;
+      req.res = res;
+      req.emit('response', res);
+    } else if (type === 'body') {
+      if (st.res) st.res.push(Buffer.from(new Uint8Array(a)));
+    } else if (type === 'complete') {
+      if (st.res) { st.res.complete = true; st.res.push(null); }
+      req._finish();
+      st.sock.destroy();
+    } else if (type === 'error') {
+      req.emit('error', codeError(a, 'parse'));
+    }
+  }
+  function ClientRequest(opts, cb) {
+    OutgoingMessage.call(this);
+    this.method = (opts.method || 'GET').toUpperCase();
+    this.path = opts.path || '/';
+    this.host = opts.hostname || opts.host || 'localhost';
+    this.port = opts.port || 80;
+    this.agent = opts.agent || null;
+    this._body = []; this._started = false; this.aborted = false; this.res = null;
+    if (opts.headers) Object.keys(opts.headers).forEach(function (k) { this.setHeader(k, opts.headers[k]); }, this);
+    if (cb) this.once('response', cb);
+  }
+  ClientRequest.prototype = Object.create(OutgoingMessage.prototype);
+  ClientRequest.prototype.constructor = ClientRequest;
+  ClientRequest.prototype.write = function (chunk, enc, cb) {
+    if (typeof enc === 'function') { cb = enc; enc = undefined; }
+    this._body.push(typeof chunk === 'string' ? Buffer.from(chunk, enc) : Buffer.from(chunk));
+    if (cb) process.nextTick(cb);
+    return true;
+  };
+  ClientRequest.prototype.end = function (chunk, enc, cb) {
+    if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
+    if (typeof enc === 'function') { cb = enc; enc = undefined; }
+    if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+    this.finished = true;
+    if (cb) this.once('finish', cb);
+    this._start();
+    return this;
+  };
+  ClientRequest.prototype._finish = function () { this.emit('finish'); };
+  ClientRequest.prototype.abort = function () { this.aborted = true; if (this.socket) this.socket.destroy(); };
+  ClientRequest.prototype.destroy = function (err) { if (this.socket) this.socket.destroy(err); return this; };
+  ClientRequest.prototype._start = function () {
+    if (this._started) return;
+    this._started = true;
+    var self = this;
+    var body = Buffer.concat(this._body);
+    var sock = net.connect(this.port, this.host);
+    this.socket = sock;
+    var pid = __httpNew(true);
+    var st = clientState[pid] = { kind: 'client', sock: sock, req: this, res: null, pid: pid };
+    sock.on('connect', function () {
+      var hasHost = self.hasHeader('host');
+      if (!hasHost) self.setHeader('Host', self.host + (self.port === 80 ? '' : ':' + self.port));
+      if (body.length && !self.hasHeader('content-length')) self.setHeader('Content-Length', body.length);
+      if (!self.hasHeader('connection')) self.setHeader('Connection', 'close');
+      var head = self.method + ' ' + self.path + ' HTTP/1.1\r\n' + self._headBlock().join('\r\n') + '\r\n\r\n';
+      sock.write(head);
+      if (body.length) sock.write(body);
+    });
+    sock.on('data', function (d) { __httpFeed(pid, d); });
+    sock.on('end', function () { __httpFeed(pid, Buffer.alloc(0)); });
+    sock.on('close', function () { if (clientState[pid]) { delete clientState[pid]; __httpFree(pid); } });
+    sock.on('error', function (e) { self.emit('error', e); });
+  };
+
+  function parseTarget(input, options) {
+    var opts;
+    if (typeof input === 'string' || (input && typeof input.href === 'string')) {
+      var u = new URL(String(input.href || input));
+      opts = { protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), path: u.pathname + u.search };
+      if (typeof options === 'object' && options !== null && typeof options !== 'function') Object.assign(opts, options);
+    } else {
+      opts = Object.assign({}, input);
+    }
+    if (typeof options === 'function' || options === undefined) options = null;
+    return opts;
+  }
+  function request(input, options, cb) {
+    if (typeof options === 'function') { cb = options; options = undefined; }
+    var opts = parseTarget(input, options);
+    if (opts.protocol && opts.protocol !== 'http:') {
+      var e = new Error('Protocol "' + opts.protocol + '" not supported by nfcast-node'); e.code = 'ERR_INVALID_PROTOCOL'; throw e;
+    }
+    return new ClientRequest(opts, cb);
+  }
+  function get(input, options, cb) {
+    var req = request(input, options, cb);
+    req.end();
+    return req;
+  }
+  function Agent(opts) { EE.call(this); this.options = opts || {}; this.maxSockets = Infinity; this.keepAlive = false; }
+  Agent.prototype = Object.create(EE.prototype);
+  Agent.prototype.constructor = Agent;
+  Agent.prototype.destroy = function () {};
+
+  var http = {
+    STATUS_CODES: STATUS_CODES, METHODS: METHODS,
+    Server: Server_http, IncomingMessage: IncomingMessage, ServerResponse: ServerResponse,
+    OutgoingMessage: OutgoingMessage, ClientRequest: ClientRequest, Agent: Agent,
+    globalAgent: new Agent(),
+    createServer: function (opts, handler) { return new Server_http(opts, handler); },
+    request: request, get: get,
+    validateHeaderName: function (n) { if (!/^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/.test(String(n))) { var e = new TypeError('Header name must be a valid HTTP token ["' + n + '"]'); e.code = 'ERR_INVALID_HTTP_TOKEN'; throw e; } },
+    maxHeaderSize: 16384
+  };
+  __builtinModules.http = http;
+
+  // https: the client and server need TLS, which is not linked
+  __builtinModules.https = {
+    Agent: Agent, globalAgent: http.globalAgent,
+    request: function () { return notSupported('https.request')(); },
+    get: function () { return notSupported('https.get')(); },
+    createServer: function () { return notSupported('https.createServer')(); }
+  };
+})();
+
+// ---- querystring and http2 (http2 is only its constants table: no HTTP/2 transport is linked) ----
+var H2_CONSTANTS = {"HTTP2_HEADER_ACCEPT":"accept","HTTP2_HEADER_ACCEPT_CHARSET":"accept-charset","HTTP2_HEADER_ACCEPT_ENCODING":"accept-encoding","HTTP2_HEADER_ACCEPT_LANGUAGE":"accept-language","HTTP2_HEADER_ACCEPT_RANGES":"accept-ranges","HTTP2_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS":"access-control-allow-credentials","HTTP2_HEADER_ACCESS_CONTROL_ALLOW_HEADERS":"access-control-allow-headers","HTTP2_HEADER_ACCESS_CONTROL_ALLOW_METHODS":"access-control-allow-methods","HTTP2_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN":"access-control-allow-origin","HTTP2_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS":"access-control-expose-headers","HTTP2_HEADER_ACCESS_CONTROL_MAX_AGE":"access-control-max-age","HTTP2_HEADER_ACCESS_CONTROL_REQUEST_HEADERS":"access-control-request-headers","HTTP2_HEADER_ACCESS_CONTROL_REQUEST_METHOD":"access-control-request-method","HTTP2_HEADER_AGE":"age","HTTP2_HEADER_ALLOW":"allow","HTTP2_HEADER_ALT_SVC":"alt-svc","HTTP2_HEADER_AUTHORITY":":authority","HTTP2_HEADER_AUTHORIZATION":"authorization","HTTP2_HEADER_CACHE_CONTROL":"cache-control","HTTP2_HEADER_CONNECTION":"connection","HTTP2_HEADER_CONTENT_DISPOSITION":"content-disposition","HTTP2_HEADER_CONTENT_ENCODING":"content-encoding","HTTP2_HEADER_CONTENT_LANGUAGE":"content-language","HTTP2_HEADER_CONTENT_LENGTH":"content-length","HTTP2_HEADER_CONTENT_LOCATION":"content-location","HTTP2_HEADER_CONTENT_MD5":"content-md5","HTTP2_HEADER_CONTENT_RANGE":"content-range","HTTP2_HEADER_CONTENT_SECURITY_POLICY":"content-security-policy","HTTP2_HEADER_CONTENT_TYPE":"content-type","HTTP2_HEADER_COOKIE":"cookie","HTTP2_HEADER_DATE":"date","HTTP2_HEADER_DNT":"dnt","HTTP2_HEADER_EARLY_DATA":"early-data","HTTP2_HEADER_ETAG":"etag","HTTP2_HEADER_EXPECT":"expect","HTTP2_HEADER_EXPECT_CT":"expect-ct","HTTP2_HEADER_EXPIRES":"expires","HTTP2_HEADER_FORWARDED":"forwarded","HTTP2_HEADER_FROM":"from","HTTP2_HEADER_HOST":"host","HTTP2_HEADER_HTTP2_SETTINGS":"http2-settings","HTTP2_HEADER_IF_MATCH":"if-match","HTTP2_HEADER_IF_MODIFIED_SINCE":"if-modified-since","HTTP2_HEADER_IF_NONE_MATCH":"if-none-match","HTTP2_HEADER_IF_RANGE":"if-range","HTTP2_HEADER_IF_UNMODIFIED_SINCE":"if-unmodified-since","HTTP2_HEADER_KEEP_ALIVE":"keep-alive","HTTP2_HEADER_LAST_MODIFIED":"last-modified","HTTP2_HEADER_LINK":"link","HTTP2_HEADER_LOCATION":"location","HTTP2_HEADER_MAX_FORWARDS":"max-forwards","HTTP2_HEADER_METHOD":":method","HTTP2_HEADER_ORIGIN":"origin","HTTP2_HEADER_PATH":":path","HTTP2_HEADER_PREFER":"prefer","HTTP2_HEADER_PRIORITY":"priority","HTTP2_HEADER_PROTOCOL":":protocol","HTTP2_HEADER_PROXY_AUTHENTICATE":"proxy-authenticate","HTTP2_HEADER_PROXY_AUTHORIZATION":"proxy-authorization","HTTP2_HEADER_PROXY_CONNECTION":"proxy-connection","HTTP2_HEADER_PURPOSE":"purpose","HTTP2_HEADER_RANGE":"range","HTTP2_HEADER_REFERER":"referer","HTTP2_HEADER_REFRESH":"refresh","HTTP2_HEADER_RETRY_AFTER":"retry-after","HTTP2_HEADER_SCHEME":":scheme","HTTP2_HEADER_SERVER":"server","HTTP2_HEADER_SET_COOKIE":"set-cookie","HTTP2_HEADER_STATUS":":status","HTTP2_HEADER_STRICT_TRANSPORT_SECURITY":"strict-transport-security","HTTP2_HEADER_TE":"te","HTTP2_HEADER_TIMING_ALLOW_ORIGIN":"timing-allow-origin","HTTP2_HEADER_TK":"tk","HTTP2_HEADER_TRAILER":"trailer","HTTP2_HEADER_TRANSFER_ENCODING":"transfer-encoding","HTTP2_HEADER_UPGRADE":"upgrade","HTTP2_HEADER_UPGRADE_INSECURE_REQUESTS":"upgrade-insecure-requests","HTTP2_HEADER_USER_AGENT":"user-agent","HTTP2_HEADER_VARY":"vary","HTTP2_HEADER_VIA":"via","HTTP2_HEADER_WARNING":"warning","HTTP2_HEADER_WWW_AUTHENTICATE":"www-authenticate","HTTP2_HEADER_X_CONTENT_TYPE_OPTIONS":"x-content-type-options","HTTP2_HEADER_X_FORWARDED_FOR":"x-forwarded-for","HTTP2_HEADER_X_FRAME_OPTIONS":"x-frame-options","HTTP2_HEADER_X_XSS_PROTECTION":"x-xss-protection","HTTP_STATUS_ACCEPTED":202,"HTTP_STATUS_ALREADY_REPORTED":208,"HTTP_STATUS_BAD_GATEWAY":502,"HTTP_STATUS_BAD_REQUEST":400,"HTTP_STATUS_BANDWIDTH_LIMIT_EXCEEDED":509,"HTTP_STATUS_CONFLICT":409,"HTTP_STATUS_CONTINUE":100,"HTTP_STATUS_CREATED":201,"HTTP_STATUS_EARLY_HINTS":103,"HTTP_STATUS_EXPECTATION_FAILED":417,"HTTP_STATUS_FAILED_DEPENDENCY":424,"HTTP_STATUS_FORBIDDEN":403,"HTTP_STATUS_FOUND":302,"HTTP_STATUS_GATEWAY_TIMEOUT":504,"HTTP_STATUS_GONE":410,"HTTP_STATUS_HTTP_VERSION_NOT_SUPPORTED":505,"HTTP_STATUS_IM_USED":226,"HTTP_STATUS_INSUFFICIENT_STORAGE":507,"HTTP_STATUS_INTERNAL_SERVER_ERROR":500,"HTTP_STATUS_LENGTH_REQUIRED":411,"HTTP_STATUS_LOCKED":423,"HTTP_STATUS_LOOP_DETECTED":508,"HTTP_STATUS_METHOD_NOT_ALLOWED":405,"HTTP_STATUS_MISDIRECTED_REQUEST":421,"HTTP_STATUS_MOVED_PERMANENTLY":301,"HTTP_STATUS_MULTIPLE_CHOICES":300,"HTTP_STATUS_MULTI_STATUS":207,"HTTP_STATUS_NETWORK_AUTHENTICATION_REQUIRED":511,"HTTP_STATUS_NON_AUTHORITATIVE_INFORMATION":203,"HTTP_STATUS_NOT_ACCEPTABLE":406,"HTTP_STATUS_NOT_EXTENDED":510,"HTTP_STATUS_NOT_FOUND":404,"HTTP_STATUS_NOT_IMPLEMENTED":501,"HTTP_STATUS_NOT_MODIFIED":304,"HTTP_STATUS_NO_CONTENT":204,"HTTP_STATUS_OK":200,"HTTP_STATUS_PARTIAL_CONTENT":206,"HTTP_STATUS_PAYLOAD_TOO_LARGE":413,"HTTP_STATUS_PAYMENT_REQUIRED":402,"HTTP_STATUS_PERMANENT_REDIRECT":308,"HTTP_STATUS_PRECONDITION_FAILED":412,"HTTP_STATUS_PRECONDITION_REQUIRED":428,"HTTP_STATUS_PROCESSING":102,"HTTP_STATUS_PROXY_AUTHENTICATION_REQUIRED":407,"HTTP_STATUS_RANGE_NOT_SATISFIABLE":416,"HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE":431,"HTTP_STATUS_REQUEST_TIMEOUT":408,"HTTP_STATUS_RESET_CONTENT":205,"HTTP_STATUS_SEE_OTHER":303,"HTTP_STATUS_SERVICE_UNAVAILABLE":503,"HTTP_STATUS_SWITCHING_PROTOCOLS":101,"HTTP_STATUS_TEAPOT":418,"HTTP_STATUS_TEMPORARY_REDIRECT":307,"HTTP_STATUS_TOO_EARLY":425,"HTTP_STATUS_TOO_MANY_REQUESTS":429,"HTTP_STATUS_UNAUTHORIZED":401,"HTTP_STATUS_UNAVAILABLE_FOR_LEGAL_REASONS":451,"HTTP_STATUS_UNPROCESSABLE_ENTITY":422,"HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE":415,"HTTP_STATUS_UPGRADE_REQUIRED":426,"HTTP_STATUS_URI_TOO_LONG":414,"HTTP_STATUS_USE_PROXY":305,"HTTP_STATUS_VARIANT_ALSO_NEGOTIATES":506};
+
+(function () {
+  function escape(str) { return encodeURIComponent(str); }
+  function unescape(s) {
+    return String(s).replace(/(%[0-9a-fA-F]{2})+/g, function (m) { try { return decodeURIComponent(m); } catch (e) { return m; } });
+  }
+  function stringifyPrim(v) {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' && isFinite(v)) return '' + v;
+    if (typeof v === 'bigint') return '' + v;
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return '';
+  }
+  function stringify(obj, sep, eq, options) {
+    sep = sep || '&'; eq = eq || '=';
+    var enc = (options && typeof options.encodeURIComponent === 'function') ? options.encodeURIComponent : escape;
+    if (obj === null || typeof obj !== 'object') return '';
+    var parts = [];
+    Object.keys(obj).forEach(function (k) {
+      var v = obj[k], ks = enc(stringifyPrim(k)) + eq;
+      if (Array.isArray(v)) {
+        v.forEach(function (x) { parts.push(ks + enc(stringifyPrim(x))); });
+      } else {
+        parts.push(ks + enc(stringifyPrim(v)));
+      }
+    });
+    return parts.join(sep);
+  }
+  function parse(qs, sep, eq, options) {
+    sep = sep || '&'; eq = eq || '=';
+    var maxKeys = (options && typeof options.maxKeys === 'number') ? options.maxKeys : 1000;
+    var dec = (options && typeof options.decodeURIComponent === 'function') ? options.decodeURIComponent : unescape;
+    var obj = Object.create(null);
+    if (typeof qs !== 'string' || qs.length === 0) return obj;
+    var pieces = qs.split(sep);
+    if (maxKeys > 0 && pieces.length > maxKeys) pieces = pieces.slice(0, maxKeys);
+    pieces.forEach(function (p) {
+      if (p.length === 0) return;
+      var i = p.indexOf(eq), k, v;
+      if (i >= 0) { k = p.slice(0, i); v = p.slice(i + eq.length); } else { k = p; v = ''; }
+      k = dec(k.replace(/\+/g, ' ')); v = dec(v.replace(/\+/g, ' '));
+      if (k in obj) {
+        if (Array.isArray(obj[k])) obj[k].push(v); else obj[k] = [obj[k], v];
+      } else {
+        obj[k] = v;
+      }
+    });
+    return obj;
+  }
+  __builtinModules.querystring = {
+    parse: parse, stringify: stringify, decode: parse, encode: stringify,
+    escape: escape, unescape: unescape
+  };
+  var H2_CONSTANTS_HOLDER = 0;
+  __builtinModules.http2 = {
+    constants: H2_CONSTANTS,
+    connect: function () { var e = new Error('http2.connect is not supported by nfcast-node (no HTTP/2 transport)'); e.code = 'ERR_NOT_SUPPORTED'; throw e; },
+    createServer: function () { var e = new Error('http2.createServer is not supported by nfcast-node'); e.code = 'ERR_NOT_SUPPORTED'; throw e; },
+    createSecureServer: function () { var e = new Error('http2.createSecureServer is not supported by nfcast-node'); e.code = 'ERR_NOT_SUPPORTED'; throw e; }
+  };
+})();
+
+// ---- v8: getHeapStatistics only (the spike has no V8 heap to report; the limit is a fixed 4 GiB) ----
+(function () {
+  __builtinModules.v8 = {
+    getHeapStatistics: function () {
+      return {
+        total_heap_size: 0, total_heap_size_executable: 0, total_physical_size: 0,
+        total_available_size: 4294967296, used_heap_size: 0, heap_size_limit: 4294967296,
+        malloced_memory: 0, peak_malloced_memory: 0, does_zap_garbage: 0,
+        number_of_native_contexts: 1, number_of_detached_contexts: 0,
+        total_global_handles_size: 0, used_global_handles_size: 0, external_memory: 0
+      };
+    },
+    setFlagsFromString: function () {}
   };
 })();
