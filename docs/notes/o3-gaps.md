@@ -1,0 +1,111 @@
+# -O3 gaps: what GCC/Clang -O3 does that nfcxx does not
+
+Audit of the driver's `-O*` handling and of the passes behind it, against GCC and Clang `-O3`.
+Written 2026-07-08 from the code as it stands; later work supersedes statements here.
+
+## The headline
+
+`-O3` was largely ignored. The argument loop dropped every `-O*` into `files` (it had no case for
+it), and both gcc-backend C compiles hard-coded `-O2`:
+
+- `scripts/nfcxx-eccp-plan.rb` — the EDG one-step call's `--c_to_obj_option -O2`
+- `scripts/nfcxx-body.rb` — the `c_inputs` gcc call's `-O2`
+
+So `--backend=gcc -O3` compiled the generated C at `-O2`, and Path B did not read the level at all.
+
+## Done: -O* reaches the gcc backend
+
+- `scripts/nfcxx-loop.rb`: `-O` (as `-O1`), `-O0/-O1/-O2/-O3/-O4/-Os/-Og` set the new `optlvl`
+  scalar, last wins, default `-O2`. `-Ofast` and unknown `-O*` are refused (exit 2), as
+  `scripts/driver-loop.rb` already did. The word stays in `files`, as the bash loop left it, so the
+  loop's golden state is unchanged; the eccp call passes `optlvl` as `--c_to_obj_option` beside
+  the trailing `-O*` word in `files`, as the bash oracle did (CI-proven: dropping it diverged
+  from the `driver-argloop` golden).
+- `scripts/nfcxx-eccp-plan.rb`: the `--c_to_obj_option` takes the `optlvl` group (`-O2` when the
+  group is absent, as before).
+- `scripts/nfcxx-body.rb` `c_inputs` and `scripts/nfcxx-gcc-plan.rb` (the refusal/planning
+  twin, both sites): `-O2` replaced by the recorded level.
+- Covered by `tests/nfcxx-optlvl/run.sh` (planner honouring/defaulting, loop recording and
+  refusals) and by `tests/nfcxx/loop-state.sh` still passing at its baseline.
+
+`-Os`/`-Og` on the gcc backend now mean what GCC means by them, for the generated C. The
+freestanding planner (`scripts/nfcxx-freestanding.rb`) now records `optlvl` the same way and
+uses it for its gcc C compile and its `pb_flags`.
+
+## Done: Path B -O levels
+
+See section 1 below: `scripts/pathb-cc.rb` maps `-O*` onto the IR passes, the inliner caps,
+`--optsize` and vectorizing, and the driver threads `optlvl` into `pb_flags` (and the
+`scripts/nfcxx-pathb.rb` twin) when it is not `-O2`. Covered by `tests/pathb-optlvl/run.sh`.
+
+## Still missing, by ROI
+
+### 1. Path B -O levels (done, as plumbing over the existing switches)
+
+`scripts/pathb-cc.rb` now maps `-O*` (last wins; the driver threads `optlvl` into `pb_flags`
+only when it is not the `-O2` default): `-O0` keeps inline only (no `hoist-pure`, no vectorizing;
+dropping inlining breaks `thread_local` in a new thread — `tests/cxx-driver` — and dropping
+`--strip-leaf-eh` keeps `__gxx_personality_v0` in `-fno-exceptions` units — `tests/driver-vec-loops`),
+`-Og`
+keeps inline only with tight caps and no vectorizing, `-O1` runs `inline,hoist-pure` with
+tighter inliner caps, `-O3`/`-O4` widen the inliner caps, `-Os`/`-Oz` set `--optsize` with
+tighter caps. An explicit `--ir-opt=` or `--vectorize`/`--no-vectorize` wins over the level, in
+either order; `-Ofast` and unknown `-O*` are refused. This is still plumbing, not passes:
+`tools/pathb-cg` has no `-O0` codegen mode (its local passes always run), and the levels do not
+yet change vectorization aggressiveness beyond on/off. `tests/pathb-optlvl/run.sh` covers it.
+
+### 2. No general unrolling
+
+`opt.cpp` unrolls only small pointer-end loops, by a factor of 4 by default (`--unroll=N`, a power
+of two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps `-funroll=N`/`-fno-unroll-loops`
+and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). No peeling, loop rotation, runtime
+trip-count peeling, software pipelining, loop distribution/interchange/tiling, or prefetching
+beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot loops by default.
+
+### 3. No PRE or cross-block code motion
+
+The e-graph pass resets memory state per block (`docs/notes/pathb-egraph-ssa-status.md:18`);
+there is no partial redundancy elimination or GVN-PRE, and no cross-block load/store forwarding
+beyond `opt.cpp`'s local forms. `docs/notes/pathb-rejected-optimizations.md` measured straight-line
+dead-store elimination at 0.1% and rejected it; the path-sensitive version is still open.
+
+### 4. IPA is partial LTO only
+
+`-flto` merges units and re-inlines (`docs/notes/pathb-lto.md`), with some const-param propagation
+and devirtualization. Missing vs GCC/Clang `-O3`+LTO: constant propagation across functions in
+general, hot/constant-argument cloning, whole-program devirtualization beyond LTO, function
+merging (ICF), cross-TU inlining without `-flto`.
+
+### 5. No PGO
+
+`-fprofile-*`/`-fcoverage` are refused (`scripts/driver-loop.rb:126`); `docs/notes/profile-format.md`
+says PGO is not implemented. `--profile`/`--profile-ir` only count. No profile-guided layout,
+branch weighting, or hot/cold splitting.
+
+### 6. Vectorizer gaps
+
+AVX2 32-byte vectors only — no AVX-512 64-byte vectors, no gathers/scatters for computed indices
+(`docs/notes/pathb-cg.md`), no FMA outside loops, no arm64 vectorizer at all. Many loops stay
+scalar (calls, second exits, alias uncertainty, 64-bit mul/shift, conditional stores under SSE2).
+
+### 7. No instruction scheduling
+
+No target/latency-aware scheduling or macro-op fusion; `-fschedule-*` is silently accepted as a
+no-op (`scripts/pathb-options.rb:OK`). The e-graph cost model ignores latency and register
+pressure (`docs/notes/pathb-egraph.md:308-317`).
+
+### 8. Smaller items
+
+- Multiply-by-constant → shift: the e-graph has no wrapping shift
+  (`docs/notes/pathb-egraph-ssa-status.md:20`).
+- Weak constant propagation / SCCP with greedy per-class extraction.
+- No tail duplication / block reordering beyond local forms.
+- `-flto` thin LTO is partial; `-fprofile-generate`/`-fprofile-use` refused (above).
+
+## Bottom line
+
+On the gcc backend, `-O3` now reaches GCC/Clang as given (with `-fwrapv -fno-strict-aliasing`,
+which the generated C needs). On Path B, expect roughly a QBE-like `-O2` with a good but limited
+vectorizer: the missing `-O3`-class items are Path B levels, general unrolling, PRE/cross-block
+memory optimization, IPA specialization, PGO, AVX-512/gathers, FMA outside loops, arm64
+vectorization, and instruction scheduling.

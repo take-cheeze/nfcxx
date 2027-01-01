@@ -317,7 +317,7 @@ end
 def parse(argv)
   o = { emit_c: false, emit_hip: false, fs: false, target: nil, gnu: nil, dialect: nil, backend: nil, std: "--c++23",
         cflags: [], user_inc: [], srcs: [], cu: [], cfiles: [], diag: [], compile_only: false, preprocess: false,
-        ppflags: [], xlang: "", stdin: false, out: "a.out", outset: false, sysdirs: [], preinc: [], isa: [] }
+        ppflags: [], xlang: "", stdin: false, out: "a.out", outset: false, sysdirs: [], preinc: [], isa: [], optlvl: "-O2" }
   i = 0
   while i < argv.size
     a = argv[i]
@@ -366,6 +366,8 @@ def parse(argv)
       o[:user_inc] << a[2..]
     when /\A-[DU]./ then o[:cflags] << a
     when "-Wno-narrowing" then o[:diag] << "--diag_warning=narrowing_conversion"
+    when "-O", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz" then o[:optlvl] = a == "-O" ? "-O1" : a # last wins
+    when /\A-O/ then raise Unported, "option #{a}: only -O, -O0, -O1, -O2, -O3, -O4, -Os, -Og, -Oz"
     when "-fexceptions", "-fwrapv", "-fno-strict-aliasing", "-pipe", "-w", "-fvisibility-inlines-hidden" then nil
     when /\A-W/, /\A-fvisibility=/ then nil
     when /\A-/ then raise Unported, "option #{a}"
@@ -426,6 +428,7 @@ end
 # then the freestanding front end's (--freestanding --eh-runtime --gnu-version, -I lib), or the hosted --gnu-version
 def pb_flags(o, dialect, gnu)
   pb = o[:diag].dup
+  pb << o[:optlvl] unless o[:optlvl] == "-O2" # pathb-cc.rb's -O level; only when not the default
   pb << "--dialect=clang" if dialect == "clang" && !o[:dialect].nil?
   if o[:fs]
     pb += ["--freestanding", "--eh-runtime", "--gnu-version=#{gnu}", "-I#{ROOT}/lib"]
@@ -451,7 +454,7 @@ def build_plan(o, facts, env, dialect, gnu, backend)
     if backend == "pathb"
       lines += run_lines(env, "#{ROOT}/scripts/pathb-cc.rb", pb + ["-std=c11"] + o[:cflags] + [f, "-o", obj])
     else
-      lines += run_lines(env, "gcc", ["-c", "-O2", "-fwrapv", "-fno-strict-aliasing"] + o[:cflags] + [f, "-o", obj])
+      lines += run_lines(env, "gcc", ["-c", o[:optlvl], "-fwrapv", "-fno-strict-aliasing"] + o[:cflags] + [f, "-o", obj])
     end
     cobjs << obj
   end

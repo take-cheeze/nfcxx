@@ -575,6 +575,7 @@ class Plan
     @isa_opts = []
     @diag_opts = []
     @dialect_asked = false
+    @optlvl = "-O2" # the C compile level (docs/notes/o3-gaps.md); -O* sets it, last wins
     # the environment first, as the bash sets its defaults (the arguments after it override them): NFCXX_DIALECT (a
     # non-empty value is asked for) and NFCXX_LD
     env_dialect = facts.env_value("NFCXX_DIALECT")
@@ -649,6 +650,8 @@ class Plan
       elsif a == "-shared" then @shared = true; @pic = true
       elsif a == "-fPIC" || a == "-fpic" then @pic = true
       elsif a == "-rdynamic" then @rdynamic = true
+      elsif a == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og -Oz].include?(a) then @optlvl = a == "-O" ? "-O1" : a
+      elsif a.start_with?("-O") then raise NfcxxExit.new("nfcxx: #{a} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og, -Oz)", 2)
       elsif a == "-c" then @compile_only = true; @files << "-c"
       elsif a == "-o" then @out = nxt; @outset = true; i += 1
       elsif a.start_with?("-std=c++") then @std = "--c++#{a[8..]}"
@@ -812,7 +815,7 @@ class Plan
     emit("ENV", "EDG_CPFE_DEFAULT_OPTIONS=#{cpfe.join(" ")} ") if cpfe && !cpfe.empty?
     emit("CD", ECCP_DIR) if @moves
     emit("RUN", ECCP, *PathbOptions.edg_std(@std), "--#{@dialect}", "--wdir", "/", *PathbOptions.strict_ansi(@std, host_darwin?), *inst_opts, *@diag_opts, *userinc, *sys_inc, *hosted_libs,
-         "--c_to_obj_option", "-O2", "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
+         "--c_to_obj_option", @optlvl, "--c_to_obj_option", "-fwrapv", "--c_to_obj_option", "-fno-strict-aliasing",
          *keep_static, *eh_unwind, "--c_to_obj_option", "-fgnu89-inline", *picopts, *cobjs, *pre_opts, *eflist,
          *shim, *vlart, *rtlib, "-o", ecp_arg(out))
     emit("RUN", RUBY_PROG, NLINK, "records-rm", "--", *link_files)
@@ -981,7 +984,7 @@ class Plan
 
     @cfiles.each_with_index do |c, n|
       o = "#{TMP}/#{n}.o"
-      emit("RUN", "gcc", "-c", "-O2", "-fwrapv", "-fno-strict-aliasing", *asan_c, *cflags_pic, *PathbOptions.c_options(@diag_opts), *@cflags, c, "-o", o)
+      emit("RUN", "gcc", "-c", @optlvl, "-fwrapv", "-fno-strict-aliasing", *asan_c, *cflags_pic, *PathbOptions.c_options(@diag_opts), *@cflags, c, "-o", o)
       cobjs << o
     end
     if @compile_only && @ncpp == 0

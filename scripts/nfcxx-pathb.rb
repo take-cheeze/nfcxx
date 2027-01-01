@@ -295,6 +295,7 @@ class Plan
     @diag = []     # EDG diagnostic options (-Wno-narrowing)
     @ncpp = 0
     @nobj = 0
+    @optlvl = "-O2" # the -O level (pathb-cc.rb maps it onto the IR passes and vectorizing); -O* sets it, last wins
     @stdin_src = false
     @compile_only = false
     @outset = false
@@ -454,6 +455,10 @@ class Plan
       elsif x == "-shared"
         @shared = true
         @pic = true
+      elsif x == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og -Oz].include?(x)
+        @optlvl = x == "-O" ? "-O1" : x
+      elsif x.start_with?("-O")
+        refuse("nfcxx: #{x} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og, -Oz)")
       elsif x == "-c"
         @compile_only = true
         @files << x
@@ -662,6 +667,7 @@ class Plan
     f << "--profile-ir=#{@profile_ir}" if @profile_ir
     f << "--pic" if @pic
     f << "-g" if @dbg_g && !%w[-g0 -ggdb0].include?(@dbg_g) # -g (the last, unless -g0): the line table
+    f << @optlvl unless @optlvl == "-O2" # pathb-cc.rb's -O level; only when not the default
     f << @vec_pb if @vec_pb
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@section_opts)

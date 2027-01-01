@@ -181,7 +181,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--target=rv32", "--target=rv32i", "--target=rv32f", "--target=rv32d", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--math=lib", "--math=noerrno", "--optsize", "-Os", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--math=lib", "--math=noerrno", "--optsize", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -535,6 +535,7 @@ safe_on = ENV["NFCXX_SAFE_POINTERS"] == "1" ? 1 : 0
 asan_on = ENV["NFCXX_PATHB_ASAN"] == "1" ? 1 : 0
 prof_on = 0   # --profile
 passes = "inline,hoist-pure"   # the default; --ir-opt=LIST changes it (--ir-opt=inline turns hoist-pure off, --ir-opt=none the passes)
+optlvl = "-O2"   # -O* (last wins): -O0/-Og keep inline only and take vectorizing off, -O0/-O1/-Og/-Os/-Oz take unrolling off, -O3/-O4 widen the inliner, -Os/-Oz size; --ir-opt=, --vectorize and -funroll= win over it
 ir_opt_max = ENV["NFCXX_IR_OPT_MAX"].to_s.empty? ? "268435456" : ENV["NFCXX_IR_OPT_MAX"]
 passes_given = 0
 pic = []
@@ -548,8 +549,11 @@ nofp = 0
 nounwind = 0
 nosib = 0
 optsize = 0
+unroll = nil   # -funroll=N / -fno-unroll-loops: pathb-cg --unroll=N / --no-unroll; nil is the default 4x
+unroll_given = 0
 guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
+vectorize_given = 0
 fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
 dsections = 0
 nullfaults = ENV["NFCXX_NULL_FAULTS"] == "0" ? 0 : nil   # --no-null-faults: every null check is a test
@@ -641,8 +645,27 @@ while !args.empty?
   when "--no-unwind" then nounwind = 1
   when "--no-sibling-calls" then nosib = 1   # -fno-optimize-sibling-calls
   when "--optsize", "-Os", "-Oz" then optsize = 1
-  when "--vectorize" then vectorize = 1
-  when "--no-vectorize" then vectorize = 0
+  when "-O", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz"
+    optlvl = x == "-O" ? "-O1" : x
+    optsize = 1 if %w[-Os -Oz].include?(optlvl)
+    unless passes_given == 1
+      passes = case optlvl
+               when "-O0" then "inline" # no hoist-pure and no vectorizing; inlining is load-bearing (without it, thread_local in a new thread breaks, cxx-driver)
+               when "-Og" then "inline" # inline only, with the tight caps below, no vectorizing
+               else "inline,hoist-pure"
+               end
+    end
+    vectorize = 0 if %w[-O0 -Og].include?(optlvl) && vectorize_given != 1
+    unroll = 0 if %w[-O0 -O1 -Og -Os -Oz].include?(optlvl) && unroll_given != 1  # unrolling is an -O2+ thing; an explicit -funroll= wins
+  when "-funroll-loops" then unroll = 4; unroll_given = 1
+  when "-fno-unroll-loops" then unroll = 0; unroll_given = 1
+  when /\A-funroll=(\d+)\z/ then
+    n = Regexp.last_match(1).to_i
+    die("pathb-cc: -funroll=#{n}: a power of two 1..16") unless n >= 1 && n <= 16 && (n & (n - 1)).zero?
+    unroll = n == 1 ? 0 : n; unroll_given = 1
+  when /\A-O/ then die("pathb-cc: #{x}: only -O, -O0, -O1, -O2, -O3, -O4, -Os, -Og, -Oz")
+  when "--vectorize" then vectorize = 1; vectorize_given = 1
+  when "--no-vectorize" then vectorize = 0; vectorize_given = 1
   when "--vectorize-assoc" then assoc = 1
   when "--null-faults" then nullfaults = nil   # the default where the target has them
   when "--no-null-faults" then nullfaults = 0
@@ -1060,6 +1083,7 @@ elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].
       irpasses << "--#{p}"
       irpasses = ["--prune-unused", "--strip-leaf-eh", *irpasses] if p == "inline"
     end
+
     # the inlined bodies bracket their slots with scope facts (the SSA emitter shares the slots), unless the checks keep every slot
     irpasses << "--scope-facts" if emitter == "ssa" && asan_on == 0 && safe_on == 0 && passes.include?("inline")
     # A caller over this many IR nodes takes in no more copies (pathb-ir-opt --max-caller): on Lean's generated C one function
@@ -1073,6 +1097,16 @@ elsif !passes.empty? && passes != "none" && passes != "off" && (ENV["PATHB_IR"].
     # merged module, whose cross-unit calls are what it is made for. NFCXX_INLINE_PLAIN_GROWTH=0: one budget for all.
     if passes.include?("inline") && !LTO[:ir]
       irpasses << "--max-plain-growth=#{ENV.fetch("NFCXX_INLINE_PLAIN_GROWTH", "1.2")}"
+    end
+    # the -O level's inliner caps (pathb-ir-opt --max-callee/--max-growth), unless --ir-opt= set the passes; the csky caps below come later and win
+    if passes_given != 1 && passes.include?("inline")
+      irpasses.concat(case optlvl
+                      when "-Og" then ["--max-callee=40", "--max-growth=1.0"]
+                      when "-O1" then ["--max-callee=80", "--max-growth=1.2"]
+                      when "-O3", "-O4" then ["--max-callee=300", "--max-growth=3.0"]
+                      when "-Os", "-Oz" then ["--max-callee=80", "--max-growth=1.0"]
+                      else []
+                      end)
     end
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
     irpasses << thin_drop if thin_drop
@@ -1145,6 +1179,9 @@ ldopt << "--no-unwind" if nounwind != 0
 # (QBE makes tail calls on amd64_sysv only: elsewhere, and in the mruby emitter's debug route, there is nothing to turn off)
 ldopt << "--no-sibling-calls" if nosib != 0 && emitter == "ssa"
 ldopt << "--optsize" if optsize != 0 && emitter == "ssa"
+if !unroll.nil? && emitter == "ssa"
+  ldopt << (unroll == 0 ? "--no-unroll" : "--unroll=#{unroll}")
+end
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
 if vectorize.nil?
@@ -1212,6 +1249,8 @@ if il_only
   ldopt.delete("--stack-protector=#{guard}")
   ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
   ldopt.delete("--data-sections")
+  ldopt.delete("--no-unroll")
+  ldopt.reject! { |f| f.start_with?("--unroll=") }
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
 ssa_args = ["-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]

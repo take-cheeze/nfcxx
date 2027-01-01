@@ -84,6 +84,8 @@ void usage(FILE *f) {
         "  -R           with -V: say which loops are vectorized, and why the others are not\n"
         "  -M           fmin, fmax and sqrt are the C library's; -Me: and nothing reads errno\n"
         "  -z           optimize for code size\n"
+        "  --unroll=N   the scalar pointer-end unroll, a power of two 2..16 (default: 4)\n"
+        "  --no-unroll  no scalar unroll\n"
         "  -f           each function in a section of its own (ELF)\n"
         "  -B           no endbr64 at the start of a function\n"
         "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
@@ -293,7 +295,15 @@ int main(int argc, char **argv) {
     } else if (a.compare(0, 2, "-j") == 0 && value(v)) {
       threads = atoi(v.c_str());
       if (threads < 1) return fprintf(stderr, "pathb-cg: invalid thread count '%s'\n", v.c_str()), 1;
-    } else if (a == "-h") return usage(stdout), 0;
+    } else if (a.compare(0, 9, "--unroll=") == 0) {
+      const char *v = a.c_str() + 9;
+      char *end = nullptr;
+      long n = strtol(v, &end, 10);
+      if (*end != '\0' || n < 2 || n > 16 || (n & (n - 1)) != 0)
+        return fprintf(stderr, "pathb-cg: --unroll needs a power of two 2..16\n"), 1;
+      m.opt.unroll = (int)n;
+    } else if (a == "--no-unroll") m.opt.unroll = 0;
+    else if (a == "-h") return usage(stdout), 0;
     else if (a == "-U") m.opt.unwind = false;
     else if (a == "-p") m.opt.pic = true;
     else if (a == "-V") m.opt.vec = true;

@@ -9,6 +9,7 @@ covers say so.
 
 | Note | One line |
 | --- | --- |
+| [o3-gaps.md](notes/o3-gaps.md) | `-O*` against GCC/Clang `-O3`: the level now reaches the gcc backend (`-O`, `-O0`–`-O3`, `-Os`, `-Og`; `-Ofast` refused) and Path B still has no levels; the missing `-O3`-class passes (general unrolling, PRE, IPA, PGO, AVX-512/gathers, scheduling). `tests/nfcxx-optlvl/run.sh`. |
 | [panthera.md](notes/panthera.md) | Proposal: Ampere's open Panthera performance model as a measurement loop for an AArch64 codegen target (what it is, what nfcxx has, what is not built or measured). No test covers it. |
 | [php-pathb.md](notes/php-pathb.md) | The PHP front end (`tools/phpfe`): a PHP 8.3 subset parsed by PHP's own parser (php-ast) and lowered to Path B IR, compiled by `tools/pathb-cg` with a C runtime of PHP's values, objects and exceptions (copy-on-write arrays, PHP 8 comparison, php's float output); why not opcache's opcode dump; what is refused. `tests/phpfe/run.sh`. |
 | [pathb-lean.md](notes/pathb-lean.md) | Borrow-checked C++ and Rust functions as pure Lean definitions from Path B IR (`scripts/pathb-to-lean.rb`): returned references as backward functions, undefined behaviour and panics as failures; the subset and what is trusted. `tests/pathb-lean/run.sh`. |

@@ -44,7 +44,7 @@ class NfcxxMissing < StandardError
 end
 
 # The scalar state of the loop (the bash globals of the same names), in the order the text output prints them.
-LOOP_SCALARS = %i[std out outset emit_c emit_hip backend backend_explicit path_b ir_opt ir_opt_set eh_unwind_on eh_shim_on
+LOOP_SCALARS = %i[std out outset emit_c emit_hip backend backend_explicit path_b ir_opt ir_opt_set eh_unwind_on eh_shim_on optlvl
                   cache_dir cache_log_file keep_intermediates time_log instantiate promote_slots unroll struct_slots pathb_c
                   ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr
                   sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
@@ -80,6 +80,7 @@ class LoopState
     @ir_opt_set = 0
     @eh_unwind_on = 0
     @eh_shim_on = 1
+    @optlvl = "-O2" # the gcc backend's C compile level (nfcxx-eccp-plan.rb, body's c_inputs); -O* sets it, last wins
     @cache_dir = ""
     @cache_log_file = ""
     @keep_intermediates = 0
@@ -312,6 +313,14 @@ def run_loop(args, state, ld_available)
       state.pic = 1
     elsif a == "-fPIC" || a == "-fpic" then state.pic = 1
     elsif a == "-rdynamic" then state.rdynamic = 1
+    elsif a == "-O" || %w[-O0 -O1 -O2 -O3 -O4 -Os -Og -Oz].include?(a)
+      # the C compile level of the gcc backend (nfcxx-eccp-plan.rb, body's c_inputs) and of Path B (pathb-cc.rb, via pb_flags).
+      # It stays in files too, as the bash loop left it, beside the optlvl scalar. -Ofast changes floating-point semantics,
+      # so it is refused.
+      state.optlvl = a == "-O" ? "-O1" : a
+      state.files << a # as the bash loop left it
+    elsif starts_with?(a, "-O")
+      raise NfcxxExit.new("nfcxx: #{a} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og, -Oz)", 2)
     elsif a == "-c"
       state.compile_only = 1
       state.files << "-c"
