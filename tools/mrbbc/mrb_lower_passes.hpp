@@ -8,7 +8,8 @@ std::string attr_site_learn_ir(Ctx &c, const std::string &args);  // (mrb_lower_
 std::vector<std::string> class_base_chain(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   std::size_t j = before(insns, i);
-  while (j < insns.size() && (insns[j].op == mrb::OP_LOADNIL || insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST) &&
+  while (j < insns.size() && (insns[j].op == mrb::OP_LOADNIL || insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST ||
+                              insns[j].op == mrb::OP_OCLASS) &&  // (`< ::C`: OCLASS R[a+1], then GETMCNST)
          insns[j].args[0] == in.args[0] + 1 && in.op == mrb::OP_CLASS)
     j = before(insns, j);
   std::vector<std::string> chain;
