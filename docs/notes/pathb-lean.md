@@ -68,6 +68,15 @@ C++ is asked for checked operations (`NFCXX_IR_OVERFLOW=trap`), although nfcxx c
 wrapping. Rust arithmetic wraps, as mrustc compiles it. `progress` steps through a definition with the
 specifications of the checked operations and of division.
 
+## What the IR only approximates (Rust)
+
+The Rust IR is lowered to be checked, not run, and in places it says less than the program does: a `Vec` is one
+element, a `Box` is rewritten, a slice loses its indexes, some library calls and intrinsics are replaced by what they
+may do with references. `monomir-to-pathb.rb --abstracted` lists the functions where that happened, with the reason,
+and the translator leaves them out. It writes only functions of the program's own crate, not the checker's stand-ins
+for library ones, and uses only the layouts of the program's types, tuples, `Option` and `Result`. A Rust IR given with
+`--ir` needs that list beside it (`prog.abstracted`).
+
 ## Left out
 
 A function outside the subset is left out with the reason, and so is each function that calls it: pointers kept in
@@ -80,9 +89,13 @@ rejected or left out; a theorem says nothing about a caller outside that does.
 
 ## What is trusted
 
-The front ends (EDG, mrustc), their IR writers, the checker and the translator: none is proved. What runs is what a
+The front ends (EDG, mrustc), their IR writers, the checker and the translator: none is proved. The list of
+approximations is kept by hand, so a lowering rule added for the checker has to be added to it. What runs is what a
 back end makes of the IR, not the Lean definition. `tests/pathb-lean` compares the two on C++ calls and on what the
 Rust cases print, and holds proofs to Lean's own three axioms.
+
+mrustc folds some constant expressions wrongly (`7 % -2` of two constants, a match on `i32::MIN..=-1` of a constant),
+in its binary and so in the IR. There the definition agrees with the binary and not with rustc.
 
 The checker refuses some programs with arrays before the translator sees them: C++ indexing of an array inside a
 struct, and a call that passes an array to a function that indexes it with an unknown index.

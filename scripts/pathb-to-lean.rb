@@ -66,6 +66,12 @@ module PathbLean
   class Types
     Field = Struct.new(:name, :offset, :type)
     Layout = Struct.new(:lean, :size, :fields, :bytes)
+    # In a Rust program, the types whose layout is the program's: its own, tuples, Option and Result. The checker's
+    # IR gives a library type a model of it.
+    def own_type?(name)
+      name.match?(/\A(ZR[A-Z]*G\d+cD3bin|ZRTT|ZRG\dcE9core0_0_06(option6Option|result6Result))/)
+    end
+
     # The type of a field found by its use, not declared by the layout.
     Keyed = Struct.new(:key)
     # In a field path, an array element chosen at run time: the variable holding the checked index.
@@ -131,6 +137,7 @@ module PathbLean
       if h == "struct"
         name = PathbLean.text(node[1])
         @structs[name] or PathbLean.refuse("the struct #{name}")
+        PathbLean.refuse("the library type #{name}") if @lang == "rust" && !own_type?(name)
         use(name)
         return "S:#{name}"
       end
@@ -1628,7 +1635,8 @@ module PathbLean
   end
 
   # The Lean module for the IR of a translation unit.
-  def self.translate(ir, namespace, lang, names = {})
+  # `abstracted`: for Rust, the functions the checker's IR only approximates, name => why.
+  def self.translate(ir, namespace, lang, names = {}, abstracted = {})
     forms = PathbProof::Sexp.parse_sexps(ir)
     data = PathbProof::IRParse.parse_module(ir).layout
     types = Types.new(forms, data, lang, names)
@@ -1641,6 +1649,9 @@ module PathbLean
     own_drops = pending.any? do |fn|
       fn.name.match?(/\AZRQG\d+cD3bin.*3ops4drop4Drop0g/) || fn.obligations.any? { |o| o.last.to_s == "deep" }
     end
+    # The checker's IR has library functions with stand-in bodies, which say what they may do with references and not
+    # what they compute: only the program's own functions are translated.
+    pending.select! { |fn| fn.name.match?(/\AZR[A-Z]*G\d+cD3bin/) } if lang == "rust"
     done = {}
     why = {}
     bodies = []
@@ -1649,6 +1660,7 @@ module PathbLean
       pending.dup.each do |fn|
         used = types.used.dup
         begin
+          PathbLean.refuse("the checker's IR only approximates it: #{abstracted[fn.name]}") if abstracted[fn.name]
           PathbLean.refuse("a value dropped in a program with a Drop of its own") if own_drops && !fn.obligations.empty?
           body, info = Translator.new(fn, done, types, lang, namespace).translate
         rescue Refused => e
@@ -1744,7 +1756,17 @@ if $PROGRAM_NAME == __FILE__
     end
     hir = ir_path.sub(/\.ir\z/, "_2_hir.rs")
     names = lang == "rust" && File.file?(hir) ? PathbLean.field_names(File.binread(hir).force_encoding("UTF-8").scrub) : {}
-    lean, done, skipped = PathbLean.translate(File.binread(ir_path).force_encoding("UTF-8").scrub, namespace, lang, names)
+    abstracted = {}
+    if lang == "rust"
+      list = File.join(File.dirname(ir_path), "prog.abstracted")
+      unless File.file?(list)
+        warn "pathb-to-lean: no #{list}: a Rust dump is translated only with the list of what it approximates"
+        exit 4
+      end
+      abstracted = File.readlines(list, chomp: true).to_h { |l| l.split("\t", 2) }
+    end
+    lean, done, skipped = PathbLean.translate(File.binread(ir_path).force_encoding("UTF-8").scrub, namespace, lang, names,
+                                              abstracted)
     out_path ? File.write(out_path, lean) : print(lean)
     warn "pathb-to-lean: #{done.size} functions written, #{skipped.size} left out"
   end
