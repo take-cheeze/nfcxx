@@ -1,0 +1,27 @@
+sum_to 0
+sum_to 10
+sum_to 1000
+sum_to -5
+gcd 462 1071
+gcd 0 7
+gcd 4294967295 65535
+pick 1 200 true
+pick 2 9 false
+pick 3 4 false
+pick 40 0 true
+pick -7 255 true
+both 3 9
+both 3 4
+both -3 9
+both 5 5
+bits 0 0
+bits 4294967295 -1
+bits 123456789 70000
+shifts -1000 -3
+shifts 77 123456789012
+twice 5
+twice -100
+order 7 3
+order -2 -9
+fact 1
+fact 10

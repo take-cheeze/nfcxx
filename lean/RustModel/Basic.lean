@@ -15,6 +15,8 @@ inductive Panic where
   | explicit     -- `panic!`, a failed `assert!`, and the other panic functions of `core`
   | divByZero    -- `/` or `%` by zero
   | divOverflow  -- `MIN / -1` or `MIN % -1`
+  | overflow     -- a signed operation of C++ whose result does not fit
+  | undefined    -- other undefined behaviour of C++: a shift out of range, `__builtin_unreachable`, no `return`
   deriving Repr, DecidableEq
 
 /-- A value, a panic, or (the `none` of `Option`) a run that does not end. -/

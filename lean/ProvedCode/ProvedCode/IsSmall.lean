@@ -14,15 +14,15 @@ namespace ProvedCode
 
 
 /-!
-`leanf_10_ub`, the unboxed entry the nfcxx Lean route emits for `ProvedCode.isSmall` (`Fixture.lean`): it is handed
+`leanf_6_ub`, the unboxed entry the nfcxx Lean route emits for `ProvedCode.isSmall` (`Fixture.lean`): it is handed
 `%rdi`, the address of the result word, and `%rsi`, the address of the argument word, writes 1 or 0 to the result
 word and returns 1 in `%rax` ("the unboxed entry applied"). `isSmall_meets`: on every machine that holds these
 directives, called under the System V convention with an argument word that is a `Nat` below `2^63`, it returns, the
 result word then holds `isSmall` of that number, `%rax` is 1, and no other memory has changed.
 -/
 
-/-- The directives `asm_text` read from `asm/leanf_10_ub.s`. -/
-abbrev smallCode : Program := ProvedCode.Text.Small.fn.leanf_10_ub
+/-- The directives `asm_text` read from `asm/leanf_6_ub.s`. -/
+abbrev smallCode : Program := ProvedCode.Text.Small.fn.leanf_6_ub
 
 variable [XHost]
 
@@ -38,7 +38,7 @@ def isSmallC : Contract (Nat × BitVec 64) where
   acc _ t := RdOK t.regs.rsi.toBitVec 8 ∧ WrOK t.regs.rdi.toBitVec 8
 
 def isSmallCuts (x : Nat × BitVec 64) (R : SepProp) (ra : Int64) (t : MachineData) : Cuts Unit where
-  lab _ := "leanf_10_ub"
+  lab _ := "leanf_6_ub"
   pre _ s := s.regs = t.regs ∧ s.df = false ∧ Kept t s ∧ isSmallC.args x t ∧ isSmallC.acc x t ∧
     StackAt 0 t.regs.rsp.toBitVec
   mem _ _ := Satisfies ((t.regs.rsp.toBitVec ↦₆₄ ra.toBitVec) ∗
@@ -75,9 +75,9 @@ theorem r_isSmall {k : Nat} (hk : XInfixAt smallCode k) (x : Nat × BitVec 64) (
   rw [← hregs]
   xent
 
-/-- **`leanf_10_ub` meets its contract.** -/
+/-- **`leanf_6_ub` meets its contract.** -/
 theorem isSmall_meets {k : Nat} (hk : XInfixAt smallCode k) :
-    isSmallC.Meets 0 (Kraken.Labels.label! "leanf_10_ub") := by
+    isSmallC.Meets 0 (Kraken.Labels.label! "leanf_6_ub") := by
   intro x R ra t hcall hargs hacc hstk
   have hmem := sysv_call_heap (by decide) hcall
   obtain ⟨-, hdf, -⟩ := hcall

@@ -9,6 +9,7 @@
 
 require "set"
 require "tmpdir"
+require_relative "lean-cfg"
 require_relative "mrustc-mir"
 require_relative "mrustc-lean-loans"
 
@@ -474,46 +475,13 @@ module MrustcLean
         @reach << id
         work.concat(succ)
       end
-      @live = Hash.new { |h, k| h[k] = Set.new }
-      changed = true
-      while changed
-        changed = false
-        @reach.reverse_each do |id|
-          out = Set.new
-          @succ[id].each { |s| out.merge(@live[s]) }
-          now = @use[id] | (out - @def[id])
-          if now != @live[id]
-            @live[id] = now
-            changed = true
-          end
-        end
-      end
-      preds = Hash.new(0)
-      @reach.each { |id| @succ[id].each { |s| preds[s] += 1 } }
-      # A block that is entered from more than one place is a definition of its own; so is each loop header.
-      @joins = @reach.select { |id| id != 0 && preds[id] >= 2 }.to_set
-      find_back_edges.each { |h| @joins << h unless h == 0 }
+      @live = LeanCfg.liveness(@reach, @succ, @use, @def)
+      @joins = LeanCfg.joins(@reach, @succ, find_back_edges)
       @entry_loop = find_back_edges.include?(0)
     end
 
     def find_back_edges
-      @back ||= begin
-        heads = Set.new
-        state = {}
-        visit = lambda do |id|
-          state[id] = :open
-          @succ[id].each do |s|
-            if state[s] == :open
-              heads << s
-            elsif state[s].nil?
-              visit.call(s)
-            end
-          end
-          state[id] = :done
-        end
-        visit.call(0)
-        heads
-      end
+      @back ||= LeanCfg.loop_heads(@succ)
     end
 
     def block_params(id)
@@ -652,15 +620,6 @@ module MrustcLean
       "#{@fn.lean}#{params.join} : #{result_type}"
     end
 
-    def definition(head, body, recursive, doc = nil)
-      text = +""
-      text << "/-- `#{doc}` -/\n" if doc
-      text << "def #{head} := do\n"
-      body.each { |l| text << "  #{l}\n" }
-      text << "partial_fixpoint\n" if recursive
-      text
-    end
-
     # The Lean text of the function: its join points first, then the function.
     def translate
       lean_type(@fn.ret)
@@ -683,54 +642,8 @@ module MrustcLean
         units[id] = ["#{block_name(id)}#{params.join} : #{result_type}", emit_block(id)]
       end
       units[0] = [signature, emit_block(0)]
-      order_units(units)
-    end
-
-    # Definitions in dependency order; those that call each other in a cycle go in one `mutual` block.
-    def order_units(units)
-      name_of = units.keys.to_h { |id| [id, id == 0 ? @fn.lean : block_name(id)] }
-      calls = units.to_h do |id, (_, body)|
-        [id, units.keys.select { |o| body.any? { |l| l.match?(/(\A|[\s(])#{Regexp.escape(name_of[o])}(\s|\z)/) } }]
-      end
-      index = {}
-      low = {}
-      stack = []
-      comps = []
-      counter = 0
-      visit = lambda do |v|
-        index[v] = low[v] = (counter += 1)
-        stack << v
-        calls[v].each do |w|
-          if !index[w]
-            visit.call(w)
-            low[v] = [low[v], low[w]].min
-          elsif stack.include?(w)
-            low[v] = [low[v], index[w]].min
-          end
-        end
-        if low[v] == index[v]
-          comp = []
-          loop do
-            w = stack.pop
-            comp << w
-            break if w == v
-          end
-          comps << comp
-        end
-      end
-      units.keys.sort.reverse_each { |id| visit.call(id) unless index[id] }
-      text = +""
-      comps.each do |comp|
-        comp = comp.sort.reverse
-        recursive = comp.size > 1 || calls[comp[0]].include?(comp[0])
-        text << "mutual\n" if comp.size > 1
-        comp.each do |id|
-          doc = id == 0 ? @fn.path.sub('::"bin#"::', "") : nil
-          text << definition(units[id][0], units[id][1], recursive, doc) << (comp.size > 1 ? "" : "\n")
-        end
-        text << "end\n\n" if comp.size > 1
-      end
-      text
+      names = units.keys.to_h { |id| [id, id == 0 ? @fn.lean : block_name(id)] }
+      LeanCfg.order(units, names, @fn.path.sub('::"bin#"::', ""))
     end
   end
 
