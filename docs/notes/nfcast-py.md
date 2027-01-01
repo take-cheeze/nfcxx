@@ -265,8 +265,8 @@ Stage 2 (runtime tweaks):
       `__init__` still go through the generic binder; no call inlining.
 - [x] String concatenation and `STORE_ATTR` for plain instances (dict-version guarded). Still generic:
       string repetition/`%`, mixed types, `STORE_GLOBAL`, dict/string subscripts.
-- [x] Feedback for `CALL`/`CALL_KW`/`CALL_EX` call sites. Still first-sight: attribute loads/stores
-      and the other quickened forms.
+- [x] Feedback for `CALL`/`CALL_KW`/`CALL_EX` call sites and `LOAD_ATTR`. Still first-sight:
+      `STORE_ATTR` and the other quickened forms.
 - [ ] Bigints (see Next, item 2): overflow still raises `OverflowError` instead of widening.
 
 Stage 3/4 (JIT, tiers 2/3):

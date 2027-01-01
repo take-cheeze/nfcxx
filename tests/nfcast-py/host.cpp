@@ -352,6 +352,17 @@ static void test_roots() {
     CHECK(r.ok() && N.stats.feedback_generic >= 1, "native call site gives up: feedback_generic=%llu",
           static_cast<unsigned long long>(N.stats.feedback_generic));
   }
+  // attribute feedback: a cacheable str method profiles before quickening; a property-only site gives up
+  {
+    State A;
+    r = A.exec("def run():\n    s = \"hello\"\n    t = 0\n    for i in range(20):\n        t += len(s.upper())\nrun()\n", "<attr-feedback>");
+    CHECK(r.ok() && A.stats.feedback_records >= 2, "attribute feedback records: %llu",
+          static_cast<unsigned long long>(A.stats.feedback_records));
+    State P;
+    r = P.exec("class C:\n    @property\n    def v(self):\n        return 1\nc = C()\nfor i in range(3):\n    print(c.v)\n", "<attr-property>");
+    CHECK(r.ok() && P.stats.feedback_generic >= 1, "property site gives up: feedback_generic=%llu",
+          static_cast<unsigned long long>(P.stats.feedback_generic));
+  }
   // feedback before speculation: one call site profiles ints, specializes, then re-profiles on floats
   {
     State F;

@@ -2008,6 +2008,42 @@ struct VM {
     }
     return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
   }
+  // Feedback for LOAD_ATTR, as call_profile is for calls: profile cacheability (found in the immediate
+  // type dict, no property, no instance-dict shadow) for feedback_warm agreeing observations before
+  // taking the cache, and re-profile on a guard failure at most reprofile_max times. A non-cacheable
+  // observation gives up to Q_GENERIC. Returns true when the caller should take the cache now.
+  bool attr_profile(Instr& q, bool cacheable, bool cache_form) {
+    if (!cacheable) {
+      if (q.aux == Q_NONE || q.aux == Q_PROFILE) { q.aux = Q_GENERIC; I->S->stats.feedback_generic++; }
+      else if (cache_form && q.cache_ok) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
+      return false;
+    }
+    if (cache_form) {
+      if (!q.cache_ok) return true;  // collect cleared the cache: re-take it silently
+      I->S->stats.deopts++;
+      if (I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+        q.aux = Q_GENERIC;
+        I->S->stats.feedback_generic++;
+        return false;
+      }
+      q.ver[1]++;
+      q.aux = Q_PROFILE;
+      q.cache = 1;
+      I->S->stats.reprofiles++;
+      I->S->stats.feedback_records++;
+      return false;
+    }
+    I->S->stats.feedback_records++;
+    if (q.aux == Q_NONE) {
+      q.aux = Q_PROFILE;
+      q.ver[0] = 0;
+      q.ver[1] = 0;
+      q.cache = 1;
+    } else {
+      q.cache++;
+    }
+    return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
+  }
   // A CALL cache is sound for a Func whose binding shape is fixed at MAKE_FUNCTION: no *args/**kwargs, no
   // keyword-only or defaults, exact arity, not a generator.
   static bool call_eligible(Func* fu, int argc) {
@@ -2717,10 +2753,12 @@ St VM::run() {
             Value out;
             if (!I->getattr(o, nm, out)) ERR;
             Value own = I->dict_get_str(x->type->dict, nm);
-            if (!own.is_null() && !x->type->is_exc && !(is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) &&
-                (x->dict ? I->dict_get_str(x->dict, nm).is_null() : true)) {
-              if (q.aux == Q_ATTR && q.cache_ok) I->S->stats.deopts++;
-              else if (q.aux == Q_NONE) I->S->stats.quickened++;
+            bool cacheable = !own.is_null() && !x->type->is_exc &&
+                             !(is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) &&
+                             (x->dict ? I->dict_get_str(x->dict, nm).is_null() : true);
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (attr_profile(q, cacheable, q.aux == Q_ATTR)) {
+              if (was_profile) I->S->stats.quickened++;
               q.aux = Q_ATTR;
               q.cache_ok = true;
               q.cached = own;
@@ -2747,18 +2785,16 @@ St VM::run() {
             }
             Value out;
             if (!I->getattr(o, nm, out)) ERR;
-            if (nm != I->s_doc) {
-              Value own = I->dict_get_str(ty->dict, nm);
-              if (!own.is_null()) {
-                if (q.aux == Q_ATTR_GENERIC && q.cache_ok) I->S->stats.deopts++;
-                else if (q.aux == Q_NONE) I->S->stats.quickened++;
-                q.aux = Q_ATTR_GENERIC;
-                q.cache_ok = true;
-                q.cached = own;
-                q.cache_key = ty;
-                q.ver[0] = ty->dict->version;
-                q.ver[1] = ~std::uint64_t{0};
-              }
+            Value own = nm == I->s_doc ? Value::null() : I->dict_get_str(ty->dict, nm);
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (attr_profile(q, !own.is_null(), q.aux == Q_ATTR_GENERIC)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_ATTR_GENERIC;
+              q.cache_ok = true;
+              q.cached = own;
+              q.cache_key = ty;
+              q.ver[0] = ty->dict->version;
+              q.ver[1] = ~std::uint64_t{0};
             }
             push(out);
             break;
