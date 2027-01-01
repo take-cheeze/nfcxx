@@ -689,7 +689,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
     typed_direct_prepare(c, sh, in, tyf[idx]);
     exact_core_prepare(c, sh, in, tyf[idx]);
-    recv_direct_prepare(c, sh, in, tyf[idx]);
+    recv_direct_prepare(c, sh, in, tyf[idx], &insns, idx);
     c.site_facts = &tyf[idx];
     c.send_maybe = kTyNone;
     if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && !x.empty()) {

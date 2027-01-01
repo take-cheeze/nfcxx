@@ -1043,8 +1043,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
     const bool main_like = c.kind == Kind::Main || (c.kind == Kind::Block && sh.block_method.count(&c.irep) == 0);
     const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
-    const int m = singleton_target(sh, g_fact_classes.at(id), name, arity_n, is_class, main_like);
-    if (m >= 0 && method_takes_kw(sh, m, n, k)) {
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, arity_n, is_class, main_like, has_blk);
+    if (m >= 0 && method_takes_kw(sh, m, n, k, has_blk)) {
       if (!has_blk && k == 0) esc_send_hook(c, "", name, a, n, m);
       const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k, !has_blk && k == 0);
       const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
