@@ -22516,57 +22516,76 @@ static void method_def(const Clo *c, MDef *d);
 static RT_TLS struct { const char *bshapes; int id; unsigned char kind; } kw_shape_cache[256];
 #endif
 
-static int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes, int rebind) {
-  int keywords = 0;
-  if (tag_of(blk) == MRBBC_BLK && clo_of(blk)->meth) {
-    const Clo *c = clo_of(blk);
-    MDef d;
-    if (c->mid < 0) mrbbc_raise("NotImplementedError", "a call with keyword arguments of a builtin's Method is not lowered yet");
-    rc_push_item(&argv[0], c->self);
-    method_def(c, &d);
-    return check_arity(&d, argc, kw);
-  }
-  if (tag_of(blk) == MRBBC_BLK && !clo_of(blk)->collect && !clo_of(blk)->spread) {
-    const int bid = clo_of(blk)->id;
-    unsigned char kind;
-#if !MRBBC_SMALL_SYMBOLS
-    const unsigned slot = (unsigned)bid & 255u;
-    if (kw_shape_cache[slot].bshapes == bshapes && kw_shape_cache[slot].id == bid && kw_shape_cache[slot].kind != 0) {
-      kind = kw_shape_cache[slot].kind;
-    } else
-#endif
-    {
-      const char *line = shape_line(bshapes, bid);
-      if (line == NULL || line[0] == 'U') {
-        kind = 1;
-      } else {
-        const char *eol = strchr(line, '\n');
-        const size_t llen = eol != NULL ? (size_t)(eol - line) : strlen(line);
-        const char *p = line, *end = line + llen;
-        int has_kw = 0;
-        while (p < end) {
-          if (*p == ' ' && ((end - p >= 4 && memcmp(p, " key", 4) == 0) ||
-                            (end - p >= 6 && memcmp(p, " nokey", 6) == 0))) {
-            has_kw = 1;
-            break;
-          }
-          p++;
-        }
-        kind = has_kw ? 3 : 2;
+static int kw_block_run_meth(MV *argv, long argc, const Clo *c, long kw) __attribute__((noinline));
+static int kw_block_run_meth(MV *argv, long argc, const Clo *c, long kw) {
+  MDef d;
+  if (c->mid < 0) mrbbc_raise("NotImplementedError", "a call with keyword arguments of a builtin's Method is not lowered yet");
+  rc_push_item(&argv[0], c->self);
+  method_def(c, &d);
+  return check_arity(&d, argc, kw);
+}
+
+static unsigned char kw_shape_lookup(const char *bshapes, int bid) __attribute__((noinline));
+static unsigned char kw_shape_lookup(const char *bshapes, int bid) {
+  const char *line = shape_line(bshapes, bid);
+  unsigned char kind;
+  if (line == NULL || line[0] == 'U') {
+    kind = 1;
+  } else {
+    const char *eol = strchr(line, '\n');
+    const size_t llen = eol != NULL ? (size_t)(eol - line) : strlen(line);
+    const char *p = line, *end = line + llen;
+    int has_kw = 0;
+    while (p < end) {
+      if (*p == ' ' && ((end - p >= 4 && memcmp(p, " key", 4) == 0) ||
+                        (end - p >= 6 && memcmp(p, " nokey", 6) == 0))) {
+        has_kw = 1;
+        break;
       }
-#if !MRBBC_SMALL_SYMBOLS
-      kw_shape_cache[slot].bshapes = bshapes;
-      kw_shape_cache[slot].id = bid;
-      kw_shape_cache[slot].kind = kind;
-#endif
+      p++;
     }
-    if (kind == 1) mrbbc_raise("NotImplementedError", "a call with keyword arguments of this block is not lowered yet");
-    keywords = (kind == 3);
+    kind = has_kw ? 3 : 2;
   }
-  if (keywords) dm_entry_kw = kw;
-  else if (kw == 1) {
+#if !MRBBC_SMALL_SYMBOLS
+  {
+    const unsigned slot = (unsigned)bid & 255u;
+    kw_shape_cache[slot].bshapes = bshapes;
+    kw_shape_cache[slot].id = bid;
+    kw_shape_cache[slot].kind = kind;
+  }
+#endif
+  return kind;
+}
+
+static inline int kw_block_run(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes, int rebind) {
+  int keywords = 0;
+  if (__builtin_expect(tag_of(blk) == MRBBC_BLK, 1)) {
+    const Clo *c = clo_of(blk);
+    if (__builtin_expect(c->meth, 0)) return kw_block_run_meth(argv, argc, c, kw);
+    if (__builtin_expect(!(c->collect | c->spread), 1)) {
+      const int bid = (int)c->id;
+      unsigned char kind;
+#if !MRBBC_SMALL_SYMBOLS
+      const unsigned slot = (unsigned)bid & 255u;
+      if (__builtin_expect(kw_shape_cache[slot].bshapes == bshapes && kw_shape_cache[slot].id == bid &&
+                           kw_shape_cache[slot].kind != 0, 1)) {
+        kind = kw_shape_cache[slot].kind;
+      } else
+#endif
+      {
+        kind = kw_shape_lookup(bshapes, bid);
+      }
+      if (__builtin_expect(kind == 1, 0))
+        mrbbc_raise("NotImplementedError", "a call with keyword arguments of this block is not lowered yet");
+      keywords = (kind == 3);
+    }
+    if (keywords) dm_entry_kw = kw;
+    else if (kw == 1) {
+      argc += 1;
+      if (__builtin_expect(c->r2k, 0) && tag_of(&argv[argc]) == MRBBC_HASH) r2k_copy(&argv[argc], 1);
+    }
+  } else if (kw == 1) {
     argc += 1;
-    if (tag_of(blk) == MRBBC_BLK && clo_of(blk)->r2k && tag_of(&argv[argc]) == MRBBC_HASH) r2k_copy(&argv[argc], 1);
   }
   if (rebind) mrbbc_instance_exec(dst, argv, argc, blk);
   else mrbbc_yield(dst, blk, argv, argc);
@@ -30073,9 +30092,28 @@ static void yield_type_error(const MV *blk) {
   mrbbc_raise("TypeError", message);
 }
 
-void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
+static void yield_unwind_slow(MV *ret, const MV *blk) __attribute__((noinline, cold));
+static void yield_unwind_slow(MV *ret, const MV *blk) {
+  const Clo *c = clo_of(blk);
+  /* a return in the body of lambda { } (pending for the lambda's home) ends the lambda with its value */
+  if (c->returns_here && !unwind_break && unwind_home == c->home) {
+    rc_fput(ret, unwind_value);
+    unwind_pending = 0;
+    return;
+  }
+  /* a block kept past its home's call (a method's block parameter stored, then called): a return or break out of it has
+   * no frame to take it, mruby's LocalJumpError */
+  if (!frame_live(unwind_home)) {
+    int was_break = unwind_break;
+    unwind_pending = 0;
+    unwind_break = 0;
+    mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
+  }
+}
+
+static void yield_slow(MV *ret, const MV *blk, MV *argv, long argc) __attribute__((noinline));
+static void yield_slow(MV *ret, const MV *blk, MV *argv, long argc) {
   MV roots[2];
-  core_call_name = NULL;
   MrbbcGCFrame frame;
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *blk);
@@ -30130,24 +30168,35 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
         (argc < clo_of(&roots[0])->lam_min || (clo_of(&roots[0])->lam_max >= 0 && argc > clo_of(&roots[0])->lam_max))) {
       lambda_arity_error(clo_of(&roots[0]), argc);
     }
-    mrbbc_blk_args(argv, &roots[0]);
+    rc_push_item(&argv[0], clo_of(&roots[0])->self);
     block_param_next = roots[1];
     mrbbc_user_yield(ret, &roots[0], argv, argc);
-    /* a return in the body of lambda { } (pending for the lambda's home) ends the lambda with its value */
-    if (clo_of(&roots[0])->returns_here && unwind_pending && !unwind_break && unwind_home == clo_of(&roots[0])->home) {
-      rc_fput(ret, unwind_value);
-      unwind_pending = 0;
-    }
-    /* a block kept past its home's call (a method's block parameter stored, then called): a return or break out of it has
-     * no frame to take it, mruby's LocalJumpError */
-    if (unwind_pending && !frame_live(unwind_home)) {
-      int was_break = unwind_break;
-      unwind_pending = 0;
-      unwind_break = 0;
-      mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
-    }
+    if (__builtin_expect(unwind_pending, 0)) yield_unwind_slow(ret, &roots[0]);
   }
   mrbbc_gc_leave(&frame);
+}
+
+static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n);
+
+void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
+  core_call_name = NULL;
+  if (__builtin_expect(!yield_given_on && tag_of(blk) == MRBBC_BLK, 1)) {
+    const Clo *c = clo_of(blk);
+    if (__builtin_expect((c->collect | c->spread | c->meth) == 0 && !c->lambda && c->cfun == NULL, 1)) {
+      MV blk_root;
+      MrbbcGCFrame frame;
+      rc_fput(&blk_root, *blk);
+      gc_enter_set(&frame, &blk_root, 1);
+      rc_push_item(&argv[0], c->self);
+      block_param_next = nil_value();
+      mrbbc_user_yield(ret, &blk_root, argv, argc);
+      if (__builtin_expect(unwind_pending, 0)) yield_unwind_slow(ret, &blk_root);
+      rc_frelease(blk_root);
+      gc_top = frame.prev;
+      return;
+    }
+  }
+  yield_slow(ret, blk, argv, argc);
 }
 
 /* Use the linked Enumerator when available. Without it the Enumerator is the runtime's own object (enumobj_new): it keeps the
