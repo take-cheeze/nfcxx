@@ -1,11 +1,10 @@
-// A function outside the subset (it takes a slice) is left out with its callers; the others are written.
-fn element(v: &[u32], i: usize) -> u32 {
-    v[i]
+// A function outside the subset (it takes a str) is left out with its callers; the others are written.
+fn element(v: &str, i: u32) -> u32 {
+    i
 }
 
-fn caller(i: usize) -> u32 {
-    let a = [1u32, 2, 3];
-    element(&a, i) + 1
+fn caller(i: u32) -> u32 {
+    element("abc", i) + 1
 }
 
 fn plain(x: u32) -> u32 {

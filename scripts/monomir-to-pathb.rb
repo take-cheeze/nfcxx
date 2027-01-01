@@ -637,7 +637,7 @@ def place_type(expr, types, locals, params)
       return nil if inner.nil?
       # Through a slice pointer the place is the slice: an index or a field (a constant index) then gives an element.
       # (--borrow models a slice by its first element, scripts/monomir-std.rb: the place is that element there.)
-      cur = kind == :slice_elem && cur !~ /\A\[/ && !$borrow ?"[#{inner.strip}]" : inner.strip
+      cur = kind == :slice_elem && cur !~ /\A\[/ && (!$borrow || $values) ?"[#{inner.strip}]" : inner.strip
     else
       cur = apply_wrapper_ty(cur, w, types)
       return nil if cur.nil?
@@ -748,7 +748,7 @@ def place_addr(expr, types, locals, params, param_reg, stmts, regi, want_type = 
         addr = "%#{r}"
         addr_ty = et
         cur_ty = et
-        slice_elem = $borrow && kind == :slice_elem
+        slice_elem = $borrow && !$values && kind == :slice_elem
       else
         ipt = rust_type_to_pathb(inner, types)
         r = regi; regi += 1
@@ -5393,6 +5393,8 @@ end
 # --abstracted FILE (with --borrow): write the functions the IR only approximates, a line each: name, tab, why.
 $abstracted = {}
 abstracted_path = nil
+# --values (with --borrow): the IR for a reader of the values, which keeps a slice's indexes. Not for the checker.
+$values = !argv.delete("--values").nil?
 if (i = argv.index("--abstracted"))
   abstracted_path = argv[i + 1]
   argv.slice!(i, 2)
@@ -5717,7 +5719,10 @@ lower_one = lambda do |fn|
   $ret_reg = nil
   locals = []
   body.scan(/^\tlet (.+?): (.+);$/) { |n, t| locals << [n.strip, t.strip] }
-  if $borrow && [*params, ret, *locals.map { |l| l[1] }].any? { |t| MonomirStd.fat_elem(t, types) }
+  # (--values keeps a slice's indexes and both words of it; a returned one still loses its length, and a str is not
+  # followed at all.)
+  fat = $values ? [ret, *[*params, *locals.map { |l| l[1] }].select { |t| t.to_s.match?(/\bstr\z/) }] : [*params, ret, *locals.map { |l| l[1] }]
+  if $borrow && fat.any? { |t| MonomirStd.fat_elem(t, types) }
     abstracted("a slice or a str, whose indexes and length the checker does not keep")
   end
   blocks = {}

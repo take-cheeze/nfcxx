@@ -27,7 +27,11 @@ It exits 1 or 3 and writes nothing when `pathb-borrowck` rejects or refuses the 
   offset and type: `b0_uint8` is usually the tag. A function that would need two types in the same bytes is left out.
 - An array of fixed size is a `Vector`. An index not known before the program runs is checked where the element's
   address is taken (`Rust.index`), and a function that keeps a reference to an element while that index changes is
-  left out. Slices are left out: the checker's IR does not keep the index into one.
+  left out.
+- A Rust slice is an `Array` whose size is its length, and an index into it is checked against that (`.explicit`). An
+  array lent as a slice is converted, and converted back where the callee writes it. Left out: a slice of a part of an
+  object, returned, in a struct or an array, or of references; a `str`. The checker refuses more: slice patterns, slices
+  of arrays, indexing by a range.
 - A Rust `Box` of a sized value is a record of that value (`val`). A boxed slice, a `Box<dyn ..>` and a recursive type
   are left out.
 - A C++ method takes `this` as a reference parameter. A constructor returns the object it makes, and must give every
@@ -76,16 +80,20 @@ specifications of the checked operations and of division.
 ## What the IR only approximates (Rust)
 
 The Rust IR is lowered to be checked, not run, and in places it says less than the program does: a `Vec` is one
-element, a boxed slice or a recursive type is rewritten, a slice loses its indexes, some library calls and intrinsics are replaced by what they
+element, a boxed slice or a recursive type is rewritten, a returned slice loses its length, a `str` its indexes, some library calls and intrinsics are replaced by what they
 may do with references. `monomir-to-pathb.rb --abstracted` lists the functions where that happened, with the reason,
-and the translator leaves them out. It writes only functions of the program's own crate, not the checker's stand-ins
-for library ones, and uses only the layouts of the program's types, tuples, `Option` and `Result`. A Rust IR given with
-`--ir` needs that list beside it (`prog.abstracted`).
+and the translator leaves them out.
+
+The checker's IR also drops a slice's indexes. The translator therefore reads a second lowering of the dump the checker
+passed (`monomir-to-pathb.rb --borrow --values`), which keeps them; that IR is not itself checked. A Rust IR given with
+`--ir` is to be made that way. It writes only functions of the program's own crate, not the checker's stand-ins
+for library ones, and uses only the layouts of the program's types, tuples, `Option` and `Result`. The IR needs that list beside it
+(`prog.values.abstracted` for `prog.values.ir`).
 
 ## Left out
 
 A function outside the subset is left out with the reason, and so is each function that calls it: pointers kept in
-memory other than a struct's references, arithmetic on pointers, C++ pointer parameters other than `this`, slices, globals, floating point,
+memory other than a struct's references, arithmetic on pointers, C++ pointer parameters other than `this`, globals, floating point,
 unions, C++ exceptions, indirect and library calls (but `wrapping_*`, unsigned `saturating_*` and arithmetic through
 references to integers), mutual recursion, and a program with too many paths to write out. Rust's `main` is usually left out (`println!`).
 

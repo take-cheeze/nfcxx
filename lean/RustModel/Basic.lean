@@ -70,6 +70,33 @@ def index (e : Panic) (n : Nat) (i : Int) : Result (Fin n) :=
   simp only [index, dif_pos (And.intro h0 h1)]
   exact ⟨_, rfl, rfl⟩
 
+/-- The index `i` into a slice of `n` elements; out of bounds is a panic. -/
+def sliceIndex (n : Nat) (i : Int) : Result Nat :=
+  if 0 ≤ i ∧ i.toNat < n then ok i.toNat else fail .explicit
+
+@[rust_spec] theorem sliceIndex_spec {n : Nat} {i : Int} (h0 : 0 ≤ i) (h1 : i.toNat < n) :
+    Holds (sliceIndex n i) (fun k => k = i.toNat) := by
+  simp only [sliceIndex, if_pos (And.intro h0 h1)]
+  exact ⟨_, rfl, rfl⟩
+
+/-- A slice reference names `len` elements of an object that has `n`: any other length is not a program this says
+anything about. -/
+def sameLen (n len : Nat) : Result Unit :=
+  if n = len then ok () else fail .undefined
+
+@[rust_spec] theorem sameLen_spec {n len : Nat} (h : n = len) : Holds (sameLen n len) (fun _ => True) := by
+  simp only [sameLen, if_pos h]
+  exact ⟨_, rfl, trivial⟩
+
+/-- A slice handed back to the array it was made from. -/
+def toVector {α : Type} (n : Nat) (a : Array α) : Result (Vector α n) :=
+  if h : a.size = n then ok ⟨a, h⟩ else fail .undefined
+
+@[rust_spec] theorem toVector_spec {α : Type} {n : Nat} {a : Array α} (h : a.size = n) :
+    Holds (toVector n a) (fun v => v.toArray = a) := by
+  simp only [toVector, dif_pos h]
+  exact ⟨_, rfl, rfl⟩
+
 /-- `/` on unsigned integers. -/
 def udiv {α : Type} [Div α] [OfNat α 0] [DecidableEq α] (x y : α) : Result α :=
   if y = 0 then fail .divByZero else ok (x / y)

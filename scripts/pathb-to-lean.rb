@@ -4,7 +4,7 @@
 # does not accept. Undefined behaviour and panics are failures of the result, so a theorem that a function returns a
 # value also says the run has none.
 #   scripts/pathb-to-lean.rb prog.cpp|prog.rs [-o out.lean] [--namespace NAME] [--std STD]
-#   scripts/pathb-to-lean.rb --ir prog.ir --lang c++|rust [...]      an IR dump made for the checker
+#   scripts/pathb-to-lean.rb --ir prog.ir --lang c++|rust [...]      an IR dump (for Rust, lowered with --values)
 # Exit status: 0 written, 1 a borrow or front end error, 3 the checker refused the module, 4 usage or tool failure.
 # A function outside the supported subset is left out, with a comment that says why; so is each caller of it.
 #
@@ -70,6 +70,15 @@ module PathbLean
     Layout = Struct.new(:lean, :size, :fields, :bytes, :refs)
     BOX = /\AZRG\dcF10alloc0_0_05boxed3Box/
 
+    SLICE = "&[]"
+
+    # The layout a struct's name in the IR stands for.
+    def layout_name(name)
+      @fat.include?(name) ? SLICE : name
+    end
+
+    FAT = /\A&(mut |move )?\[.*\]\z/
+
     def struct_of(node)
       PathbLean.text(node[1]) if PathbLean.head(node) == "struct"
     end
@@ -77,7 +86,7 @@ module PathbLean
     # In a Rust program, the types whose layout is the program's: its own, tuples, Option and Result. The checker's
     # IR gives a library type a model of it.
     def own_type?(name)
-      @boxes.include?(name) || name.match?(/\A(ZR[A-Z]*G\d+cD3bin|ZRTT|ZRG\dcE9core0_0_06(option6Option|result6Result))/)
+      @modelled.include?(name) || name.match?(/\A(ZR[A-Z]*G\d+cD3bin|ZRTT|ZRG\dcE9core0_0_06(option6Option|result6Result))/)
     end
 
     # The type of a field found by its use, not declared by the layout.
@@ -92,7 +101,8 @@ module PathbLean
       @lang = lang
       @structs = {}
       @used = []
-      @boxes = []
+      @modelled = []
+      @fat = []
       taken = Set.new
       forms.each do |f|
         next unless PathbLean.head(f) == "borrow-layout"
@@ -106,6 +116,18 @@ module PathbLean
           fields = [Field.new("val", 0, fields[0].type)]
           short = "Box_#{short == name ? 'value' : short}"
         end
+        # The two words of a slice reference.
+        fat = lang == "rust" && name.match?(FAT) && fields.map(&:name) == %w[ptr len]
+        # Every slice reference has the same two words, and one is copied into another of a different type (`&mut [T]`
+        # reborrowed as `&[T]`): they are one record, of the length, here.
+        if fat && @structs.key?(SLICE)
+          @structs[name] = @structs[SLICE]
+          @fat << name
+          @modelled << name
+          next
+        end
+        short = "Slice" if fat
+        name, real_name = SLICE, name if fat
         short = short.gsub(/[^A-Za-z0-9_]/, "_")
         short = "#{short}_#{taken.size}" if taken.include?(short)
         taken << short
@@ -113,7 +135,13 @@ module PathbLean
         # and each payload, by offset and type.
         bytes = fields.size == 1 && fields[0].name == "<bytes>"
         @structs[name] = Layout.new(PathbLean.lean_name(short), f[2].to_s.to_i, bytes ? [] : fields, bytes, [])
-        next @boxes << name if box
+        next @modelled << name if box
+        if fat
+          @structs[real_name] = @structs[SLICE]
+          @fat << real_name
+          @modelled << real_name
+          next
+        end
         # The checker's layout numbers a Rust struct's fields (f0, f1, ...); the program's names are in mrustc's HIR.
         real = lang == "rust" && names[short]
         next unless real && real.size == f.size - 4 && fields.all? { |x| x.name.match?(/\Af\d+\z/) }
@@ -122,7 +150,7 @@ module PathbLean
       end
       return unless lang == "rust"
 
-      @structs.each_value { |l| l.refs, l.fields = l.fields.partition { |x| pointer?(x.type) } }
+      @structs.values.uniq(&:object_id).each { |l| l.refs, l.fields = l.fields.partition { |x| pointer?(x.type) } }
     end
 
     def pointer?(node)
@@ -159,8 +187,8 @@ module PathbLean
         name = PathbLean.text(node[1])
         @structs[name] or PathbLean.refuse("the struct #{name}")
         PathbLean.refuse("the library type #{name}") if @lang == "rust" && !own_type?(name)
-        use(name)
-        return "S:#{name}"
+        use(layout_name(name))
+        return "S:#{layout_name(name)}"
       end
       name = PathbProof::Types.parse_type(node, @data).to_s
       PathbLean.refuse("the type #{name}") unless name == "bool" || name == "void" || INTS[name]
@@ -185,6 +213,15 @@ module PathbLean
       key.start_with?("S:") && @structs[key[2..]].bytes
     end
 
+    # The element type of a slice, or nil.
+    def slice(key)
+      key.start_with?("V:") ? key[2..] : nil
+    end
+
+    def element(key)
+      slice(key) || array(key)[1]
+    end
+
     # [number of elements, element type] of an array type, or nil.
     def array(key)
       m = key.match(/\AA:(\d+):(.*)\z/) or return nil
@@ -198,7 +235,7 @@ module PathbLean
 
     # The type of the array at `offset` of `whole` whose elements have size `stride`, or nil.
     def array_at(whole, offset, stride)
-      return whole if offset == 0 && array(whole) && size(array(whole)[1]) == stride
+      return whole if offset == 0 && (array(whole) || slice(whole)) && size(element(whole)) == stride
       return nil if bytes?(whole)
 
       f = fields(whole).find { |x| offset >= x.offset && offset < x.offset + size(key(x.type)) }
@@ -211,6 +248,10 @@ module PathbLean
     end
 
     def lean(key)
+      if (elem = slice(key))
+        elem = lean(elem)
+        return "Array #{elem.include?(' ') && !elem.start_with?('(') ? "(#{elem})" : elem}"
+      end
       return "Bool" if key == "bool"
       return "Unit" if key == "void"
       return "(#{fields(key).map { |f| lean(self.key(f.type)) }.join(' × ')})" if tuple?(key)
@@ -226,6 +267,7 @@ module PathbLean
     end
 
     def size(key)
+      return 1 << 62 if slice(key) # (not known, and no less than any part)
       return 1 if key == "bool"
       return @structs[key[2..]].size if key.start_with?("S:")
       return array(key)[0] * size(array(key)[1]) if array(key)
@@ -245,6 +287,7 @@ module PathbLean
 
     # `base.field`, of a value of type `whole`.
     def project(base, whole, field)
+      return "#{base}[#{field.var}]!" if slice(whole)
       return "#{base}[#{field.is_a?(Dyn) ? field.var : field}]" if array(whole)
       return "#{base}.#{PathbLean.lean_name(field)}" unless tuple?(whole)
 
@@ -254,6 +297,7 @@ module PathbLean
 
     # `base` with one field replaced.
     def updated(base, whole, field, value)
+      return "#{base}.set! #{field.var} (#{value})" if slice(whole)
       if array(whole)
         at = field.is_a?(Dyn) ? "#{field.var}.val #{value.match?(/\A[\w.\[\]«»]+\z/) ? value : "(#{value})"} #{field.var}.isLt" : nil
         return "#{base}.set #{at || "#{field} (#{value})"}"
@@ -266,6 +310,8 @@ module PathbLean
     # The field path of the part of `whole` at `offset` that has type `want`, or (want an Integer) that size.
     def path(whole, offset, want)
       return [] if offset == 0 && (want.is_a?(Integer) ? size(whole) == want : whole == want)
+
+      PathbLean.refuse("a slice used without an index") if slice(whole)
 
       if bytes?(whole)
         PathbLean.refuse("a part of an enum that is not a number") if want.is_a?(Integer) || want.start_with?("S:", "A:")
@@ -288,7 +334,7 @@ module PathbLean
     end
 
     def at(whole, path)
-      path.reduce(whole) { |t, n| n.is_a?(Dyn) ? array(t)[1] : key(fields(t).find { |f| f.name.to_s == n.to_s }.type) }
+      path.reduce(whole) { |t, n| n.is_a?(Dyn) ? element(t) : key(fields(t).find { |f| f.name.to_s == n.to_s }.type) }
     end
 
     # Every scalar part under a type, as field paths.
@@ -549,7 +595,7 @@ module PathbLean
     def field_slots(name)
       return [] unless (node = @fn.slots[name]) && !@types.pointer?(node) && PathbLean.head(node) == "struct"
 
-      @types.ref_fields("S:#{PathbLean.text(node[1])}").map { |f| "$#{name}@#{f.offset}" }
+      @types.ref_fields("S:#{@types.layout_name(PathbLean.text(node[1]))}").map { |f| "$#{name}@#{f.offset}" }
     rescue KeyError, NoMethodError
       []
     end
@@ -646,6 +692,7 @@ module PathbLean
         @code = []
         # What a constructor or a function returning a struct writes into.
         declare_result if raw == 0 && @sret
+        @code.concat(@prelude) if raw == 0
         @blocks[raw].stmts.each { |st| step(st) }
         term = term(@blocks[raw].term, request)
         @out[id] = Block.new(@code, term)
@@ -764,8 +811,8 @@ module PathbLean
       stride = Integer(node[3].to_s)
       whole = @type[var(root)] or PathbLean.refuse("a pointer to #{root}, which has no type here")
       array = @types.array_at(whole, offset, stride) or PathbLean.refuse("an index that is not into an array")
-      count = @types.array(array)[0]
-      if head(node[2]) == "const"
+      count = @types.slice(array) ? nil : @types.array(array)[0]
+      if count && head(node[2]) == "const"
         n = Integer(node[2][2].to_s, 0)
         return [root, offset + n * stride] if n >= 0 && n < count
       end
@@ -776,9 +823,15 @@ module PathbLean
       # A pointer kept from before would move with the new index.
       held = @state.env.values.compact + @state.loans.flat_map { |l| l.targets.map { |_, (place, _)| place } }
       PathbLean.refuse("a reference to an element kept while the index changes") if held.any? { |h| h[2] && h[2][1] == name }
-      @type[name] = "F:Fin #{count}"
-      fail_with = @lang == "rust" ? ".explicit" : ".undefined"
-      @code << [:call, name, "Rust.index #{fail_with} #{count} #{at}", [], uses, uses, [name]]
+      if count
+        @type[name] = "F:Fin #{count}"
+        fail_with = @lang == "rust" ? ".explicit" : ".undefined"
+        @code << [:call, name, "Rust.index #{fail_with} #{count} #{at}", [], uses, uses, [name]]
+      else
+        @type[name] = "F:Nat"
+        read = uses + [var(root)]
+        @code << [:call, name, "Rust.sliceIndex #{var(root)}.size #{at}", [], read, read, [name]]
+      end
       [root, offset, [offset, name, stride, array]]
     end
 
@@ -811,7 +864,7 @@ module PathbLean
 
       base, name, stride, array = dyn
       PathbLean.refuse("a pointer moved out of its element") unless offset >= base && offset < base + stride
-      inside = @types.path(@types.array(array)[1], offset - base, want)
+      inside = @types.path(@types.element(array), offset - base, want)
       [root, @types.path(whole, base, array) + [Types::Dyn.new(name)] + inside]
     end
 
@@ -1242,7 +1295,44 @@ module PathbLean
       end
     end
 
+    SLICE_LEN = /\AZRIS.*3len0g\z/
+
+    # `s.len()`: the second word of the slice reference.
+    def slice_len(dst, args)
+      arg = args[0]
+      unless args.size == 1 && head(arg) == "byval" && @types.struct_of(arg[1]).to_s.match?(Types::FAT)
+        PathbLean.refuse("a length of something that is not a slice")
+      end
+      place = pointer(arg[2]) or PathbLean.refuse("a null slice")
+      e, uses, needs = read([place[0], place[1] + 8], "u64")
+      let(dst, e, uses, needs)
+    end
+
     BOX_NEW = /\AZRIG\dcF10alloc0_0_05boxed3Box.*3new0g\z/
+
+    # A slice argument, its pointer and its length: [place, Lean value, variables, parts needed, the count of the array
+    # it was made from or nil]. The length has to be the object's.
+    def slice_arg(ptr, length, type)
+      place = pointer(ptr) or PathbLean.refuse("a null slice")
+      root, offset, dyn = place
+      len, len_type, len_uses = operand(length)
+      PathbLean.refuse("a slice length of type #{len_type}") unless len_type == "u64"
+      whole = @type[var(root)] or PathbLean.refuse("a pointer to #{root}, which has no type here")
+      PathbLean.refuse("a slice of a part of an object") unless offset == 0 && !dyn
+      if @types.slice(whole) == @types.slice(type)
+        count = nil
+        of = type
+        size = "#{var(root)}.size"
+      else
+        count, elem = @types.array(whole)
+        PathbLean.refuse("a slice of something that is not an array") unless count && elem == @types.slice(type)
+        of = whole
+        size = count.to_s
+      end
+      e, uses, needs = read(place, of)
+      @code << [:call, "_", "Rust.sameLen #{size} #{paren(len)}.toNat", [], uses + len_uses, needs + len_uses, []]
+      [place, count ? "#{paren(e)}.toArray" : e, uses + len_uses, needs + len_uses, count]
+    end
 
     # `Box::new(x)`: the box is its value.
     def box_new(args)
@@ -1293,6 +1383,7 @@ module PathbLean
         return let(dst, "Rust.sat#{core[1].capitalize}#{top} #{paren(a)} #{paren(b)}", au + bu)
       end
       return box_new(args) if @lang == "rust" && sym.name.match?(BOX_NEW)
+      return slice_len(dst, args) if @lang == "rust" && sym.name.match?(SLICE_LEN)
 
       callee = @done[sym.name] or PathbLean.refuse("a call of #{PathbLean.rust_name(sym.name) || PathbProof::IRParse.demangle(sym.name)}")
 
@@ -1307,7 +1398,7 @@ module PathbLean
         end
         args = args.drop(1)
       end
-      taken = callee.params.count { |kind, _| kind != :field }
+      taken = callee.params.sum { |kind, _| kind == :field ? 0 : kind == :slice ? 2 : 1 }
       PathbLean.refuse("a call with #{args.size} arguments of #{taken}") unless args.size == taken
       target = @fn.slots.key?(callee.lean) ? "#{@namespace}.#{callee.lean}" : callee.lean
 
@@ -1324,7 +1415,14 @@ module PathbLean
         end
         next if kind == :env
 
-        if kind == :ref || kind == :field
+        if kind == :slice
+          PathbLean.refuse("a reference into a slice that is returned") if callee.ref
+          place, e, u, n, count = slice_arg(arg, given.shift, type)
+          targets << [place[0], [place, count ? "A:#{count}:#{@types.slice(type)}" : type], callee.written.include?(k), count]
+          vals << e
+          uses.concat(u)
+          needs.concat(n)
+        elsif kind == :ref || kind == :field
           place =
             if kind == :field
               PathbLean.refuse("references in an element of an array") if holder[2]
@@ -1383,7 +1481,15 @@ module PathbLean
       parts = [res] + names
       gives = parts - ["_"]
       @code << [:call, tuple(parts), ([target] + vals).join(" "), [], uses, needs, gives]
-      targets.select { |t| t[2] }.zip(names).each { |(_, (place, type), _), n| write(place, type, n, [n]) }
+      targets.select { |t| t[2] }.zip(names).each do |(_, (place, type), _, count), n|
+        if count
+          @fresh += 1
+          back = "vec__#{@fresh}"
+          @code << [:call, back, "Rust.toVector #{count} #{n}", [], [n], [n], [back]]
+          n = back
+        end
+        write(place, type, n, [n])
+      end
       write(result_place, callee.ret, res, [res]) if callee.sret
     end
 
@@ -1632,9 +1738,18 @@ module PathbLean
       @seen_by_caller = []  # the objects the parameters point to, which the caller has after the call
       env = {}
       kinds = @fn.body.filter_map { |s| [s[1].to_s, s[2].to_s] if head(s) == "decl" && !s[1].is_a?(Sym) }.to_h
+      @prelude = []
+      lengths = Set.new
       @fn.params.each_with_index do |(reg, name, node, sret), index|
         PathbLean.refuse("a parameter of a kind that is not followed") unless reg
-        PathbLean.refuse("a slice parameter (the checker's IR does not keep indexes into one)") if @lang == "rust" && name.to_s.end_with?(".len")
+        next if lengths.include?(index)
+
+        following = @fn.params[index + 1]
+        if @lang == "rust" && following && following[1] == "#{name}.len"
+          slice_param(reg, name, node, following[0], env)
+          lengths << (index + 1)
+          next
+        end
         # C++'s `this`, which the IR gives as an unnamed first parameter: a reference to the object. A constructor's is
         # the object it makes, as a result is (`sret`), so it must give every field a value.
         if index == 0 && this?(node, name)
@@ -1703,6 +1818,26 @@ module PathbLean
       @entry_state = State.new(env, [], Set.new, {})
     end
 
+    # A slice reference comes as its pointer and its length: the elements are an array, and the length is its size.
+    def slice_param(reg, name, node, length_reg, env)
+      elem = @types.pointee(node)
+      PathbLean.refuse("a slice of references") unless @types.ref_fields(elem).empty?
+      root = "#{name}_s"
+      length = "#{name}_len"
+      env[reg] = [root, 0]
+      @type[root] = "V:#{elem}"
+      @params << [:slice, "V:#{elem}"]
+      @ref_roots << root
+      @seen_by_caller << root
+      @param_names << root
+      @param_regs[length_reg] = length
+      @type[length] = "u64"
+      # The variable the two words are put in.
+      words = @type[var(name)] = @types.key(@fn.slots.fetch(name) { PathbLean.refuse("a slice parameter without a variable") })
+      @prelude << [:decl, var(name), words]
+      @prelude << [:let, length, [], "UInt64.ofNat #{root}.size", [root], [root], [length]]
+    end
+
     def this?(node, name)
       return false unless @lang == "c++" && name == "tmp" && @fn.name.start_with?("_ZN") && head(node) == "const"
 
@@ -1728,7 +1863,7 @@ module PathbLean
       end
       # A function may call itself: which reference parameters it writes is known only once it is written out, so
       # assume each.
-      all_refs = @params.each_index.select { |k| %i[ref field].include?(@params[k][0]) }
+      all_refs = @params.each_index.select { |k| %i[ref field slice].include?(@params[k][0]) }
       @done = @done.merge(@fn.name => Done.new(@lean, @params, all_refs, @ret, @ref_result, @sret))
       flatten
       find_live_pointers
@@ -1837,7 +1972,7 @@ module PathbLean
     if lang == "rust"
       out, status = Open3.capture2e({ "MRUSTC_BORROWCK_KEEP" => tmp }, "ruby", File.join(root, "scripts/mrustc-borrowck.rb"), src)
       finish(out, status.exitstatus)
-      File.join(tmp, "prog.ir")
+      values(root, tmp)
     else
       # Signed overflow is undefined, so ask for the checked operations instead of the wrapping ones nfcxx compiles with.
       env = { "NFCXX_PATHB_BORROW" => "1", "NFCXX_IR_OVERFLOW" => "trap", "NFCXX_IR_NSW" => nil }
@@ -1848,6 +1983,16 @@ module PathbLean
       check(root, path)
       path
     end
+  end
+
+  # The checker's IR drops a slice's indexes. The same dump lowered with them is what is translated.
+  def self.values(root, tmp)
+    path = File.join(tmp, "prog.values.ir")
+    out, status = Open3.capture2e("ruby", File.join(root, "scripts/monomir-to-pathb.rb"), "--borrow", "--values",
+                                  "--hir", File.join(tmp, "prog_2_hir.rs"), "--ast", File.join(tmp, "prog_1_ast.rs"),
+                                  "--abstracted", File.join(tmp, "prog.values.abstracted"), File.join(tmp, "prog.mir"), path)
+    finish(out, status.success? ? 0 : 4)
+    path
   end
 
   def self.check(root, path)
@@ -1893,11 +2038,11 @@ if $PROGRAM_NAME == __FILE__
     else
       ir_path = PathbLean.front_end(root, src, lang, std, tmp)
     end
-    hir = ir_path.sub(/\.ir\z/, "_2_hir.rs")
+    hir = ir_path.sub(/(\.values)?\.ir\z/, "_2_hir.rs")
     names = lang == "rust" && File.file?(hir) ? PathbLean.field_names(File.binread(hir).force_encoding("UTF-8").scrub) : {}
     abstracted = {}
     if lang == "rust"
-      list = File.join(File.dirname(ir_path), "prog.abstracted")
+      list = ir_path.sub(/\.ir\z/, ".abstracted")
       unless File.file?(list)
         warn "pathb-to-lean: no #{list}: a Rust dump is translated only with the list of what it approximates"
         exit 4
