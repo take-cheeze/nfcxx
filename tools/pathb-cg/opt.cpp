@@ -3625,7 +3625,8 @@ static bool unroll(Fn &f, const Options &opt) {
     if (pinc.a == pp.to && f.isnum(pinc.b)) sc = f.num(pinc.b);
     else if (pinc.b == pp.to && f.isnum(pinc.a)) sc = f.num(pinc.a);
     else continue;
-    if (sc <= 0 || sc > 64 || (sc & (sc - 1)) != 0) continue;
+    // A power of two only for the pointer mask below; a counter's guard divides instead (see below).
+    if (sc <= 0 || sc > 64 || (!is_counter && (sc & (sc - 1)) != 0)) continue;
 
     // A counter loop needs only p_init defined before pre; the guard arithmetic below proves the
     // unrolled range in 64 bits, so the bound's form does not matter.
@@ -3710,7 +3711,11 @@ static bool unroll(Fn &f, const Options &opt) {
         };
         Ref init64 = ext64(p_init), end64 = ext64(end), d = f.newtmp(L);
         Ins s0; s0.op = Sub; s0.cls = L; s0.to = d; s0.a = end64; s0.b = init64; emit(s0);
-        Ins a0; a0.op = And; a0.cls = L; a0.to = aligned; a0.a = d; a0.b = f.number(-(int64_t)(U * sc)); emit(a0);
+        // aligned = d rounded down to a multiple of U*sc, by division (any sc, not only powers of
+        // two). d < U*sc (including negative) makes has_u false, so UB never runs on a bad uend.
+        Ref nfull = f.newtmp(L);
+        Ins dv; dv.op = Div; dv.cls = L; dv.to = nfull; dv.a = d; dv.b = f.number((int64_t)U * sc); emit(dv);
+        Ins a0; a0.op = Mul; a0.cls = L; a0.to = aligned; a0.a = nfull; a0.b = f.number((int64_t)U * sc); emit(a0);
         Ins a1; a1.op = Add; a1.cls = L; a1.to = uend; a1.a = init64; a1.b = aligned; emit(a1);
         Ins c0; c0.op = Cmp; c0.cls = W; c0.acls = L; c0.cc = CcGE; c0.to = has_u; c0.a = d; c0.b = f.number((int64_t)U * sc); emit(c0);
       } else {

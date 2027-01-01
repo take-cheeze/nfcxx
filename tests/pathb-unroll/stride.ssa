@@ -1,0 +1,18 @@
+export function l $stride(l %x, w %n) {
+@start
+	jmp @loop
+@loop
+	%i =w phi @start 0, @body %i1
+	%s =l phi @start 0, @body %s1
+	%c =w csltw %i, %n
+	jnz %c, @body, @end
+@body
+	%e =l extsw %i
+	%q =l mul %e, %e
+	%v =l add %x, %q
+	%s1 =l add %s, %v
+	%i1 =w add %i, 3
+	jmp @loop
+@end
+	ret %s
+}

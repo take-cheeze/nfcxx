@@ -69,7 +69,7 @@ yet change vectorization aggressiveness beyond on/off. `tests/pathb-optlvl/run.s
 ### 2. Unrolling: pointer-end and counter loops only
 
 `opt.cpp` unrolls small pointer-end loops and counter loops (`i < bound` / `i >= bound`, signed or
-unsigned, `w` or `l`, step a power of two), by a factor of 4 by default (`--unroll=N`, a power of
+unsigned, `w` or `l`, any step up to 64), by a factor of 4 by default (`--unroll=N`, a power of
 two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps `-funroll=N`/`-fno-unroll-loops`
 and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). The counter form proves the unrolled
 range in 64-bit preheader arithmetic (guard: at least one whole copy) and leaves the remainder to
@@ -78,12 +78,13 @@ runtime trip-count peeling, software pipelining, loop distribution/interchange/t
 prefetching beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot
 loops by default.
 
-### 3. No PRE or cross-block code motion
+### 3. No PRE (pure-computation insertion at joins)
 
-The e-graph pass resets memory state per block (`docs/notes/pathb-egraph-ssa-status.md:18`);
-there is no partial redundancy elimination or GVN-PRE, and no cross-block load/store forwarding
-beyond `opt.cpp`'s local forms. `docs/notes/pathb-rejected-optimizations.md` measured straight-line
-dead-store elimination at 0.1% and rejected it; the path-sensitive version is still open.
+`opt.cpp`'s GVN is dominance-aware across blocks and forwards loads from dominating stores,
+including diamond joins via materialized phis. What is missing is partial redundancy elimination:
+inserting a redundant pure computation at a join so both arms can use it. The e-graph pass still
+resets memory state per block (`docs/notes/pathb-egraph-ssa-status.md:18`). `docs/notes/pathb-rejected-optimizations.md`
+measured straight-line dead-store elimination at 0.1% and rejected it; the path-sensitive version is still open.
 
 ### 4. IPA is partial LTO only
 
@@ -100,10 +101,12 @@ branch weighting, or hot/cold splitting.
 
 ### 6. Vectorizer gaps
 
-AVX2 32-byte vectors only — no AVX-512 64-byte vectors, no gathers/scatters for computed indices
-(`docs/notes/pathb-cg.md`), no arm64 vectorizer at all. Many loops stay scalar (calls, second exits,
-alias uncertainty, 64-bit mul/shift, conditional stores under SSE2). FMA contraction (scalar and
-vector) is done (see "Done: FMA contraction" below).
+64-byte vectors exist for narrow lanes (`-Yz`/`-Yw`, `plan(64)` with `straight()`), and 4-byte
+gather loads for computed indices (`VGather`), but double loops stay at 32 bytes: `plan(64)`
+rejects `most == 8` unless `doubled()` (two 32-byte vectors, integer lanes only). No arm64
+vectorizer at all. Many loops stay scalar (calls, second exits, alias uncertainty, 64-bit
+mul/shift, conditional stores under SSE2). FMA contraction (scalar and vector) is done (see
+"Done: FMA contraction" below).
 
 ### 7. No instruction scheduling
 
@@ -113,8 +116,9 @@ pressure (`docs/notes/pathb-egraph.md:308-317`).
 
 ### 8. Smaller items
 
-- Multiply-by-constant → shift: the e-graph has no wrapping shift
-  (`docs/notes/pathb-egraph-ssa-status.md:20`).
+- Multiply-by-constant → shift: done in `pathb-cg` (`Mul` by a power of two → `Shl`) and in the
+e-graph (`multiply_to_shift` via the wrapping `wshl` op); the note at
+  `pathb-egraph-ssa-status.md:20` is stale.
 - Weak constant propagation / SCCP with greedy per-class extraction.
 - No tail duplication / block reordering beyond local forms.
 - `-flto` thin LTO is partial; `-fprofile-generate`/`-fprofile-use` refused (above).
@@ -123,6 +127,5 @@ pressure (`docs/notes/pathb-egraph.md:308-317`).
 
 On the gcc backend, `-O3` now reaches GCC/Clang as given (with `-fwrapv -fno-strict-aliasing`,
 which the generated C needs). On Path B, expect roughly a QBE-like `-O2` with a good but limited
-vectorizer: the missing `-O3`-class items are Path B levels, general unrolling, PRE/cross-block
-memory optimization, IPA specialization, PGO, AVX-512/gathers, arm64
-vectorization, and instruction scheduling.
+vectorizer: the missing `-O3`-class items are general unrolling, PRE, IPA specialization, PGO,
+64-byte double vectorization, arm64 vectorization, and instruction scheduling.
