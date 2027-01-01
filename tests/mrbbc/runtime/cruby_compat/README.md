@@ -15,7 +15,7 @@ host). The word encodes values the way CRuby's does:
 - `RTEST`, `NIL_P`, `FIXNUM_P`, `INT2FIX` and `FIX2LONG` are the usual bit tests.
 - A symbol is `(index << 3) | 2`.
 - Any other word is the address of a runtime object.
-- Most Floats are the word itself (bits `110`, not CRuby's flonum encoding; `FLONUM_P` is false); the rest are objects.
+- Most Floats are the word itself (bits `110`, not CRuby's flonum encoding; `FLONUM_P` is true for them); the rest are objects.
   With `-DMRBBC_FLONUM=0` every Float is an object and a symbol is `(index << 2) | 2`.
 
 An `ID` is the symbol's index plus 129, so 0 is no ID and no name's ID is below 129. A one-character punctuation name's ID

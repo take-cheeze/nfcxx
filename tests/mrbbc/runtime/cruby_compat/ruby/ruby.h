@@ -122,8 +122,14 @@ typedef uintptr_t ID;
 #define rb_special_const_p(v) (SPECIAL_CONST_P(v) ? Qtrue : Qfalse)
 #define RB_IMMEDIATE_P(v) SPECIAL_CONST_P(v)
 #define IMMEDIATE_P(v) RB_IMMEDIATE_P(v)
-#define FLONUM_P(v) 0
+/* a Float that is its word (mrbrt.h, FLONUM): an extension takes it as it takes CRuby's (a special constant that is a Float,
+ * read with RFLOAT_VALUE); the encoding is not CRuby's */
+#if defined(MRBBC_FLONUM) && !MRBBC_FLONUM
 #define RB_FLONUM_P(v) 0
+#else
+#define RB_FLONUM_P(v) (((VALUE)(v) & 7) == 6)
+#endif
+#define FLONUM_P(v) RB_FLONUM_P(v)
 
 #define RUBY_FIXNUM_MAX (LONG_MAX >> 1)
 /* CRuby 2.4 and later: Fixnum and Bignum are Integer (globals.h) */

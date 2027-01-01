@@ -95,6 +95,8 @@ typedef struct MV {
 #define MRBBC_W_FALSE 0u
 #define MRBBC_W_NIL 4u
 #define MRBBC_W_TRUE 20u
+#else
+#error "MRBBC_VALUE is 16, 8 or 4"
 #endif
 /* FLONUM (MRBBC_VALUE 8 only; -DMRBBC_FLONUM=0 turns it off, with mrbbc_lower --no-flonum): most Floats are the word itself,
  * with no object. Such a word ends in the bits 110, and a Symbol's word is then (index << 3) | 2 (without FLONUM,
@@ -116,10 +118,6 @@ typedef struct MV {
 #else
 #define MRBBC_SYM_MASK 3u
 #define MRBBC_SYM_SHIFT 2
-#endif
-#if MRBBC_VALUE == 8 || MRBBC_VALUE == 4
-#else
-#error "MRBBC_VALUE is 16, 8 or 4"
 #endif
 typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 /* A static initializer of nil (a static MV is the zero word otherwise, which is false in the word layouts, as in CRuby) */

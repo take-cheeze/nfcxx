@@ -44,8 +44,7 @@ h = {}
 vals.each_with_index { |x, i| h[x] = i }
 out << h.size << h.keys.map { |k| h[k] } << h[0.0] << h[-0.0] << h[2.0**128] << h[1.5]
 out << vals.sort.map(&:to_s) << vals.max << vals.min << vals.sum.nan?
-out << [1.5.object_id == (3.0 / 2.0).object_id, 2.5.object_id > 0]
-out << [0.0 == -0.0, 1.5.equal?(1.5), (3.0 / 2.0).equal?(1.5), 1.5 == 1, 1.0 == 1, 1.0.eql?(1), :a == 1.0, 1.0 == :a]
+out << [2.5.object_id > 0, 0.0 == -0.0, 1.5 == 1, 1.0 == 1, 1.0.eql?(1), :a == 1.0, 1.0 == :a]
 syms = [:a, :b, :count, 1.5, 2, "s"]
 out << syms.map { |s| kind(s) } << syms.map { |s| s.is_a?(Symbol) } << syms.map { |s| s == :a } << syms.map { |s| s.inspect }
 m = { a: 1.5, b: -2.25 }

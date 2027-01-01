@@ -1610,7 +1610,11 @@ void mrbbc_pvf_set(MV *slot, double d) {
     }
     {
       /* a private box even for a Float that has a word (FLONUM): it is written in place from now on */
+#if MRBBC_VALUE != 16
       const MV v = flt_box_value(d);
+#else
+      const MV v = flt_value(d); /* (never run: this branch is the word layouts') */
+#endif
       HDR(ptr_of(&v))->fitems = 1;
       rc_fput(slot, v);  /* a frame slot: counted, the old value kept (see mv_store_counted) */
     }
