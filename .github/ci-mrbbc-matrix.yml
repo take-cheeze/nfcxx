@@ -4,6 +4,7 @@
 #
 #   run    the leg's commands
 #   arm    install the Arm cross compilers and emulators first
+#   tools  nix (with arm): take them from the flake's cortexM4Tools instead of apt (the Cortex-M4 legs)
 #   cross  a leg for another target or collector (32-bit Arm, the Cortex-M4, MMTk). It checks what the host legs do not: the
 #          lowerer's output and the runtime on that target. A pull request starts it only when a path of the `mrbbc_cross`
 #          filter (ci.yml, pathb-changes) changed; pushes to main and manual runs start it always.
@@ -91,6 +92,7 @@
 # on the target most (the fibers' context switch, the collector's stack scan, the 32-bit integer paths), 43 of them.
 - name: Cortex-M4 (qemu) smoke (fibers, GC, integer errors)
   arm: true
+  tools: nix
   cross: true
   pr_only: true
   run: |
@@ -100,6 +102,7 @@
 # program that keeps Time's sends)
 - name: Cortex-M4 (qemu) outlined Thumb-2
   arm: true
+  tools: nix
   cross: true
   run: |
     ruby tests/thumb-outline/test.rb
@@ -107,6 +110,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) value cases
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
@@ -114,6 +118,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors a-f
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
@@ -121,6 +126,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors g-r
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
@@ -128,6 +134,7 @@
       bundle exec bash -O extglob tests/mrbbc/lower/run.sh
 - name: Cortex-M4 (qemu) runtime errors remaining
   arm: true
+  tools: nix
   cross: true
   main_only: true
   run: |
