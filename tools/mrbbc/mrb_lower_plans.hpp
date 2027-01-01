@@ -3840,13 +3840,31 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
     return it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
   };
   auto is_ary = [](int k) { return k == kTyArr; };  // exactly an Array
+  // INIT_HELPERS: the flow's "set" is of the variable as others see it. A body an initialize runs may read it before the
+  // first store (g_flow.init_read says at which GETIVs), so no read there is solid that may be such a read: the raw word of
+  // an unset slot is not a value.
+  const bool in_init = g_flow.init.count(&irep) != 0;
   auto solid = [](int cid, const std::string &iv) { return ivar_solid_id(cid, iv); };
+  auto set_here = [&](std::size_t pc) {
+    if (!in_init) return true;
+    const auto walked = g_flow.init_read.find(&irep);
+    return walked != g_flow.init_read.end() && walked->second.count(pc) == 0;
+  };
   const auto self_fact = g_self_fact.find(&irep);
   const int self_cid = self_fact != g_self_fact.end() && ty_is_inst(self_fact->second) ? (self_fact->second - kTyObj) / 2 : -1;
   // The undo log: its count, then an address and the word it held for each write. A write that would not fit leaves first.
   // Leaving undoes them all, last first (fast_entry_ir), so the body's own code starts from what the call found.
+  // FE_LAST_WRITE: a write past which no way through the code leaves needs no entry, since nothing takes the log back. Not in
+  // a function of fast code (mrb_mN_fe), whose writes its caller takes back where the caller leaves. Each entry's lines, as
+  // offsets of the text, are kept here and cut out below.
+  struct Logged {
+    std::size_t from, to, insn;
+  };
+  std::vector<Logged> logged;
+  std::size_t at_insn = 0;
   auto put = [&](const std::string &addr, const std::string &word) {
     writes = true;
+    const std::size_t from = o.size();
     // (the word it had is read before the log is written: the read is then the one of the test before it)
     const std::string old = let("long", "(load long " + addr + ")");
     const std::string cp = let("(ptr long)", "(offset " + logp + " 0)"), n = let("long", "(load long " + cp + ")");
@@ -4079,7 +4097,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         break;
       }
       case mrb::OP_GETIV:
-        slot(self, self_slot.at(in.pc), a, self_cid >= 0 && solid(self_cid, sym_at(irep, x.at(1), in.pc)));
+        slot(self, self_slot.at(in.pc), a, self_cid >= 0 && set_here(in.pc) && solid(self_cid, sym_at(irep, x.at(1), in.pc)));
         break;
       case mrb::OP_SETIV:
         set_slot(self, self_slot.at(in.pc), reg(a));
@@ -4215,7 +4233,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
         if (n >= 15 || a + n >= irep.nregs) return false;
         if (const auto sl = self_slot.find(in.pc); sl != self_slot.end()) {
           const auto acc = sh.accessors.find(direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), 0, 0, false));
-          slot(self, sl->second, a, self_cid >= 0 && acc != sh.accessors.end() && solid(self_cid, acc->second.first));
+          slot(self, sl->second, a, self_cid >= 0 && !in_init && acc != sh.accessors.end() && solid(self_cid, acc->second.first));
           break;
         }
         const int m = direct_self_target(sh, c, sym_at(irep, x.at(1), in.pc), n, 0, false);
@@ -4354,7 +4372,7 @@ std::string fast_body(Ctx &c, unsigned long req, bool standalone, const std::str
             set_slot(p, j, reg(a + 1));
             o << "  (set " << reg(a) << " " << reg(a + 1) << ")\n";
           } else {
-            slot(p, j, a, cid >= 0 && solid(cid, acc->second.first));
+            slot(p, j, a, cid >= 0 && !in_init && solid(cid, acc->second.first));
           }
           return true;
         };
