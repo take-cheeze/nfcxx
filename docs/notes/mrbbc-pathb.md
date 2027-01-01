@@ -6642,6 +6642,14 @@ the last, the lowered code stores the argument and the next value itself; the la
 receiver are the runtime's step. The slots are the runtime's own (written by `mrbbc_it_begin` only), so no program can
 break the test; it is off for counting runtimes, the 16-byte layout and the size builds (`iter_range_step.rb`).
 
+The same rule steps `Integer#step` going up (`a.step(b) { }` and `a.step(b, s) { }`; optcarrot's `0.step(248, 8)` in
+the PPU's loop): when `st[9]` is the site's `MRBBC_IT_STEP1` or `STEP2`, the value, the limit and the step are small
+Integers, the step is positive, the value is not past the limit and the next one is small too (the tagged sum does not
+wrap), the loop stores the argument and the next value itself. A step down, the end and every other receiver (a Float
+limit, a program's own `step`, which `mrbbc_it_begin` answers 0 for) take the runtime or the call as before. optcarrot:
+33.39M to 32.99M instructions a frame with an `always_inline` of SPLICE_SAME's pair copy, about 0.1M of it (`iter_int_step.rb`,
+`iter_int_step_redef.rb`).
+
 **Range facts of doubles in `pathb-qbe-emit.rb`.** `to_i` tests the double against ±4e18 and then converts with `cf2i`,
 whose own trap test can never fire there. The emitter keeps, within a run of statements without a label, a loop or a
 `(set ...)`: the registers that are an exact constant double (`i2f` of a constant, now a copy of the double), the bool

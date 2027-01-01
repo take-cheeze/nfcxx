@@ -3084,6 +3084,17 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ core_redef == $MRBBC_LOWER_ONLY ]]; then
   fi
 fi
 
+# ITER_RANGE_STEP: the loop of Integer#step tests the slot's kind (the words of MRBBC_IT_STEP1 and STEP2) and steps there;
+# --no-iter-range-step leaves every step to the runtime (iter_int_step*.rb run the programs that leave that path).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ iter_int_step == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = "$POINTER" ] && [ -z "$RC_COUNTS" ]; then
+  mrbc -o "$work/int_step.rite" "$dir/iter_int_step.rb" > /dev/null 2>&1
+  int_step_count() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/int_step.rite" 2> /dev/null | grep -cE '\(eq (long|int) %[0-9]+ \(const (long|int) (31|33)\)\)'; }
+  if [ "$(int_step_count)" -lt 2 ] || [ "$(int_step_count --no-iter-range-step)" != 0 ]; then
+    echo "FAIL iter_int_step: Integer#step's loop does not step in the lowered code, or does with --no-iter-range-step"
+    fail=1
+  fi
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-lower: FAILED"
   exit 1

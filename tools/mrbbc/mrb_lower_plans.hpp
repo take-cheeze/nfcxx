@@ -2237,7 +2237,7 @@ std::string iter_site_call(Ctx &c, Shared &sh, const std::string &slow, const st
          num(desc | (own ? 2048 : 0) | (block << 12)) + "))";
 }
 
-// ITER_RANGE_STEP: whether each's loop steps a Range of small Integers in the lowered code. The slots are the runtime's (a
+// ITER_RANGE_STEP: whether the loops of a Range's each and of Integer#step (going up) step small Integers in the lowered code. The slots are the runtime's (a
 // word a value, no counts: mrbbc_it_next stores them the same way); --no-iter-range-step leaves every step to the runtime.
 bool iter_range_step() {
   return g_iter_range_step && word_layout() && g_value_bytes == g_pointer_bytes && !g_rc_counts && !g_rc_heap && !g_compact && !g_shared_dispatch;
@@ -2348,6 +2348,45 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
       c.line("(let " + p4 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 4) + "))");
       c.line("(store " + w + " " + p4 + " " + s2 + ")");
       c.line("(let " + nx + " " + w + " (wadd " + w + " " + s2 + " " + wconst(2) + "))");
+      c.line("(store " + w + " " + p2 + " " + nx + ")");
+      c.line("(goto " + l_have + ")");
+      c.line("(label " + l_call + ")");
+    } else if ((s.kind == kItStep1 || s.kind == kItStep2) && iter_range_step()) {
+      // ITER_RANGE_STEP: step's Integers, going up and not past the limit (mrbbc_it_next's case for them, here); a step
+      // down, the end, a next that leaves the small range and every other receiver are the runtime's step
+      l_have = done_label(c);
+      const std::string l_call = done_label(c), w = wty();
+      const auto load = [&](int at, std::string &slot_ptr) {
+        slot_ptr = c.fresh();
+        const std::string v = c.fresh();
+        c.line("(let " + slot_ptr + " (ptr " + w + ") (offset " + st + " " + num(kV() * at) + "))");
+        c.line("(let " + v + " " + w + " (load " + w + " " + slot_ptr + "))");
+        return v;
+      };
+      // when `test` is false, the runtime's step
+      const auto unless = [&](const std::string &test) {
+        const std::string t = c.fresh();
+        c.line("(let " + t + " bool " + test + ")");
+        c.line("(if " + t + " (then) (else (goto " + l_call + ")))");
+      };
+      std::string p9, p2, p1, p8;
+      const std::string k9 = load(9, p9);
+      unless("(eq " + w + " " + k9 + " " + wconst(small_word(s.kind)) + ")");
+      const std::string s2 = load(2, p2), s1 = load(1, p1), s8 = load(8, p8);
+      const std::string two = c.fresh(), all = c.fresh(), bit = c.fresh(), past = c.fresh(), sum = c.fresh(), nx = c.fresh();
+      c.line("(let " + two + " " + w + " (and " + w + " " + s2 + " " + s1 + "))");
+      c.line("(let " + all + " " + w + " (and " + w + " " + two + " " + s8 + "))");
+      c.line("(let " + bit + " " + w + " (and " + w + " " + all + " " + wconst(1) + "))");
+      unless("(ne " + w + " " + bit + " " + wconst(0) + ")");
+      unless("(lt.s " + w + " " + wconst(1) + " " + s8 + ")");  // (the step is positive)
+      c.line("(let " + past + " bool (lt.s " + w + " " + s1 + " " + s2 + "))");
+      c.line("(if " + past + " (then (goto " + l_call + ")))");
+      c.line("(let " + sum + " " + w + " (wadd " + w + " " + s2 + " " + s8 + "))");
+      c.line("(let " + nx + " " + w + " (wsub " + w + " " + sum + " " + wconst(1) + "))");
+      unless("(lt.s " + w + " " + s2 + " " + nx + ")");  // (it did not wrap: it is a small Integer)
+      const std::string p4 = c.fresh();
+      c.line("(let " + p4 + " (ptr " + w + ") (offset " + st + " " + num(kV() * 4) + "))");
+      c.line("(store " + w + " " + p4 + " " + s2 + ")");
       c.line("(store " + w + " " + p2 + " " + nx + ")");
       c.line("(goto " + l_have + ")");
       c.line("(label " + l_call + ")");
