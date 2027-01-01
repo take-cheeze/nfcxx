@@ -188,6 +188,11 @@
 ; destination pointer, which the checker does not name again: its provenance is unknown, so an access through it is
 ; refused (use the destination). Overlapping local ranges are refused, memmove's included. The trust is the bound: the
 ; callee writes and reads n bytes within the objects the pointers name.
+; std::string's copies of n characters (char_traits::assign for one, else copy, move or assign): they write exactly n characters
+; and read exactly n. Their inferred summaries took one character.
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7_S_copyEPcPKcm" (returns void) (nothrow) (noescape) (closed) (args (counted-init char 2) (counted char 2) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7_S_moveEPcPKcm" (returns void) (nothrow) (noescape) (closed) (args (counted-init char 2) (counted char 2) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_S_assignEPcmc" (returns void) (nothrow) (noescape) (closed) (args (counted-init char 1) (value unsigned_long) (value char)))
 (call-effects "memcpy" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
 (call-effects "memmove" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
 (call-effects "memset" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (value int) (value unsigned_long)))
@@ -221,6 +226,7 @@
 ; Not described: the comparisons, find and the other searches, begin/end, and a view of a wide string.
 (call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEcvSt17basic_string_viewIcS2_EEv" (returns void (into 0 8 (owned 1 shared))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
 (call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKcm" (returns void (into 0 8 (from-arg 1 0 shared))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (addr char) (value unsigned_long)))
+(call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKc" (returns void (into 0 8 (from-arg 1 0 shared))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (cstr char)))
 (call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
 (call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE4sizeEv" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
 (call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE6lengthEv" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
