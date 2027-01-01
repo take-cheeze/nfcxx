@@ -264,6 +264,9 @@ struct X64Emit : Emit {
         t(w ? "\tvmovd " : "\tvmovq "), r(i.a, 16), comma(), r(i.d, w ? 4 : 8);
         return nl();
       case VBits: t("\tvpmovmskb "), r(i.a, 16), comma(), r(i.d, 4); return nl();
+      case VFma:   // vfmadd213: d = d * c + b, d tied to a; AT&T order: src2, src1, dest (the addend, the second mul operand)
+        t(i.size == S ? "\tvfmadd213ps " : "\tvfmadd213pd "), rm(i.b, z), comma(), rm(i.c, z), comma(), rm(i.d, z);
+        return nl();
       case VHalf: t("\tvextracti128 $1, "), r(i.a, 32); break;
       case VPair: t("\tvinserti128 $1, "), r(i.b, 16), comma(), r(i.a, 32); break;
       case VMull: t("\tvpmulld "), src(i, i.b, z), comma(), r(i.a, z); break;

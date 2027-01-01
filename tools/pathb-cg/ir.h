@@ -80,6 +80,7 @@ enum VOp : uint8_t {
   VShufb,                // AVX: the bytes of a at the places that b says, 0 where the top bit of b's is set (pshufb, on an X; or on each half of a Y)
   VGather,               // AVX2: the 4 bytes at b + 4 * each lane of a (a lane of w with a sign; b: an address)
   VBits,                 // x86-64: the top bits of the 16 bytes of a, as a w (pmovmskb)
+  VFma,                  // x86-64, FMA, VEX only: a * b + aux (the addend), as Fma (opt.cpp's contract_vec_fma)
 };
 enum : uint8_t { LaneB = None + 1, LaneH };   // lanes of one or two bytes (Ins::acls of a Vec)
 

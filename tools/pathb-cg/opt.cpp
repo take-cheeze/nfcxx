@@ -5211,6 +5211,36 @@ static bool contract_fma(Fn &f, const Options &opt) {
   return any;
 }
 
+// The vector form of contract_fma: a VAdd of a VMul (float lanes only) into one VFma (vfmadd213ps/pd, rounded once),
+// in a wide block only, so the instruction is VEX. The same -ffp-contract=fast gate as the scalar one.
+static bool contract_vec_fma(Fn &f, const Options &opt) {
+  if (!opt.fma || opt.arch != X64 || opt.ia32 || opt.words()) return false;
+  auto def = [&](Ref r) -> const Ins * {
+    if (r <= 0 || (size_t)r >= f.tmp.size() || f.tmp[r].blk < 0 || f.tmp[r].ins < 0) return nullptr;
+    return &f.blk[f.tmp[r].blk].ins[(size_t)f.tmp[r].ins];
+  };
+  bool any = false;
+  for (int32_t bi : f.order) {
+    if (!f.blk[bi].wide) continue;
+    for (Ins &i : f.blk[bi].ins) {
+      if (i.op != Vec || i.cc != VAdd || (i.acls != S && i.acls != D)) continue;
+      const Ins *m = def(i.a);
+      Ref addend = i.b;
+      if (!m || m->op != Vec || m->cc != VMul || m->acls != i.acls) {
+        m = def(i.b);
+        addend = i.a;
+      }
+      if (!m || m->op != Vec || m->cc != VMul || m->acls != i.acls) continue;
+      i.cc = VFma;
+      i.a = m->a;
+      i.b = m->b;
+      i.aux = addend;
+      any = true;
+    }
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   {
     const auto &sizes = m.sizes ? *m.sizes : m.symsize;
@@ -5368,7 +5398,9 @@ void optimize(Module &m, Fn &f) {
       loops = has_loops(f);
     }
   }
-  if (contract_fma(f, opt)) {
+  bool contracted = contract_fma(f, opt);
+  contracted = contract_vec_fma(f, opt) || contracted;
+  if (contracted) {
     Opt o(f, opt.ptr(), &m);
     o.gvn();
     if (o.changed) {

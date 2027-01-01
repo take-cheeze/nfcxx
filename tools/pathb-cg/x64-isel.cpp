@@ -795,6 +795,16 @@ struct X64Sel : Sel {
         MIns o = make(MVec, i.cls, i.to);
         o.cc = i.cc;
         o.size = i.acls;
+        if (i.cc == VFma) {   // vfmadd213: d = d * c + b, d tied to a (the first mul operand), b the addend (aux), c the second
+          o.tied = true;
+          o.amem = true;
+          o.bmem = true;
+          o.cmem = true;
+          o.a = use(i.a, (uint8_t)X);
+          o.b = use(i.aux, (uint8_t)X);
+          o.c = use(i.b, (uint8_t)X);
+          return out(o);
+        }
         if (i.cc == VConst) {
           int64_t lo = f.num(i.a), hi = f.num(i.b);
           o.op = MImm;

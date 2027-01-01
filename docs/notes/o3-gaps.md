@@ -38,16 +38,17 @@ See section 1 below: `scripts/pathb-cc.rb` maps `-O*` onto the IR passes, the in
 `--optsize` and vectorizing, and the driver threads `optlvl` into `pb_flags` (and the
 `scripts/nfcxx-pathb.rb` twin) when it is not `-O2`. Covered by `tests/pathb-optlvl/run.sh`.
 
-## Done: FMA contraction (scalar)
+## Done: FMA contraction (scalar and vector)
 
 `tools/pathb-cg/opt.cpp`'s `contract_fma` turns `a * b + c` (an `Add` whose one operand is a
 `Mul` of the same class) into one `Fma` instruction (`vfmadd213sd`/`vfmadd213ss`, rounded once),
-run after vectorization so vectorized loops keep their vectors. It is gated on `--fma` in
-`pathb-cg`, which the driver emits only when the `-m` options have FMA (`-mfma`, or a `-march=`
-with FMA; `PathbOptions.fma?`) **and** `-ffp-contract=fast` (`scripts/pathb-cc.rb`): contraction
-changes the rounding, so neither flag alone is enough. Subtractions are not contracted (no FMA
-form without negating the addend), and vector FMA is still missing. Covered by
-`tests/pathb-fma/run.sh`.
+and `contract_vec_fma` does the same for a vectorized `VAdd` of a `VMul` (float lanes only, in a
+wide block) into a `VFma` (`vfmadd213ps`/`vfmadd213pd`). Both run after vectorization so
+vectorized loops keep their vectors. They are gated on `--fma` in `pathb-cg`, which the driver
+emits only when the `-m` options have FMA (`-mfma`, or a `-march=` with FMA;
+`PathbOptions.fma?`) **and** `-ffp-contract=fast` (`scripts/pathb-cc.rb`): contraction changes
+the rounding, so neither flag alone is enough. Subtractions are not contracted (no FMA form
+without negating the addend). Covered by `tests/pathb-fma/run.sh`.
 
 ## Still missing, by ROI
 
@@ -97,8 +98,8 @@ branch weighting, or hot/cold splitting.
 
 AVX2 32-byte vectors only — no AVX-512 64-byte vectors, no gathers/scatters for computed indices
 (`docs/notes/pathb-cg.md`), no arm64 vectorizer at all. Many loops stay scalar (calls, second exits,
-alias uncertainty, 64-bit mul/shift, conditional stores under SSE2). Scalar FMA contraction is done
-(see "Done: FMA contraction" below); vector FMA is not.
+alias uncertainty, 64-bit mul/shift, conditional stores under SSE2). FMA contraction (scalar and
+vector) is done (see "Done: FMA contraction" below).
 
 ### 7. No instruction scheduling
 
@@ -119,5 +120,5 @@ pressure (`docs/notes/pathb-egraph.md:308-317`).
 On the gcc backend, `-O3` now reaches GCC/Clang as given (with `-fwrapv -fno-strict-aliasing`,
 which the generated C needs). On Path B, expect roughly a QBE-like `-O2` with a good but limited
 vectorizer: the missing `-O3`-class items are Path B levels, general unrolling, PRE/cross-block
-memory optimization, IPA specialization, PGO, AVX-512/gathers, vector FMA, arm64
+memory optimization, IPA specialization, PGO, AVX-512/gathers, arm64
 vectorization, and instruction scheduling.

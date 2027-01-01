@@ -20,6 +20,12 @@ grep -q 'vfmadd213sd' "$work/fma.s" && grep -q 'vfmadd213ss' "$work/fma.s"; chec
 grep -q 'mulsd' "$work/plain.s" && grep -q 'addsd' "$work/plain.s"; check "plain keeps mul and add" $?
 # The contracted code computes the same values (within the single rounding FMA does)
 cc -c "$work/fma.s" -o "$work/fma.o" && cc -lm "$here/main.c" "$work/fma.o" -o "$work/fma-test" && "$work/fma-test"; check "contracted code computes fma values" $?
+# Vector FMA: a vectorized mul + add becomes one vfmadd213pd, only with --fma -V -Y
+"$cg" -V -Y --fma -o "$work/vfma.s" "$here/vfma.ssa"; check "--fma -V -Y compiles" $?
+grep -q 'vfmadd213pd' "$work/vfma.s"; check "vector loop contracts to vfmadd213pd" $?
+"$cg" -V -Y -o "$work/vplain.s" "$here/vfma.ssa"; check "-V -Y compiles" $?
+! grep -q 'vfmadd213' "$work/vplain.s" && grep -q 'vmulpd' "$work/vplain.s"; check "without --fma the vector loop keeps vmulpd" $?
+cc -c "$work/vfma.s" -o "$work/vfma.o" && cc "$here/vfma-main.c" "$work/vfma.o" -lm -o "$work/vfma-test" && "$work/vfma-test"; check "vector FMA computes fma values" $?
 # The driver's -m options: -mfma (and -march= with FMA) yield --fma; -mno-fma and a plain -mavx2 do not
 ruby -I"$repo/scripts" -e '
 require "pathb-options"
