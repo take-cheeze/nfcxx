@@ -1937,33 +1937,140 @@
     constants: { USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol('USE_MAIN_CONTEXT_DEFAULT_LOADER'), DONT_CONTEXTIFY: Symbol('DONT_CONTEXTIFY') }
   };
 
-  // readline: an interface that reports closed; questions and lines need a terminal
-  function Interface(opts) {
+  // stdin: fd 0 as a Readable. The native reader starts the first time process.stdin is used.
+  var stdinStream = null;
+  globalThis.__stdinEvent = function (type, bytes, err) {
+    if (!stdinStream) return;
+    if (type === 'data') stdinStream.push(Buffer.from(new Uint8Array(bytes)));
+    else if (type === 'end') stdinStream.push(null);
+    else { var e = new Error('read ' + err); e.code = err; e.syscall = 'read'; e.errno = err; stdinStream.emit('error', e); }
+  };
+  Object.defineProperty(globalThis.process, 'stdin', {
+    configurable: true, enumerable: true,
+    get: function () {
+      if (!stdinStream) {
+        stdinStream = new __builtinModules.stream.Readable({ read: function () {} });
+        stdinStream.fd = 0;
+        var kind = __stdinStart();
+        if (kind === 'tty') stdinStream.isTTY = true;
+      }
+      return stdinStream;
+    }
+  });
+
+  // readline: lines from an input stream, with question(), prompt(), line and close events, and for await over the lines.
+  // A terminal is not emulated: the lines are read as they come, with no editing or history.
+  var Interface = function (input, output, completer, terminal) {
     EE.call(this);
-    this.terminal = false; this.line = ''; this.closed = false;
-    this._prompt = (opts && opts.prompt) || '> ';
-  }
+    var opts = input;
+    var isOptions = input && typeof input === 'object' && typeof input.on !== 'function' && 'input' in input;
+    if (!isOptions) opts = { input: input, output: output, terminal: terminal };
+    this.input = opts.input || null;
+    this.output = opts.output || null;
+    this.terminal = !!opts.terminal;
+    this.line = '';
+    this.closed = false;
+    this._prompt = typeof opts.prompt === 'string' ? opts.prompt : '> ';
+    this._buf = '';
+    this._questionCb = null;
+    this._iter = false; this._queue = []; this._waiters = [];
+    var self = this;
+    if (this.input) {
+      this._onData = function (chunk) { self._data(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')); };
+      this._onEnd = function () { self._end(); };
+      this.input.on('data', this._onData);
+      this.input.on('end', this._onEnd);
+    }
+  };
   Interface.prototype = Object.create(EE.prototype);
   Interface.prototype.constructor = Interface;
-  Interface.prototype.close = function () { if (!this.closed) { this.closed = true; this.emit('close'); } };
-  Interface.prototype.setPrompt = function (p) { this._prompt = p; };
-  Interface.prototype.getPrompt = function () { return this._prompt; };
-  Interface.prototype.prompt = function () {};
-  Interface.prototype.question = function (q, cb) {};
-  Interface.prototype.write = function () {};
-  Interface.prototype.pause = function () { return this; };
-  Interface.prototype.resume = function () { return this; };
-  Interface.prototype[Symbol.asyncIterator] = function () {
-    return { next: function () { return Promise.resolve({ value: undefined, done: true }); }, return: function () { return Promise.resolve({ done: true }); } };
+  Interface.prototype._data = function (s) {
+    this._buf += s;
+    var parts = this._buf.split(/\r\n|\n|\r/);
+    this._buf = parts.pop();
+    for (var i = 0; i < parts.length && !this.closed; i++) this._line(parts[i]);
   };
+  Interface.prototype._end = function () {
+    if (this._buf.length && !this.closed) { var l = this._buf; this._buf = ''; this._line(l); }
+    this.close();
+  };
+  Interface.prototype._line = function (l) {
+    if (this._iter) {
+      if (this._waiters.length) this._waiters.shift()({ value: l, done: false });
+      else this._queue.push(l);
+    }
+    if (this._questionCb) {
+      var cb = this._questionCb;
+      this._questionCb = null;
+      cb(l);
+    } else {
+      this.emit('line', l);
+    }
+  };
+  Interface.prototype._write = function (s) { if (this.output && typeof this.output.write === 'function') this.output.write(s); };
+  Interface.prototype.question = function (query, opts, cb) {
+    if (typeof opts === 'function') cb = opts;
+    if (this.closed) { var e = new Error('readline was closed'); e.code = 'ERR_USE_AFTER_CLOSE'; throw e; }
+    if (this._questionCb) { this.prompt(); return; }
+    this._questionCb = cb;
+    this._write(String(query));
+  };
+  Interface.prototype.prompt = function () {
+    if (this.closed) { var e = new Error('readline was closed'); e.code = 'ERR_USE_AFTER_CLOSE'; throw e; }
+    this._write(this._prompt);
+  };
+  Interface.prototype.setPrompt = function (p) { this._prompt = String(p); };
+  Interface.prototype.getPrompt = function () { return this._prompt; };
+  Interface.prototype.write = function (d) {
+    if (this.closed) { var e = new Error('readline was closed'); e.code = 'ERR_USE_AFTER_CLOSE'; throw e; }
+    if (d !== undefined && d !== null) this._data(String(d));
+  };
+  Interface.prototype.pause = function () { if (this.input && this.input.pause) this.input.pause(); this.emit('pause'); return this; };
+  Interface.prototype.resume = function () { if (this.input && this.input.resume) this.input.resume(); this.emit('resume'); return this; };
+  Interface.prototype.close = function () {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.input) { this.input.removeListener('data', this._onData); this.input.removeListener('end', this._onEnd); }
+    if (this.input && this.input.pause) this.input.pause();
+    this.emit('close');
+    var ws = this._waiters; this._waiters = [];
+    ws.forEach(function (w) { w({ value: undefined, done: true }); });
+  };
+  Interface.prototype[Symbol.asyncIterator] = function () {
+    var self = this;
+    self._iter = true;
+    var it = {
+      next: function () {
+        if (self._queue.length) return Promise.resolve({ value: self._queue.shift(), done: false });
+        if (self.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise(function (res) { self._waiters.push(res); });
+      },
+      return: function () { self.close(); return Promise.resolve({ value: undefined, done: true }); }
+    };
+    it[Symbol.asyncIterator] = function () { return this; };
+    return it;
+  };
+  function createInterface(input, output, completer, terminal) { return new Interface(input, output, completer, terminal); }
   __builtinModules.readline = {
     Interface: Interface,
-    createInterface: function (opts) { return new Interface(opts); },
+    createInterface: createInterface,
     clearLine: function (s, d, cb) { if (cb) cb(); return true; },
     clearScreenDown: function (s, cb) { if (cb) cb(); return true; },
     cursorTo: function (s, x, y, cb) { if (typeof y === 'function') y(); else if (cb) cb(); return true; },
     moveCursor: function (s, dx, dy, cb) { if (cb) cb(); return true; },
     emitKeypressEvents: function () {}
+  };
+  // readline/promises: question returns a promise of the answer
+  function PInterface(input, output, completer, terminal) { Interface.call(this, input, output, completer, terminal); }
+  PInterface.prototype = Object.create(Interface.prototype);
+  PInterface.prototype.constructor = PInterface;
+  PInterface.prototype.question = function (query, opts) {
+    var self = this;
+    return new Promise(function (res) { Interface.prototype.question.call(self, query, res); });
+  };
+  __builtinModules['readline/promises'] = {
+    Interface: PInterface,
+    createInterface: function (input, output, completer, terminal) { return new PInterface(input, output, completer, terminal); }
   };
 
   // dns: lookup through uv_getaddrinfo (see the __dnsLookup native). Record queries (resolve4 and the rest) need c-ares,

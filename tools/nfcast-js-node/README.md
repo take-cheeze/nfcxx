@@ -34,13 +34,13 @@ Node 22 is required for the comparison: the tests print what Node prints.
   hostname check; `rejectUnauthorized`, `servername`, and server `key`/`cert` work. Writes made before the handshake is done are queued.
 - `vm`: a context is an engine realm (`State::create_realm`) with its own built-ins and no `require` or `console`. Sandbox
   values are copied in before each run and the globals a run made are copied back after it. `runInContext`, `runInNewContext`,
-  `Script`, `compileFunction`, `isContext`. `readline` (an interface that reports closed: no terminal),
+  `Script`, `compileFunction`, `isContext`. `readline` and `readline/promises` over `process.stdin` (fd 0 read with libuv: a tty, a pipe, or a file through `uv_fs_read`): lines, `question`, `prompt`, `line` and `close` events, and `for await`. No terminal editing or history,
   `dns` (`lookup` through `uv_getaddrinfo`, with `family`, `all` and `hints`; record queries such as `resolve4` need c-ares and throw ENOTSUP), `querystring`, `v8.getHeapStatistics`, and `http2` constants (no transport).
 
 ## Not yet
 
 `fork` (no IPC channel), an HTTP/2 transport, `vm` sync between runs (a closure that writes a global later does not reach the
-sandbox until the next run), record queries (`resolve*`), and an interactive readline. `run_tests.sh` makes a throwaway
+sandbox until the next run), record queries (`resolve*`), and terminal editing in readline. `run_tests.sh` makes a throwaway
 self-signed certificate in `tests/tls/work` with the `openssl` command; that folder is not committed. The sweep loads all 174 packages in `sweep/pkgs.txt`; `sweep/results.txt` has the per-package result.
 
 Buffer and util.inspect are subsets: write range checks and Node's column layout are missing.

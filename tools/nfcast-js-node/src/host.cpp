@@ -200,6 +200,51 @@ static void net_emit(int id, const char* type, Value a, Value b) {
   if (res.status == Result::Error) fatal(res);
 }
 static NetSock* net_new() { NetSock* s = new NetSock(); s->id = g_nextSock++; uv_tcp_init(L, &s->h); s->h.data = s; g_socks[s->id] = s; return s; }
+// ---- stdin: fd 0 read with the libuv handle that fits it (tty or pipe stream; a file read with uv_fs_read).
+// Events go to globalThis.__stdinEvent(type, bytes): "data", "end", "error" (message).
+static uv_tty_t g_stdinTty;
+static uv_pipe_t g_stdinPipe;
+static int g_stdinKind = 0;  // 0 none, 1 tty, 2 pipe, 3 file
+static uv_fs_t g_stdinFsReq;
+static int64_t g_stdinOffset = 0;
+static void stdin_emit(const char* type, Value b, const std::string& err) {
+  State& S = *G;
+  Ref rb(S, b);
+  Value fn = S.get_global("__stdinEvent");
+  std::vector<Value> args = {S.str(type), rb.get(), S.str(err)};
+  Result res = S.call(fn, Value(), args);
+  if (res.status == Result::Error) fatal(res);
+}
+static void stdin_stream_read(uv_stream_t* st, ssize_t n, const uv_buf_t* b) {
+  if (n > 0) stdin_emit("data", G->array_buffer(b->base, (size_t)n), "");
+  else if (n == UV_EOF) { uv_read_stop(st); stdin_emit("end", Value(), ""); }
+  else if (n < 0) { uv_read_stop(st); stdin_emit("error", Value(), uv_err_name((int)n)); }
+  std::free(b->base);
+}
+static void stdin_fs_next();
+static void stdin_fs_done(uv_fs_t* req) {
+  ssize_t n = uv_fs_get_result(req);
+  uv_fs_req_cleanup(req);
+  if (n > 0) {
+    // the buffer is freed with the chunk once it is copied into JavaScript
+    std::vector<char>* chunk = (std::vector<char>*)req->data;
+    chunk->resize((size_t)n);
+    g_stdinOffset += n;
+    stdin_emit("data", G->array_buffer(chunk->data(), chunk->size()), "");
+    delete chunk;
+    stdin_fs_next();
+  } else if (n == 0) {
+    stdin_emit("end", Value(), "");
+  } else {
+    stdin_emit("error", Value(), uv_err_name((int)n));
+  }
+}
+static void stdin_fs_next() {
+  std::vector<char>* chunk = new std::vector<char>(16384);
+  uv_buf_t buf = uv_buf_init(chunk->data(), chunk->size());
+  g_stdinFsReq.data = chunk;
+  uv_fs_read(L, &g_stdinFsReq, 0, &buf, 1, g_stdinOffset, stdin_fs_done);
+}
 // ---- dns (see the __dnsLookup native)
 struct DnsReq { uv_getaddrinfo_t req; int id = 0; };
 static std::map<int, DnsReq*> g_dns;
@@ -687,6 +732,28 @@ int main(int argc, char** argv) {
   }));
   S.set_global("__cwd", S.native("__cwd", [](State& S, const CallArgs&, void*) {
     return NRes::ret(S.str(fs::current_path().string()));
+  }));
+  // ---- stdin natives: __stdinStart() -> the kind of fd 0 ("tty", "pipe" or "file"), and it starts reading
+  S.set_global("__stdinStart", S.native("__stdinStart", [](State& S, const CallArgs&, void*) {
+    if (g_stdinKind != 0) return NRes::ret(S.str(g_stdinKind == 1 ? "tty" : g_stdinKind == 2 ? "pipe" : "file"));
+    uv_handle_type t = uv_guess_handle(0);
+    if (t == UV_TTY) {
+      uv_tty_init(L, &g_stdinTty, 0, 1);
+      g_stdinKind = 1;
+      uv_read_start((uv_stream_t*)&g_stdinTty, child_alloc, stdin_stream_read);
+      return NRes::ret(S.str("tty"));
+    }
+    if (t == UV_NAMED_PIPE) {
+      uv_pipe_init(L, &g_stdinPipe, 0);
+      uv_pipe_open(&g_stdinPipe, 0);
+      g_stdinKind = 2;
+      uv_read_start((uv_stream_t*)&g_stdinPipe, child_alloc, stdin_stream_read);
+      return NRes::ret(S.str("pipe"));
+    }
+    g_stdinKind = 3;
+    g_stdinFsReq.data = nullptr;
+    stdin_fs_next();
+    return NRes::ret(S.str("file"));
   }));
   // ---- dns: uv_getaddrinfo on libuv's worker threads. __dnsLookup(id, host, family, flags) -> 0 when started;
   // the answer comes back as __dnsDone(id, error name or "", JSON list of [address, family]).
