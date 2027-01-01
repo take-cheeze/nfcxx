@@ -1651,7 +1651,14 @@ Object.const_set(["Oth", "er"].join, 1)'
   # FLONUM: a lowered program calls the runtime's function of its own value of FLONUM (a runtime of the other does not
   # link), and a Float is decoded in place (a rotate of the word) unless --no-flonum
   printf 'def t(x) = x * 2.5\nt(1.5)\n' > "$work/isflonum.rb"
-  for form in "isflonum:mrbbc_abi_flonum:1" "isflonum --no-flonum:mrbbc_abi_boxed_flt:0"; do
+  # the 4-byte layout has no FLONUM (and no such call), and its Symbol word keeps two low bits
+  isflonum_forms=("isflonum:mrbbc_abi_flonum:1" "isflonum --no-flonum:mrbbc_abi_boxed_flt:0")
+  symbol_mask=7
+  if [ "$VALUE" != 8 ]; then
+    isflonum_forms=()
+    symbol_mask=3
+  fi
+  for form in "${isflonum_forms[@]}"; do
     # shellcheck disable=SC2086
     aryinc_ir ${form%%:*} > "$work/flonum.ir" || fail=1
     rest=${form#*:}
@@ -1661,7 +1668,7 @@ Object.const_set(["Oth", "er"].join, 1)'
       fail=1
     fi
   done
-  # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's low bits (three, FLONUM) against 2, which a test of
+  # a Symbol is of Symbol alone: x.is_a?(Symbol) is in place and tests the word's low bits (three with FLONUM) against 2, which a test of
   # another class does too (a Symbol is of none of them); not in a program that sets Symbol (or a computed name) by name, with --module or with
   # --no-isa-inline (isa_inline_symbol.rb and isa_inline_symbol_shadow.rb run such programs)
   printf 'def t(x) = x.is_a?(Symbol)\nt(1)\n' > "$work/isasym.rb"
@@ -1671,7 +1678,7 @@ Object.const_set(["Oth", "er"].join, 1)'
     # shellcheck disable=SC2086
     aryinc_ir ${form%%:*} > "$work/isacls.ir" || fail=1
     got=$(awk '/&"mrbbc_reflect(_u)?"/ { at = NR } /\(label "ok/ && at && NR - at <= 3 { n++ } END { print n + 0 }' "$work/isacls.ir")
-    syms=$(awk '/\(and [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 7\)\)/ { at = NR } /bool \(eq [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 2\)\)/ && at && NR - at == 1 { n++ } END { print n + 0 }' "$work/isacls.ir")
+    syms=$(awk -v m="$symbol_mask" '$0 ~ ("\\(and [a-z_ ]+ %[a-z0-9_.]+ \\(const [a-z_ ]+ " m "\\)\\)") { at = NR } /bool \(eq [a-z_ ]+ %[a-z0-9_.]+ \(const [a-z_ ]+ 2\)\)/ && at && NR - at == 1 { n++ } END { print n + 0 }' "$work/isacls.ir")
     if [ "$got" != "${form#*:}" ] || [ "$syms" != "${form#*:}" ]; then
       echo "FAIL Symbol class test: ${form%%:*} has $got in place with $syms test(s) of a Symbol's word, expected ${form#*:}"
       fail=1
