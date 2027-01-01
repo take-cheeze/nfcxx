@@ -653,7 +653,7 @@ while !args.empty?
                else "inline,hoist-pure"
                end
     end
-    vectorize = 0 if %w[-O0 -Og].include?(optlvl) && vectorize_given != 1
+    vectorize = 0 if optlvl == "-Og" && vectorize_given != 1  # (-O0 keeps vectorizing for now: -O0 with it off broke thread_local in a new thread, cxx-driver; under investigation)
   when /\A-O/ then die("pathb-cc: #{x}: only -O, -O0, -O1, -O2, -O3, -O4, -Os, -Og, -Oz")
   when "--vectorize" then vectorize = 1; vectorize_given = 1
   when "--no-vectorize" then vectorize = 0; vectorize_given = 1
