@@ -15324,14 +15324,32 @@ void mrbbc_nokey(const MV *kdict) {
   if (hash_of(kdict)->len != 0) mrbbc_raise("ArgumentError", "no keywords accepted");
 }
 
-void mrbbc_hash_new(MV *dst, long cap) {
-  MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + hash_inline_bytes(cap));
-  MV v;
-  memset(h, 0, sizeof *h);
+static inline void hash_init_fields(MHash *h, long len, long cap, MV *keys, MV *vals) {
+  h->len = len;
+  h->cap = cap;
+  h->keys = keys;
+  h->vals = vals;
   h->dflt = nil_value();
-  hash_room(h, cap, 1);
-  v = ptr_value(MRBBC_HASH, h);
-  rc_fput(dst, v);
+  h->cls = NULL;
+  h->idx = NULL;
+  h->idx_cap = 0;
+  h->idx_n = 0;
+  memset(&h->fl, 0, sizeof h->fl);
+}
+
+void mrbbc_hash_new(MV *dst, long cap) {
+  size_t extra = hash_inline_bytes(cap);
+  MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + extra);
+  MV *keys = NULL, *vals = NULL;
+  long hcap = 0;
+  if (extra != 0) {
+    hcap = cap;
+    keys = (MV *)(void *)(h + 1);
+    vals = keys + cap + 1;
+  }
+  hash_init_fields(h, 0, hcap, keys, vals);
+  if (__builtin_expect(cap > HASH_INLINE_MAX, 0)) hash_room(h, cap, 0);
+  rc_fput(dst, ptr_value(MRBBC_HASH, h));
 }
 
 static __attribute__((noinline)) void hash_lit_slow(MV *dst, MV *tmp, const MV *pairs, long n) {
@@ -15342,55 +15360,59 @@ static __attribute__((noinline)) void hash_lit_slow(MV *dst, MV *tmp, const MV *
 }
 
 void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n) {
-#if MRBBC_VALUE != 16
-  if (n > 0 && n <= HASH_INLINE_MAX && n <= 8) {
-    long i;
-    for (i = 0; i < n; i++) {
-      if ((pairs[2 * i].w & 3) != 2) {
-        hash_lit_slow(dst, tmp, pairs, n);
-        return;
-      }
+#if MRBBC_VALUE != 16 && HASH_INLINE_MAX > 0
+  if (__builtin_expect(n > 0 && n <= HASH_INLINE_MAX && n <= 8, 1)) {
+    if (n == 1) {
+      if (__builtin_expect((pairs[0].w & 3) != 2, 0)) goto slow;
+    } else if (n == 2) {
+      if (__builtin_expect((((pairs[0].w ^ 2) | (pairs[2].w ^ 2)) & 3) != 0, 0)) goto slow;
+    } else {
+      MRBBC_WORD bad = 0;
+      long i;
+      for (i = 0; i < n; i++) bad |= (pairs[2 * i].w ^ 2);
+      if (__builtin_expect((bad & 3) != 0, 0)) goto slow;
     }
     {
-      MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + hash_inline_bytes(n));
-      MV *keys, *vals;
-      long len = 0;
-      memset(h, 0, sizeof *h);
-      h->dflt = nil_value();
-      h->cap = n;
-      keys = (MV *)(void *)(h + 1);
-      vals = keys + n + 1;
-      h->keys = keys;
-      h->vals = vals;
-      for (i = 0; i < n; i++) {
-        MV k = pairs[2 * i], v = pairs[2 * i + 1];
-        if (len > 0) {
+      MHash *h = gc_alloc_dirty(GC_HASH, sizeof *h + (size_t)(n + 1) * 2 * sizeof(MV));
+      MV *keys = (MV *)(void *)(h + 1);
+      MV *vals = keys + n + 1;
+      hash_init_fields(h, n, n, keys, vals);
+      keys[0] = pairs[0];
+      if (n == 1) {
+        rc_push_item(&vals[0], pairs[1]);
+      } else if (n == 2) {
+        MV k1 = pairs[2];
+        if (__builtin_expect(pairs[0].w != k1.w, 1)) {
+          rc_push_item(&vals[0], pairs[1]);
+          keys[1] = k1;
+          rc_push_item(&vals[1], pairs[3]);
+        } else {
+          h->len = 1;
+          rc_push_item(&vals[0], pairs[3]);
+        }
+      } else {
+        long i, len = 1;
+        rc_push_item(&vals[0], pairs[1]);
+        for (i = 1; i < n; i++) {
+          MV k = pairs[2 * i], v = pairs[2 * i + 1];
           long j;
-          for (j = 0; j < len; j++) {
-            if (keys[j].w == k.w) {
-              rc_set_item(&vals[j], v);
-              goto next_pair;
-            }
+          for (j = 0; j < len && keys[j].w != k.w; j++) {}
+          if (__builtin_expect(j == len, 1)) {
+            keys[len] = k;
+            rc_push_item(&vals[len], v);
+            len++;
+          } else {
+            rc_set_item(&vals[j], v);
           }
         }
-#if RC_COUNT_ON
-        keys[len] = nil_value();
-        vals[len] = nil_value();
-        rc_push_item(&keys[len], k);
-        rc_push_item(&vals[len], v);
-#else
-        keys[len] = k;
-        vals[len] = v;
-#endif
-        len++;
-      next_pair:;
+        h->len = len;
       }
-      h->len = len;
       GC_REMEMBER(h);
       rc_fput(dst, ptr_value(MRBBC_HASH, h));
       return;
     }
   }
+slow:
 #endif
   hash_lit_slow(dst, tmp, pairs, n);
 }
@@ -19209,29 +19231,35 @@ int mrbbc_slice_at(MV *a, int exclude) {
 static __attribute__((noinline)) void getidx_rest(MV *dst, const MV *recv, const MV *idx);
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
 #if MRBBC_VALUE != 16
-  if ((idx->w & 3) == 2 && is_hash(recv)) {
+  MRBBC_WORD kw = idx->w;
+  if (__builtin_expect((kw & 3) == 2, 1)) {
     /* Leaf fast path for Hash#[Symbol] on a small plain Hash (avoids getidx_rest's 184-byte stack frame). */
-    const MHash *h = hash_of(recv);
-    if (h->cls == NULL && h->len < HASH_INDEX_MIN && !h->fl.ident) {
-      const MV *keys = h->keys;
+    MRBBC_WORD rw = recv->w;
+    if (__builtin_expect((rw & 3) == 0 && rw > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)rw - 1)->kind == GC_HASH, 1)) {
+      const MHash *h = (const MHash *)(uintptr_t)rw;
       const long n = h->len;
-      long k;
-      for (k = 0; k < n; k++) {
-        if (keys[k].w == idx->w) {
-          rc_fput(dst, h->vals[k]);
+      if (__builtin_expect(h->cls == NULL && (unsigned long)n < HASH_INDEX_MIN && !h->fl.ident, 1)) {
+        const MV *keys = h->keys;
+        long k;
+        for (k = 0; k < n; k++) {
+          if (keys[k].w == kw) {
+            rc_fput(dst, h->vals[k]);
+            return;
+          }
+        }
+        if (__builtin_expect(!h->fl.has_dflt && h->dflt.w == MRBBC_W_NIL, 1)) {
+          rc_fput(dst, nil_value());
           return;
         }
       }
-      if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
-        rc_fput(dst, nil_value());
-        return;
-      }
     }
+    getidx_rest(dst, recv, idx);
+    return;
   }
-  if (recv->w & idx->w & 1) {
+  if (recv->w & kw & 1) {
     /* Integer#[](n) of two small Integers (the case below, first: an emulator's `data[8]`, which the lowered code does not
      * read in place) */
-    const int64_t x = (int64_t)((SWord)recv->w >> 1), n = (int64_t)((SWord)idx->w >> 1);
+    const int64_t x = (int64_t)((SWord)recv->w >> 1), n = (int64_t)((SWord)kw >> 1);
     rc_fput(dst, int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1)));
     return;
   }
