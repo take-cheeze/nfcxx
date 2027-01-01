@@ -23,6 +23,12 @@ It exits 1 or 3 and writes nothing when `pathb-borrowck` rejects or refuses the 
   failure or divergence.
 - Integers are Lean's fixed-width ones; a struct is a `structure` (Rust field names come from mrustc's HIR dump), a
   Rust tuple a product.
+- A Rust enum (the checker gives only its size) is a record of the parts the program reads and writes, named by
+  offset and type: `b0_uint8` is usually the tag. A function that would need two types in the same bytes is left out.
+- A C++ method takes `this` as a reference parameter. A constructor returns the object it makes, and must give every
+  member a value.
+- Rust's drops run nothing here, so in a program with a `Drop` of its own the functions that drop a value are left
+  out.
 - A block of the IR entered from several places is a definition of its own, `f.joinN` or `f.loopN`; loops are
   `partial_fixpoint`, which needs no termination proof. Assignments nothing reads are removed, so the numbers count
   the blocks that are left.
@@ -61,9 +67,9 @@ specifications of the checked operations and of division.
 ## Left out
 
 A function outside the subset is left out with the reason, and so is each function that calls it: pointers kept in
-memory, arithmetic on pointers, C++ pointer parameters, arrays, globals, floating point, enums, indirect and library
-calls (but `wrapping_*` and unsigned `saturating_*`), mutual recursion, and a program with too many paths to write
-out. Rust's `main` is usually left out (`println!`).
+memory, arithmetic on pointers, C++ pointer parameters other than `this`, arrays, slices, globals, floating point,
+unions, C++ exceptions, indirect and library calls (but `wrapping_*`, unsigned `saturating_*` and arithmetic through
+references to integers), mutual recursion, and a program with too many paths to write out. Rust's `main` is usually left out (`println!`).
 
 **References are taken to be distinct.** A call inside the program that passes one object twice and writes it is
 rejected or left out; a theorem says nothing about a caller outside that does.
