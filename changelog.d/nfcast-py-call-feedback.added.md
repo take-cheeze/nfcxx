@@ -1,0 +1,1 @@
+nfcast-py: feedback before taking CALL/CALL_KW/CALL_EX caches (profile callee kind for `State::feedback_warm` agreeing observations, re-profile on kind change, give up on ineligible callees). Host check for a callee switch and a native-only site.
