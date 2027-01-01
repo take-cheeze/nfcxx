@@ -202,7 +202,8 @@ struct LowerOptions {
   // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline
   // for the common receivers (an Array, String or Hash, or a small Integer); any other receiver calls the runtime.
   bool no_isa_inline = false;
-  // ITER_RANGE_STEP off (--no-iter-range-step): the step of each's loop over a Range is always the runtime's (mrbbc_it_each).
+  // ITER_RANGE_STEP off (--no-iter-range-step): the step of each's loop over a Range and of Integer#step's loop is always
+  // the runtime's (mrbbc_it_each, mrbbc_it_next).
   bool no_iter_range_step = false;
   // ITER_RANGE_TEMP off (--no-iter-range-temp): the Range of `(a..b).each { }` is always made
   bool no_iter_range_temp = false;
@@ -231,6 +232,9 @@ struct LowerOptions {
   // FE_SELF_SITE off (--no-fe-self-site): a method's fast code in place at a call on self (FE_INLINE) tests the class and the
   // slot count of its receiver again, as at any other call, though the body's IVAR_DIRECT guard has tested that object
   bool no_fe_self_site = false;
+  // FE_LAST_WRITE off (--no-fe-last-write): fast code that writes keeps an undo entry for every write, also for one past
+  // which no way through the code leaves.
+  bool no_fe_last_write = false;
   // ATTR_SELF_SITE off (--no-attr-self-site): a call on self of no argument whose name the program has a reader for has
   // no ATTR_SITE cell: it looks the method up (its inline cache is of one receiver object, not of a class)
   bool no_attr_self_site = false;

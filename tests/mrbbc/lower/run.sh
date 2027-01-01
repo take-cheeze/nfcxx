@@ -2320,6 +2320,12 @@ RUBY
     done
   done <<'TABLE'
 to_f|flt|v.to_f|
+times|exact:Array|[v] * 3|
+times_zeros|exact:Array|[0] * 16|
+times_join|none|[v] * ","|
+times_value|none|[v] * v|
+times_other|none|v * 3|
+own_times|none|[v] * 3|class Array; def *(o) = 1; end
 to_i|int|v.to_i|
 not|bool|!v|
 ne|bool|v != 1|
@@ -2332,6 +2338,18 @@ member|none|v.to_f|S = Struct.new(:to_f)
 alias|none|v.to_f|class B; def z = 1; alias to_f z; end
 reader|none|v.to_f|class B; attr_reader :to_f; end
 TABLE
+fi
+
+# FE_LAST_WRITE: fast_entry_last_write.rb's fast code has no undo entry for a write past which nothing leaves (the program
+# itself checks that the entries that matter are there), and --no-fe-last-write has one for every write
+if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ fast_entry_last_write == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/felw.rite" "$dir/fast_entry_last_write.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/felw.rite" 2> /dev/null | grep -c '(const long 16)))')
+  off=$("$work/lower" --value="$VALUE" --no-fe-last-write "$work/felw.rite" 2> /dev/null | grep -c '(const long 16)))')
+  if [ "$on" -lt 1 ] || [ "$off" -le "$on" ]; then
+    echo "FAIL fe_last_write: $on undo entries in fast_entry_last_write, $off with --no-fe-last-write (some, and more with the switch, expected)"
+    fail=1
+  fi
 fi
 
 # UNPACK_KINDS: what a multiple assignment reads from an Array literal or a frozen constant Array has the element's kind;
@@ -3062,6 +3080,17 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ core_redef == $MRBBC_LOWER_ONLY ]]; then
   done
   if ! cr_lower "$work/core_redef_new.rite" > "$work/core_redef.ir" 2> /dev/null || [ ! -s "$work/core_redef.ir" ]; then
     echo "FAIL core_redef: a program with new methods on core classes is not lowered"
+    fail=1
+  fi
+fi
+
+# ITER_RANGE_STEP: the loop of Integer#step tests the slot's kind (the words of MRBBC_IT_STEP1 and STEP2) and steps there;
+# --no-iter-range-step leaves every step to the runtime (iter_int_step*.rb run the programs that leave that path).
+if { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ iter_int_step == $MRBBC_LOWER_ONLY ]]; } && [ "$VALUE" = "$POINTER" ] && [ -z "$RC_COUNTS" ]; then
+  mrbc -o "$work/int_step.rite" "$dir/iter_int_step.rb" > /dev/null 2>&1
+  int_step_count() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/int_step.rite" 2> /dev/null | grep -cE '\(eq (long|int) %[0-9]+ \(const (long|int) (31|33)\)\)'; }
+  if [ "$(int_step_count)" -lt 2 ] || [ "$(int_step_count --no-iter-range-step)" != 0 ]; then
+    echo "FAIL iter_int_step: Integer#step's loop does not step in the lowered code, or does with --no-iter-range-step"
     fail=1
   fi
 fi

@@ -1782,8 +1782,11 @@ spells it) has a kind whatever its receiver is: `!` and `!=` give true or false,
 `cos` and `atan2` a Float. `==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
 `>=` may also be nil (`Module#<`), and have no kind in a program with `method_missing`; two numbers compare to true or
 false. A receiver that may have readers made at run time is not covered, nor is one that may reach `method_missing`.
+An Array (exactly one: a literal's, or a variable the flow has as one) times an Integer is a new Array (`[0] * 16`), where
+no `*` of the program's or a native's can be the Array's.
 `--no-flow-core-results` turns it off. Variables with a kind: optcarrot's PPU 23 of 70 before, 35 after; DOOM's Renderer
-10 of 47 before, 13 after.
+10 of 47 before, 13 after (before `Array#*`). With `Array#*`, optcarrot's `@bg_pixels`, `@output_color` and `@sp_map` are
+Arrays and its frame is 0.8M instructions shorter (33.3M in all).
 
 `UNPACK_KINDS`: what a multiple assignment reads from an Array (`AREF`) has the element's kind, and nil past the end, when
 the Array is (1) a literal made in the same straight line that nothing but these reads has used since, and that no block reads
@@ -6639,6 +6642,14 @@ the last, the lowered code stores the argument and the next value itself; the la
 receiver are the runtime's step. The slots are the runtime's own (written by `mrbbc_it_begin` only), so no program can
 break the test; it is off for counting runtimes, the 16-byte layout and the size builds (`iter_range_step.rb`).
 
+The same rule steps `Integer#step` going up (`a.step(b) { }` and `a.step(b, s) { }`; optcarrot's `0.step(248, 8)` in
+the PPU's loop): when `st[9]` is the site's `MRBBC_IT_STEP1` or `STEP2`, the value, the limit and the step are small
+Integers, the step is positive, the value is not past the limit and the next one is small too (the tagged sum does not
+wrap), the loop stores the argument and the next value itself. A step down, the end and every other receiver (a Float
+limit, a program's own `step`, which `mrbbc_it_begin` answers 0 for) take the runtime or the call as before. optcarrot:
+33.39M to 32.99M instructions a frame with an `always_inline` of SPLICE_SAME's pair copy, about 0.1M of it (`iter_int_step.rb`,
+`iter_int_step_redef.rb`).
+
 **Range facts of doubles in `pathb-qbe-emit.rb`.** `to_i` tests the double against ±4e18 and then converts with `cf2i`,
 whose own trap test can never fire there. The emitter keeps, within a run of statements without a label, a loop or a
 `(set ...)`: the registers that are an exact constant double (`i2f` of a constant, now a copy of the double), the bool
@@ -7410,6 +7421,15 @@ program that `FAST_ENTRY` and `IVAR_DIRECT` did not already use, and each has a 
 - **`RAW_SLOT`**: fast code keeps a slot's word as it read it (8: a Float kept unboxed, 12: unset) while the uses are tests that
   leave on both anyway (a small integer's, an object's kind) or the truth of a word nothing reads again. Any other use, a
   jump and a label settle the word first (`settle`: 8 leaves, 12 becomes nil); the liveness is `arrs_liveness`'s.
+- **`FE_LAST_WRITE`** (`--no-fe-last-write` turns it off): a write of fast code past which no way through it leaves has no
+  entry in the undo log, since nothing takes the log back then (`ary << v` at the end of a method is the common one). Only at
+  a call site's own copy and in a method's own fast entry: a `mrb_mN_fe` function logs every write, as its caller may leave
+  after it returns. `fast_entry_last_write.rb` is the program that needs the entries that stay; the block of optcarrot's
+  scanline is 0.65 million instructions a frame shorter.
+- **No solid read before the first store**: a variable the flow proves set (`ivar_solid_id`) is read with no test for an
+  unset slot, but not in a body an `initialize` runs, at a read that may come before the store (`g_flow.init_read`; any
+  reader there too). The fast code once gave the unset slot's raw word there, which crashed
+  (`fast_entry_init_unset.rb`).
 - **`CONST_SITE`**: a constant read in a lexical scope (`mrbbc_getconst_lex`) has a 32-byte cell that names the entry of the
   runtime's constant cache that answered it and the method epoch then. The lowered code takes the entry's value while the
   epoch is the cell's and the entry still has the cell's keys; `mrbbc_getconst_lex_c` fills the cell. Every definition and
