@@ -1880,18 +1880,61 @@
 (function () {
   var EE = __builtinModules.events;
 
-  // vm: code runs in the one global scope (no separate contexts)
-  function Script(code) { this.code = String(code); }
+  // vm: a context is a realm (its own built-ins, no require or console). Sandbox properties are copied in before each
+  // run and the globals the run created are copied back after it. Between runs the sandbox and the context are separate
+  // objects, so a closure that writes a global later does not reach the sandbox until the next run.
+  var contexts = new WeakMap();   // sandbox -> { realm, global, builtins }
+  function vmError(type, msg) { var e = new (globalThis[type] || Error)(msg); return e; }
+  function Script(code, opts) {
+    this.code = String(code);
+    this.filename = (opts && typeof opts === 'object' && opts.filename) || (typeof opts === 'string' ? opts : 'evalmachine.<anonymous>');
+  }
   Script.prototype.runInThisContext = function () { return (0, eval)(this.code); };
-  function notSupported(name) {
-    return function () { var e = new Error('vm.' + name + ' (separate contexts) is not supported by nfcast-node'); e.code = 'ERR_NOT_SUPPORTED'; throw e; };
+  Script.prototype.runInContext = function (ctx) { return runInContext(this.code, ctx, this.filename); };
+  Script.prototype.runInNewContext = function (sandbox, opts) { return runInNewContext(this.code, sandbox, opts || this.filename); };
+  Script.prototype.createCachedData = function () { return Buffer.alloc(0); };
+  function createContext(sandbox) {
+    if (sandbox === undefined) sandbox = {};
+    if (sandbox === null || (typeof sandbox !== 'object' && typeof sandbox !== 'function')) {
+      var te = new TypeError('The "contextObject" argument must be of type object'); te.code = 'ERR_INVALID_ARG_TYPE'; throw te;
+    }
+    if (contexts.has(sandbox)) return sandbox;
+    var realm = __vmNewRealm();
+    var g = __vmGlobal(realm);
+    var builtins = new Set(Object.getOwnPropertyNames(g));
+    contexts.set(sandbox, { realm: realm, global: g, builtins: builtins });
+    return sandbox;
+  }
+  function runInContext(code, sandbox, filename) {
+    var c = contexts.get(sandbox);
+    if (!c) { var te = new TypeError('The "contextifiedObject" argument must be an vm.Context'); te.code = 'ERR_INVALID_ARG_TYPE'; throw te; }
+    var g = c.global;
+    Object.keys(sandbox).forEach(function (k) { g[k] = sandbox[k]; });
+    try {
+      return __vmRun(c.realm, String(code), filename);
+    } finally {
+      Object.getOwnPropertyNames(g).forEach(function (k) {
+        if (!c.builtins.has(k)) sandbox[k] = g[k];
+      });
+    }
+  }
+  function runInNewContext(code, sandbox, opts) {
+    var ctx = sandbox === undefined ? {} : sandbox;
+    createContext(ctx);
+    return runInContext(code, ctx, typeof opts === 'string' ? opts : opts && opts.filename);
   }
   __builtinModules.vm = {
     Script: Script,
-    runInThisContext: function (code) { return new Script(code).runInThisContext(); },
-    runInNewContext: notSupported('runInNewContext'),
-    createContext: notSupported('createContext'),
-    isContext: function () { return false; }
+    createContext: createContext,
+    isContext: function (o) { return contexts.has(o); },
+    runInContext: function (code, ctx, opts) { return runInContext(String(code), ctx, typeof opts === 'string' ? opts : opts && opts.filename); },
+    runInNewContext: runInNewContext,
+    runInThisContext: function (code, opts) { return new Script(code, opts).runInThisContext(); },
+    compileFunction: function (code, params, opts) {
+      return Function.apply(null, (params || []).concat([String(code)]));
+    },
+    measureMemory: function () { return Promise.resolve({ total: { jsMemoryEstimate: 0, jsMemoryRange: [0, 0] } }); },
+    constants: { USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol('USE_MAIN_CONTEXT_DEFAULT_LOADER'), DONT_CONTEXTIFY: Symbol('DONT_CONTEXTIFY') }
   };
 
   // readline: an interface that reports closed; questions and lines need a terminal
@@ -1923,19 +1966,41 @@
     emitKeypressEvents: function () {}
   };
 
-  // dns: lookup answers for localhost from the loopback; other names need a resolver, which is not implemented
-  function lookupError(host, cb) {
-    var e = new Error('getaddrinfo ENOTFOUND ' + host);
-    e.code = 'ENOTFOUND'; e.errno = 'ENOTFOUND'; e.syscall = 'getaddrinfo'; e.hostname = host;
-    cb(e);
+  // dns: lookup through uv_getaddrinfo (see the __dnsLookup native). Record queries (resolve4 and the rest) need c-ares,
+  // which libuv does not include, so they fail with ENOTSUP.
+  var dnsPending = Object.create(null), dnsNext = 1;
+  globalThis.__dnsDone = function (id, errName, json) {
+    var p = dnsPending[id];
+    if (!p) return;
+    delete dnsPending[id];
+    if (errName) {
+      var e = new Error('getaddrinfo ' + errName + ' ' + p.host);
+      e.code = errName; e.errno = errName; e.syscall = 'getaddrinfo'; e.hostname = p.host;
+      p.cb(e);
+    } else {
+      p.cb(null, JSON.parse(json));
+    }
+  };
+  function lookupAll(host, family, flags, cb) {
+    var id = dnsNext++;
+    dnsPending[id] = { host: host, cb: cb };
+    var r = __dnsLookup(id, String(host), family | 0, flags | 0);
+    if (typeof r === 'string') {
+      delete dnsPending[id];
+      process.nextTick(function () { var e = new Error('getaddrinfo ' + r + ' ' + host); e.code = r; e.errno = r; e.syscall = 'getaddrinfo'; e.hostname = host; cb(e); });
+    }
   }
   function lookup(host, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
     if (typeof opts === 'number') opts = { family: opts };
     opts = opts || {};
-    process.nextTick(function () {
-      if (host === 'localhost') cb(null, '127.0.0.1', 4);
-      else lookupError(host, function (e) { cb(e); });
+    var family = opts.family === 'IPv4' ? 4 : opts.family === 'IPv6' ? 6 : (opts.family | 0);
+    var flags = (opts.hints | 0);
+    lookupAll(host, family, flags, function (e, list) {
+      if (e) return cb(e);
+      if (opts.all) return cb(null, list.map(function (x) { return { address: x[0], family: x[1] }; }));
+      if (!list.length) { var ne = new Error('getaddrinfo ENOTFOUND ' + host); ne.code = 'ENOTFOUND'; ne.errno = 'ENOTFOUND'; ne.syscall = 'getaddrinfo'; ne.hostname = host; return cb(ne); }
+      cb(null, list[0][0], list[0][1]);
     });
   }
   function resolve(host, rrtype, cb) {
@@ -1946,9 +2011,10 @@
     lookup: lookup, resolve: resolve,
     ADDRCONFIG: 32, V4MAPPED: 8, ALL: 16,
     promises: {
-      lookup: function (host, opts) { return new Promise(function (res, rej) { lookup(host, opts, function (e, a, f) { if (e) rej(e); else res({ address: a, family: f }); }); }); }
+      lookup: function (host, opts) { return new Promise(function (res, rej) { lookup(host, opts, function (e, a, f) { if (e) rej(e); else if (Array.isArray(a)) res(a); else res({ address: a, family: f }); }); }); }
     }
   };
+
 })();
 
 // ---- net, http, https, tls over the libuv TCP natives and the streaming HTTP/1 parser ----
@@ -1973,6 +2039,7 @@
   function Socket(id) {
     EE.call(this);
     this._id = id; this._enc = null; this.destroyed = false; this.connecting = false;
+    this._tlsMode = false; this._tlsSecure = false; this._tlsQueue = []; this._tls = 0; this._tlsClient = null;
     this.readable = true; this.writable = true; this.bytesWritten = 0;
     this.remoteAddress = undefined; this.remotePort = undefined;
     objs[id] = this;
@@ -1990,7 +2057,11 @@
     if (this.destroyed || !this.writable) { var e = new Error('This socket has been ended by the other party'); e.code = 'EPIPE'; if (cb) process.nextTick(function () { cb(e); }); return false; }
     var b = typeof chunk === 'string' ? Buffer.from(chunk, enc) : Buffer.from(chunk);
     this.bytesWritten += b.length;
-    __netWrite(this._id, b);
+    if (this._tlsMode) {
+      if (this._tlsSecure) __tlsWrite(this._tls, b); else this._tlsQueue.push({ data: b });
+    } else {
+      __netWrite(this._id, b);
+    }
     if (cb) process.nextTick(cb);
     return true;
   };
@@ -1998,15 +2069,24 @@
     if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
     if (typeof enc === 'function') { cb = enc; enc = undefined; }
     if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
-    if (this.writable && !this.destroyed) { this.writable = false; __netEnd(this._id); }
+    if (this.writable && !this.destroyed) {
+      this.writable = false;
+      if (this._tlsMode && !this._tlsSecure) this._tlsQueue.push({ end: true });
+      else this._finishWrite();
+    }
     if (cb) this.once('finish', cb);
     var self = this;
     process.nextTick(function () { self.emit('finish'); if (!self.readable) self.destroy(); });
     return this;
   };
+  Socket.prototype._finishWrite = function () {
+    if (this._tlsMode) __tlsEnd(this._tls);
+    __netEnd(this._id);
+  };
   Socket.prototype.destroy = function (err) {
     if (this.destroyed) return this;
     this.destroyed = true; this.readable = false; this.writable = false;
+    if (this._tls) { __tlsFree(this._tls); this._tls = 0; }
     __netClose(this._id);
     var self = this;
     process.nextTick(function () {
@@ -2026,9 +2106,43 @@
   Socket.prototype._onEvent = function (type, a) {
     if (type === 'connect') {
       this.connecting = false;
-      var addr = JSON.parse(__netAddress(this._id) || 'null');
       this.remoteAddress = '127.0.0.1'; this.remotePort = this._port;
+      if (this._tlsClient) { var o = this._tlsClient; this._tlsClient = null; this._startTls(false, o); return; }
       this.emit('connect'); this.emit('ready');
+    } else if (type === 'data') {
+      if (this._tls) __tlsFeed(this._tls, a); else this._onData(a);
+    } else if (type === 'end') {
+      if (this._tlsMode) { this._onTls('end'); return; }
+      this.readable = false;
+      this.emit('end');
+      if (!this.writable) this.destroy();
+      else { var self = this; this.once('finish', function () { self.destroy(); }); }
+    } else if (type === 'error') {
+      this.connecting = false;
+      this.destroy(codeError(a));
+    }
+  };
+  Socket.prototype._startTls = function (server, o) {
+    o = o || {};
+    this._isServer = server;
+    var name = server ? '' : (o.servername || o.host || '');
+    var verify = server ? false : o.rejectUnauthorized !== false;
+    var r = __tlsCreate(this._id, server, name, verify, pemOf(o.ca), pemOf(o.cert), pemOf(o.key));
+    if (typeof r === 'string') { var e = new Error(r); e.code = 'ERR_TLS_CERT'; this.destroy(e); return; }
+    this._tls = r;
+    tlsObjs[r] = this;
+    if (!server) __tlsFeed(r, new Uint8Array(0));   // sends the ClientHello
+  };
+  Socket.prototype._onTls = function (type, a, b) {
+    if (type === 'secure') {
+      this._tlsSecure = true;
+      var info = JSON.parse(__tlsInfo(this._tls));
+      this.authorized = info.authorized; this.authorizationError = info.authorizationError;
+      this.encrypted = true; this.alpnProtocol = false;
+      this._tlsInfo = info;
+      var q = this._tlsQueue; this._tlsQueue = [];
+      for (var i = 0; i < q.length; i++) { if (q[i].end) this._finishWrite(); else __tlsWrite(this._tls, q[i].data); }
+      this.emit(this._isServer ? 'secure' : 'secureConnect');
     } else if (type === 'data') {
       this._onData(a);
     } else if (type === 'end') {
@@ -2038,7 +2152,8 @@
       else { var self = this; this.once('finish', function () { self.destroy(); }); }
     } else if (type === 'error') {
       this.connecting = false;
-      this.destroy(codeError(a));
+      var err = new Error(a); err.code = b || 'EPROTO';
+      this.destroy(err);
     }
   };
   Socket.prototype.connect = function (port, host, cb) {
@@ -2109,7 +2224,8 @@
   Server.prototype.unref = function () { return this; };
   Server.prototype._onEvent = function (type, a) {
     if (type === 'accept') {
-      var s = new Socket(a);
+      var s = this._tlsOpts ? new TLSSocket(a, this._tlsOpts) : new Socket(a);
+      if (this._tlsOpts) s._startTls(true, this._tlsOpts);
       this.emit('connection', s);
     } else if (type === 'error') {
       this.emit('error', codeError(a, 'listen'));
@@ -2132,17 +2248,71 @@
   };
   __builtinModules.net = net;
 
-  // ---- tls (not implemented: no TLS library is linked) ----
-  function notSupported(what) {
-    return function () { var e = new Error(what + ' is not supported by nfcast-node (no TLS)'); e.code = 'ERR_NOT_SUPPORTED'; throw e; };
+  // ---- tls: TLSSocket is a Socket in TLS mode (see Socket.prototype._onTls); the handshake runs in the native side
+  var tlsObjs = Object.create(null);
+  globalThis.__tlsEvent = function (id, type, a, b) {
+    var s = tlsObjs[id];
+    if (!s) return;
+    s._onTls(type, a, b);
+  };
+  function pemOf(v) {
+    if (v === undefined || v === null) return undefined;
+    if (Array.isArray(v)) return v.map(function (x) { return pemOf(x); }).join('\n');
+    if (typeof v === 'string') return v;
+    return Buffer.from(v).toString('utf8');
   }
-  __builtinModules.tls = {
-    connect: notSupported('tls.connect'), createServer: notSupported('tls.createServer'),
-    createSecureContext: notSupported('tls.createSecureContext'),
-    Socket: function TLSSocket() { notSupported('tls.Socket')(); },
-    TLSSocket: function TLSSocket() { notSupported('tls.TLSSocket')(); },
+  function TLSSocket(id, opts) {
+    Socket.call(this, id);
+    this._tlsMode = true; this._tlsOpts = opts || {};
+    this.encrypted = true; this.authorized = false; this.authorizationError = null;
+  }
+  TLSSocket.prototype = Object.create(Socket.prototype);
+  TLSSocket.prototype.constructor = TLSSocket;
+  TLSSocket.prototype.getPeerCertificate = function () {
+    var i = this._tlsInfo;
+    return i ? { subject: i.subject, issuer: i.issuer } : {};
+  };
+  TLSSocket.prototype.getProtocol = function () { return this._tlsInfo ? this._tlsInfo.protocol : null; };
+  TLSSocket.prototype.getCipher = function () { return this._tlsInfo ? { name: this._tlsInfo.cipher } : null; };
+  TLSSocket.prototype.setServername = function () {};
+
+  function tlsConnect(args) {
+    args = Array.prototype.slice.call(args);
+    var cb = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
+    var port, host, o = {};
+    if (args[0] !== null && typeof args[0] === 'object') {
+      o = Object.assign({}, args[0]);
+      port = o.port;
+    } else {
+      port = args[0];
+      if (typeof args[1] === 'string') { host = args[1]; if (args[2] && typeof args[2] === 'object') o = Object.assign({}, args[2]); }
+      else if (args[1] && typeof args[1] === 'object') o = Object.assign({}, args[1]);
+    }
+    host = host || o.host || 'localhost';
+    o.host = host; o.port = port;
+    var sock = new TLSSocket(-1, o);
+    delete objs[-1];
+    if (cb) sock.once('secureConnect', cb);
+    sock.connecting = true;
+    sock._tlsClient = o;
+    process.nextTick(function () { connectSocket(sock, port, host); });
+    return sock;
+  }
+  function TLSServer(opts, handler) {
+    Server.call(this, opts, handler);
+    this._tlsOpts = typeof opts === 'function' || !opts ? {} : opts;
+  }
+  TLSServer.prototype = Object.create(Server.prototype);
+  TLSServer.prototype.constructor = TLSServer;
+
+  var tlsmod = {
+    connect: function () { return tlsConnect(arguments); },
+    createServer: function (opts, handler) { return new TLSServer(opts, handler); },
+    createSecureContext: function (o) { return { options: o || {}, context: {} }; },
+    TLSSocket: TLSSocket, Server: TLSServer,
     DEFAULT_MIN_VERSION: 'TLSv1.2', DEFAULT_MAX_VERSION: 'TLSv1.3'
   };
+  __builtinModules.tls = tlsmod;
 
   // ---- http ----
   var STATUS_CODES_HOLDER;
@@ -2352,13 +2522,15 @@
     this._started = true;
     var self = this;
     var body = Buffer.concat(this._body);
-    var sock = net.connect(this.port, this.host);
+    var sock = this._secure
+      ? tlsmod.connect(Object.assign({}, this._tlsOpts, { host: this.host, port: this.port }))
+      : net.connect(this.port, this.host);
     this.socket = sock;
     var pid = __httpNew(true);
     var st = clientState[pid] = { kind: 'client', sock: sock, req: this, res: null, pid: pid };
-    sock.on('connect', function () {
+    sock.on(this._secure ? 'secureConnect' : 'connect', function () {
       var hasHost = self.hasHeader('host');
-      if (!hasHost) self.setHeader('Host', self.host + (self.port === 80 ? '' : ':' + self.port));
+      if (!hasHost) self.setHeader('Host', self.host + (self.port === (self._secure ? 443 : 80) ? '' : ':' + self.port));
       if (body.length && !self.hasHeader('content-length')) self.setHeader('Content-Length', body.length);
       if (!self.hasHeader('connection')) self.setHeader('Connection', 'close');
       var head = self.method + ' ' + self.path + ' HTTP/1.1\r\n' + self._headBlock().join('\r\n') + '\r\n\r\n';
@@ -2367,7 +2539,7 @@
     });
     sock.on('data', function (d) { __httpFeed(pid, d); });
     sock.on('end', function () { __httpFeed(pid, Buffer.alloc(0)); });
-    sock.on('close', function () { if (clientState[pid]) { delete clientState[pid]; __httpFree(pid); } });
+    sock.on('close', function () { if (clientState[pid]) { delete clientState[pid]; __httpFree(pid); } sock.destroy(); });
     sock.on('error', function (e) { self.emit('error', e); });
   };
 
@@ -2375,22 +2547,30 @@
     var opts;
     if (typeof input === 'string' || (input && typeof input.href === 'string')) {
       var u = new URL(String(input.href || input));
-      opts = { protocol: u.protocol, hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), path: u.pathname + u.search };
+      var secure = u.protocol === 'https:';
+      opts = { protocol: u.protocol, hostname: u.hostname, port: u.port || (secure ? 443 : 80), path: u.pathname + u.search };
       if (typeof options === 'object' && options !== null && typeof options !== 'function') Object.assign(opts, options);
     } else {
       opts = Object.assign({}, input);
     }
-    if (typeof options === 'function' || options === undefined) options = null;
     return opts;
   }
-  function request(input, options, cb) {
+  function makeRequest(input, options, cb, secureDefault) {
     if (typeof options === 'function') { cb = options; options = undefined; }
     var opts = parseTarget(input, options);
-    if (opts.protocol && opts.protocol !== 'http:') {
-      var e = new Error('Protocol "' + opts.protocol + '" not supported by nfcast-node'); e.code = 'ERR_INVALID_PROTOCOL'; throw e;
+    var proto = opts.protocol || (secureDefault ? 'https:' : 'http:');
+    if (proto !== 'http:' && proto !== 'https:') {
+      var e = new Error('Protocol "' + proto + '" not supported. Expected "' + (secureDefault ? 'https:' : 'http:') + '"'); e.code = 'ERR_INVALID_PROTOCOL'; throw e;
     }
-    return new ClientRequest(opts, cb);
+    var secure = proto === 'https:';
+    if (opts.port === undefined) opts.port = secure ? 443 : 80;
+    if (opts.hostname === undefined && opts.host !== undefined) opts.hostname = opts.host;
+    var req = new ClientRequest(opts, cb);
+    req._secure = secure;
+    req._tlsOpts = opts;
+    return req;
   }
+  function request(input, options, cb) { return makeRequest(input, options, cb, false); }
   function get(input, options, cb) {
     var req = request(input, options, cb);
     req.end();
@@ -2413,12 +2593,16 @@
   };
   __builtinModules.http = http;
 
-  // https: the client and server need TLS, which is not linked
+  // https: the same requests and servers over TLS
   __builtinModules.https = {
     Agent: Agent, globalAgent: http.globalAgent,
-    request: function () { return notSupported('https.request')(); },
-    get: function () { return notSupported('https.get')(); },
-    createServer: function () { return notSupported('https.createServer')(); }
+    request: function (input, options, cb) { return makeRequest(input, options, cb, true); },
+    get: function (input, options, cb) { var r = makeRequest(input, options, cb, true); r.end(); return r; },
+    createServer: function (opts, handler) {
+      var s = new Server_http(opts, handler);
+      s._tlsOpts = typeof opts === 'function' || !opts ? {} : opts;
+      return s;
+    }
   };
 })();
 

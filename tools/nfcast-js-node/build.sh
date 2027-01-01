@@ -14,5 +14,5 @@ for f in "$repo"/lib/ast/js/*.cpp; do
   fi
 done
 c++ -std=c++17 -O1 -I "$repo/lib/ast/js" "$here/src/host.cpp" "$out"/engine/*.o \
-  -luv -lcrypto -lhttp_parser -ldl -o "$out/nfcast-node"
+  -luv -lssl -lcrypto -lhttp_parser -ldl -o "$out/nfcast-node"
 echo "built $out/nfcast-node"

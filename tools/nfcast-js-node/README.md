@@ -28,14 +28,19 @@ Node 22 is required for the comparison: the tests print what Node prints.
 - `child_process`: `spawn`, `exec`, `execFile` with pipes, stdin, signals and `cwd`/`env`, and the synchronous
   `spawnSync`, `execSync`, `execFileSync`. Children are `uv_spawn` processes; `spawnSync` runs its own loop.
 - `net`: TCP clients and servers over libuv (IPv4 and `localhost`).
-- `http`: servers and clients over `net`. Requests and responses are parsed by the streaming http_parser, linked as `tools/phpfe` does;
-  `https` and `tls` throw `ERR_NOT_SUPPORTED` (no TLS library is linked).
-- `vm` (`runInThisContext` only, through indirect eval), `readline` (an interface that reports closed: no terminal),
-  `dns` (`lookup` answers `localhost` only), `querystring`, `v8.getHeapStatistics`, and `http2` constants (no transport).
+- `http`: servers and clients over `net`. Requests and responses are parsed by the streaming http_parser, linked as `tools/phpfe` does.
+- `tls` and `https`: OpenSSL (`libssl`, as the Ruby `openssl` gem links it). The handshake and records run through memory BIOs,
+  and the ciphertext moves over the socket's libuv writes. Clients verify against `ca`, or the system roots, with the
+  hostname check; `rejectUnauthorized`, `servername`, and server `key`/`cert` work. Writes made before the handshake is done are queued.
+- `vm`: a context is an engine realm (`State::create_realm`) with its own built-ins and no `require` or `console`. Sandbox
+  values are copied in before each run and the globals a run made are copied back after it. `runInContext`, `runInNewContext`,
+  `Script`, `compileFunction`, `isContext`. `readline` (an interface that reports closed: no terminal),
+  `dns` (`lookup` through `uv_getaddrinfo`, with `family`, `all` and `hints`; record queries such as `resolve4` need c-ares and throw ENOTSUP), `querystring`, `v8.getHeapStatistics`, and `http2` constants (no transport).
 
 ## Not yet
 
-`fork` (no IPC channel), TLS and HTTP/2 transports, `vm` contexts other than the global one, DNS resolution beyond `localhost`,
-and an interactive readline. The sweep loads all 174 packages in `sweep/pkgs.txt`; `sweep/results.txt` has the per-package result.
+`fork` (no IPC channel), an HTTP/2 transport, `vm` sync between runs (a closure that writes a global later does not reach the
+sandbox until the next run), record queries (`resolve*`), and an interactive readline. `run_tests.sh` makes a throwaway
+self-signed certificate in `tests/tls/work` with the `openssl` command; that folder is not committed. The sweep loads all 174 packages in `sweep/pkgs.txt`; `sweep/results.txt` has the per-package result.
 
 Buffer and util.inspect are subsets: write range checks and Node's column layout are missing.

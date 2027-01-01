@@ -7,6 +7,9 @@ host=${NFCAST_HOST:-$here/build/nfcast-node}
 prelude=$here/src/prelude.js
 export NFCAST_NM=${NFCAST_NM:-$(dirname "$node_bin")/../lib/node_modules/npm/node_modules}
 pass=0; fail=0
+# a throwaway self-signed certificate for localhost, made here so that no key is committed
+mkdir -p "$here/tests/tls/work"
+[ -f "$here/tests/tls/work/cert.pem" ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$here/tests/tls/work/key.pem" -out "$here/tests/tls/work/cert.pem" -days 3650 -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
 check() { # dir, file
   (cd "$here/tests/$1" && "$node_bin" "$2" > /tmp/nfcast-n.$$ 2>&1; "$host" "$prelude" "$2" > /tmp/nfcast-f.$$ 2>&1)
   if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    $1/$2"
@@ -31,6 +34,9 @@ check net t_http.js
 check resolve t_resolve.js
 check qs t_qs.js
 check v8 t_v8.js
+check vm t_vm.js
+check tls t_tls.js
+check dns t_dns.js
 check nodeio t_misc.js
 # readline and its interface stub: Node needs a real input stream, so this one is compared with a checked-in file
 (cd "$here/tests/nodeio" && "$host" "$prelude" t_readline_stub.js > /tmp/nfcast-f.$ 2>&1)
