@@ -597,6 +597,13 @@ of sections and runs.
 
   The stage is 13 ms after these (16 to 13 in alternating runs of 21; the link 64 to 61 ms). A smaller state of a
   thread is what would gain more: the start is still a fifth of the stage.
+- The state is smaller since (ACCESSOR_CELL, `docs/notes/mrbbc-pathb.md`): the sites of one accessor share a cell where
+  the cells are a thread's own, and nfld's state went from 3.35 MB to 1.36 MB. The debug link 66 to 63 ms and its
+  merge 12 to 10 ms, the RISC-V link 120 to 113 ms (21 alternating runs); on one thread they are not slower (109 and
+  109 ms, 190 and 185 ms).
+- `nfld_relocs` and the RISC-V routines read an address that is in the Array's word without the runtime's call
+  (`mrbbc_int_read_here`), and the place of a merged string is looked up inside the loop: the three functions' share of
+  a debug link's samples 22.1% to 20.9% (three profiles each).
 
 ### What threads did not help
 

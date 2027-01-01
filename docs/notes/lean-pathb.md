@@ -309,7 +309,7 @@ Not done, and why:
 
 ## Lean AOT comparison, tail calls, liveness (2026-12-01, third round)
 
-Reference: Lean 4.14.0 (the pinned toolchain) compiled through its own C backend, `lean -c` plus
+Reference: Lean 4.14.0 (the pinned toolchain at the time) compiled through its own C backend, `lean -c` plus
 `cc -O2`. Workloads are real Lean sources (`fib 32`, a 3M-step tail loop, 5M constructor allocations
 through `@[noinline]` helpers); the LCNF dumps come from `LeanPathB.Export.exportLeanPathB` (run with
 `#eval` from a file that imports `LeanPathB`). Times are best of 9, wall clock, including process start.

@@ -13,7 +13,7 @@ auxiliary they reference (worklist), walks post-pass `Code`, and writes one
 `(lcnf TOOLCHAIN)` header plus one `(fun ...)` form per declaration. Anything
 outside the lowered subset throws `refused: <reason>`.
 
-Lowering map (verified against `ppDecl'` on 4.14.0):
+Lowering map (first verified against `ppDecl'` on 4.14.0; `lean/` is on 4.37.1):
 - `LitValue.natVal v` (small) as the value of a `let` is `(const SLOT v)`; a
   bigger literal is refused (bignum consts).
 - `instOfNatNat [n]` is an alias (same slot, OfNat is identity at runtime).
@@ -426,7 +426,7 @@ private def isIOAction (n : Name) : Bool :=
   n == ``IO.print || n == ``IO.println || n == ``IO.eprintln || n == ``IO.getEnv ||
   n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep || n == ``IO.FS.readFile || n == ``IO.FS.writeFile
 
-/-- `Nat.repr` (its `implemented_by` target, private in Lean 4.14): the decimal String of a Nat, emitted as `USize.repr`. -/
+/-- `Nat.repr` (its `implemented_by` target, private in Lean): the decimal String of a Nat, emitted as `USize.repr`. -/
 private def natReprFast : Name := ``Nat.reprFast
 
 private def exceptAppName : Name := Name.mkSimple "__except_applicative"

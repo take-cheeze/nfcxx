@@ -14,7 +14,7 @@ instruction form that is not in Doppio's allowed list, and declares `Small.fn.<f
 namespace ProvedCode.Text
 
 asm_text_open Small from "../asm/MANIFEST"
-  sha256 "a3d747ca27ae7787ac5f44b5849dfc57434aa82ce4d42bbfe59356ba18299457"
+  sha256 "a7f8f6535e91ca0764c4b7ba4f63e48cc7e4adb12d4c1a0a44a2470a874e5142"
   allowed "../.lake/packages/doppio/tools/asmread/allowed-instructions.tsv"
   outside ["abort"]
 

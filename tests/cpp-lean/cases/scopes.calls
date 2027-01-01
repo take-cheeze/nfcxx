@@ -1,0 +1,17 @@
+shadow 7
+inner 1
+inner -1
+nest 0
+nest 13
+alias 5
+truth 0 0
+truth 5 0
+truth 0 -9
+truth 3 3
+through 4
+total 0
+total 100
+side 3
+big -1 1
+big 123456789012 99
+big -500 7

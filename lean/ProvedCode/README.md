@@ -18,11 +18,11 @@ takes the address of a result word in `%rdi` and of the argument words in `%rsi`
 written the result, 0 when it gives up (the boxed path then runs). The theorems are about the unboxed entries, as
 `asm_text` reads them from `asm/`:
 
-- `ProvedCode.isSmall_meets` (`ProvedCode/IsSmall.lean`), about `asm/leanf_10_ub.s`: called under the System V
+- `ProvedCode.isSmall_meets` (`ProvedCode/IsSmall.lean`), about `asm/leanf_6_ub.s`: called under the System V
   convention with an argument word that is a `Nat` below `2^63`, the function returns to its caller, `%rax` is 1, the
   result word holds 1 if `isSmall a` and 0 if not, it needs no stack, and it reads and writes nothing but the argument
   word, the result word and its return address.
-- `ProvedCode.clampAdd_meets` (`ProvedCode/ClampAdd.lean`), about `asm/leanf_3_ub.s`: with two argument words below
+- `ProvedCode.clampAdd_meets` (`ProvedCode/ClampAdd.lean`), about `asm/leanf_7_ub.s`: with two argument words below
   `2^63`, the function returns; if `a + b < 2^63` then `%rax` is 1 and the result word holds `clampAdd a b`; if not,
   `%rax` is 0 and the result word is untouched. It uses 8 bytes of stack, restores `%rbp` and the other callee-saved
   registers, and never reaches the `callq abort` it contains.
@@ -47,7 +47,7 @@ unchanged, and every memory access on the way lies in the bytes the contract nam
   | `ud2` after `callq abort` | removed (Kraken has no `ud2`) | yes |
   | `ret` | `retq` | no |
   | `.cfi_*` | removed (the reader allows no such directive) | no instruction bytes; no unwind tables |
-  | `.Lxbb342` | `leanf_3_ub__b1` (the reader wants `<function>__<name>`; numbered within the function) | no |
+  | `.Lxbb342` | `leanf_7_ub__b1` (the reader wants `<function>__<name>`; numbered within the function) | no |
   | `/* end function */` | removed (only `#` comments are read) | no |
 
   So a program that wants the proved code must assemble the files of `asm/` in the place of the module's own two
@@ -57,13 +57,13 @@ unchanged, and every memory access on the way lies in the bytes the contract nam
   the tagging, reference counts or `tests/lean-pathb/runtime/leanrt.c`.
 - **The contract is read by a person.** It says what the entry computes for arguments below `2^63`; that the caller
   passes such words, and what it does with a 0 in `%eax`, is the boxed side's business.
-- **One file, two Lean versions.** `Fixture.lean` is compiled by nfcxx's exporter under Lean 4.14 and imported by the
-  proofs under Lean 4.37. The definitions are the same text; that both versions mean the same by it is trusted
+- **One file, two builds.** `Fixture.lean` is compiled by nfcxx's exporter and imported by the proofs, both under Lean
+  4.37.1. The definitions are the same text; that the exporter's build and the proofs' mean the same by it is trusted
   (for `Nat.add`, `Nat.lt` and `ite` on literals).
 
 ## Build
 
-Lean 4.37.0 (`lean-toolchain`; with elan on `PATH`, Lake fetches it). Lake fetches Doppio at the commit in
+Lean 4.37.1 (`lean-toolchain`; with elan on `PATH`, Lake fetches it). Lake fetches Doppio at the commit in
 `lake-manifest.json` (and con-leche, which Doppio's lakefile names and nothing here builds); Kraken comes inside
 Doppio's tree.
 
@@ -77,8 +77,8 @@ modules; the largest single `lean` process 1.5 GB). The two proofs take 1 s and 
     ./regen.sh --write  # replace asm/ instead (then update the sha256 in ProvedCode/Text.lean and rebuild)
     ./test.sh         # assemble asm/*.s and run them on a few inputs
 
-`regen.sh` needs what `scripts/lean-pathb-run.sh` needs (Lean 4.14 for `lean/`, Ruby, QBE). The function numbers
-(`leanf_10_ub`) are positions in the lowered module: a change of the fixture or of what the lowering compiles for it
+`regen.sh` needs what `scripts/lean-pathb-run.sh` needs (Lean 4.37.1 for `lean/`, Ruby, QBE). The function numbers
+(`leanf_6_ub`) are positions in the lowered module: a change of the fixture or of what the lowering compiles for it
 can move them, and `regen.sh` then reports a difference. The labels inside a function are numbered by `normalize.rb`
 within the function, so they do not move.
 

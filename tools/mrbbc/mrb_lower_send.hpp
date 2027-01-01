@@ -621,7 +621,7 @@ void emit_accessor_guarded(Ctx &c, Shared &sh, int m, const std::vector<std::str
   c.line("(let " + has + " bool (lt.u unsigned_char (const unsigned_char " + num(j) + ") " + ns + "))");
   c.line("(let " + ok + " bool (const bool 0))");
   c.line("(if " + known + " (then (if " + has + " (then (set " + ok + " (const bool 1))))))");
-  const std::string sym = sym_ns_arg(sh, acc.first), ic = ivar_ic(sh);
+  const std::string sym = sym_ns_arg(sh, acc.first), ic = accessor_ic(sh, m);
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");

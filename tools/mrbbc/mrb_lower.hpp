@@ -124,6 +124,9 @@ struct LowerOptions {
   // ((unlikely)), which tools/pathb-cg puts behind the function's others and makes the stores of FRAME_DEAD in.
   // --no-slow-rare leaves the statement out.
   bool slow_rare = true;
+  // ACCESSOR_CELL: with --thread-state, the inlined sites of one accessor share a cache cell. --no-accessor-cell gives
+  // each site its own.
+  bool accessor_cell = true;
   // --no-jump-thread: a conditional jump to a test of the same register keeps its target (JUMP_THREAD, mrb_lower.cpp's
   // thread_jumps). --no-cmp-direct: a comparison before a conditional jump copies its operands first (CMP_DIRECT, cmp_direct).
   bool jump_thread = true;

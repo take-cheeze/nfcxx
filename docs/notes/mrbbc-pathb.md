@@ -4099,6 +4099,17 @@ and starts at the second. A start that is no small Integer (a Float, a String) f
 guard. `a.inject(0) { |t, x| t + x }` and the dot product over a Range, 4,096 items, 20,000 times: 2.77 s to 0.07 s
 (0.14 s without AVX2).
 
+**A block in a block** (`rows.times { n.times { |i| c[i] = a[i] + b[i] } }`, `reps.times { a.each { |x| s += x } }`).
+The creator of the inner block is the outer block, and `a`, `b`, `c`, `s` are locals of the frame that one was made
+in: the inner block's `GETUPVAR` and `SETUPVAR` of level 1. Where the creator is a block they are registers of the
+loop like the others, numbered after them, whose place is the creator's `%3` (the frame its own `GETUPVAR` of level 0
+reads) at the local's offset: the guard reads the Arrays from there each time the inner loop is entered, so a local
+the outer block gave another value is seen, and a sum is a reduction that is read from and stored to that frame.
+Level 2 and further (a block three deep reading the method's locals, which the lowered code finds through
+`mrbbc_upframe`) stays the iterator's. `vec_loops_blocks.rb` has these with a local that changes between the loops, a
+frame a lambda keeps and blocks three deep.
+A store loop and a sum, each in a `times` block, 4,096 items, 20,000 times: 1.4 s to 0.09 s.
+
 Not done:
 
 - Float items (a flat buffer of doubles, in place of the word 8 and `fd`), a shift by more than a constant, `%`,
@@ -4109,7 +4120,7 @@ Not done:
   `a[i * 2]`), and a loop that starts where an index is below 0 (`a[i - 1]` from `i = 0`: the chunks are tried once,
   where the loop is entered).
 - `select`, `count`, `each_with_object`, an `inject` that is no sum and a `sum` from a value, `downto` and `step`, a block with a
-  condition, `break` or `next`, a block in a block that reads a local two frames out (`GETUPVAR` of level 1), and
+  condition, `break` or `next`, a block three deep that reads a local three frames out (`GETUPVAR` of level 2), and
   `until`.
 
 #### Float block results and Float readers
@@ -7322,6 +7333,18 @@ and 37.0 million with the C backend, 1.6 % apart.
   only move to rarely run code (looser rules cost more in register moves than the stores they saved). Marking the
   remaining slow ways (`mrbbc_binop_at`, `mrbbc_getidx_at`, `mrbbc_flt_box`) rare leaves optcarrot's instructions as
   they were (38.11 against 38.07 million); what it does to the time is under SLOW_RARE.
+- **ACCESSOR_CELL** (`accessor_ic`; `--no-accessor-cell`). With `--thread-state` the inlined sites of one accessor share
+  one cache cell (IvarIC), where each had its own. A send that the readers of several classes can answer is a chain of
+  tests with a site for each reader, so a program has many times more such sites than sends: nfld had 46 447 cells of
+  instance variables, 39 305 of them at accessors' sites of 554 names, and they were 2.2 MB of the 3.35 MB that the C
+  library clears for every new thread (the first start of three workers: 3.4 ms). A cell answers for itself whatever
+  site filled it (the object and the epoch of its short way, the class and slot of the next), so sharing is no
+  assumption about the program; what the sites share is which object's read is the shortest. The state is 1.36 MB.
+  Without `--thread-state` the cells are the program's and cost nothing to start, and each site keeps its own.
+  Measured (2026-12-31, 21 alternating runs): nfld's debug link 66 to 63 ms, its RISC-V link 120 to 113 ms; on one thread
+  109 and 109 ms, 190 and 185 ms. Test: `tests/mrbbc/lower/thread_ractor_accessor_cell.rb` (the same names on classes
+  with other layouts, objects in turn at one site, subclasses, a variable not yet set, in eight Ractors at once) and
+  its count of cells in `run.sh`.
 - **SLOW_RARE** (`slow_rare`, `emit_cmp_direct`; `--no-slow-rare`). The runtime's call of an operator that has an inline
   way in front of it (`+ - * / %`, the orderings, `& | ^ >>`: `mrbbc_binop_at` behind the test for small integers, and
   what follows CMP_DIRECT's comparison: the copies of the operands, the call and the jump) starts a block with

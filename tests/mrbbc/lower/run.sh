@@ -1164,13 +1164,18 @@ VEC
 # each has the chunks of an Array's (the parameter is the item) and of a Range's (the counter) where both read as loops.
 # map's items go into the slot's Array and sum's into its accumulator, which is inject's too (a sum of the block's first
 # parameter); of a Range, where the counter is the parameter, too.
-# Not a block with a jump (a condition, break, next), a call, self, a local of a frame further out, select, an inject that is no sum or a
+# A block in a block takes the locals of the frame two out (the creator's own upvars); not those three out.
+# Not a block with a jump (a condition, break, next), a call, self, select, an inject that is no sum or a
 # sum from a value.
 # vec_loops_blocks*.rb run them with other receivers and with a times and an each_with_index of the program's.
 vec_table 'def f(a, b, c, n)\n  s = 0\n%b\n  s\nend\nf([1], [2], [3], 1)\n' << 'VEC'
 1|1||  n.times { |i| c[i] = a[i] + b[i] }
 1|0||  a.each_with_index { |x, i| s += x * b[i] }
 1|0||  a.each { |x| s += x }
+1|1||  2.times { n.times { |i| c[i] = a[i] + b[i] } }
+1|0||  2.times { a.each { |x| s += x } }
+1|1||  2.times { |k| a.each_with_index { |x, i| c[i] = x + k } }
+0|0||  2.times { 2.times { a.each { |x| s += x } } }
 2|0||  a.each { |x| s += x & c.size }
 1|1||  a.each { |x| s += x; c[x] = 1 }
 1|1||  (0...n).each { |i| c[i] = a[i] + b[i] }
@@ -1688,6 +1693,19 @@ if [ "$VALUE" != 16 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ slow_rare == $MR
   read -r off _ _ <<< "$(sr_count --no-slow-rare)"
   if [ "$rare" -lt 20 ] || [ "$rare_eq" != 0 ] || [ "$eqs" -lt 2 ] || [ "$off" != 0 ]; then
     echo "FAIL slow_rare: $rare calls of mrbbc_binop_at behind (unlikely) (20 or more expected), $rare_eq of them of == or != (0 expected) among $eqs calls of == (2 or more expected), $off with --no-slow-rare (0 expected)"
+    fail=1
+  fi
+fi
+
+# ACCESSOR_CELL: with --thread-state the inlined sites of one accessor share a cell, so thread_ractor_accessor_cell.rb has
+# far fewer cells of instance variables than sites; --no-accessor-cell, and a lowering without --thread-state, give each site
+# its own.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ thread_ractor_accessor_cell == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/ac_cells.rite" "$dir/thread_ractor_accessor_cell.rb" > /dev/null 2>&1
+  ac_count() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/ac_cells.rite" 2> /dev/null | grep -c '^(global "mrbbc_ivic'; }
+  ac_shared=$(ac_count --thread-state); ac_own=$(ac_count --thread-state --no-accessor-cell); ac_plain=$(ac_count)
+  if [ "$ac_own" -lt 100 ] || [ $((3 * ac_shared)) -gt "$ac_own" ] || [ "$ac_plain" != "$ac_own" ]; then
+    echo "FAIL accessor_cell: $ac_shared cells with --thread-state (a third or less of the sites' expected), $ac_own with --no-accessor-cell (100 or more expected), $ac_plain without --thread-state (as many expected)"
     fail=1
   fi
 fi

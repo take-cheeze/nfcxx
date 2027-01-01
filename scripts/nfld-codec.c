@@ -695,7 +695,11 @@ int nfcx_modfn_nfld_out_copy(MV *ret, MV *dst, MV *at, MV *src, MV *from, MV *le
 /* Where byte `at` of a section is in the merged one (StringPlaces#merged_at): `places` are the section's words from
  * nfld_strs_add or nfld_strs_find, and `news` those that nfld_strs_add gave for the strings its thread's own table had (a
  * word of STRS_NEW and a number is the place of that one of them). The string is the last that starts at `at` or before. */
-static int strs_place_of(const char *s, long size, const char *m, long more, int64_t a, int64_t *place) {
+#if defined(__GNUC__)
+/* (in the loop of nfld_relocs, where it is a third of the relocations of a debug link) */
+static inline int strs_place_of(const char *s, long size, const char *m, long more, int64_t a, int64_t *place) __attribute__((always_inline));
+#endif
+static inline int strs_place_of(const char *s, long size, const char *m, long more, int64_t a, int64_t *place) {
   size_t count, i;
   uint32_t from, to, next;
   if (size < 16 || a < 0) return 0;
@@ -775,7 +779,7 @@ int nfcx_modfn_nfld_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, MV *sto
     if (info < 0) break;
     type = (uint64_t)info & 0xffffffffu;
     sym = (uint64_t)info >> 32;
-    if ((type != 1 && type != 10) || sym >= (uint64_t)count || !mrbbc_int_read(items + sym, &v)) break;
+    if ((type != 1 && type != 10) || sym >= (uint64_t)count || !mrbbc_int_read_here(items + sym, &v)) break;
     if (v == nil_at) v = drop;
     else if (__builtin_add_overflow(v, addend, &v)) break;
     if (type == 1) {
@@ -804,13 +808,13 @@ int nfcx_modfn_nfld_riscv_place(MV *ret, MV *places, MV *gone, MV *at) {
   high = count;
   while (low < high) { /* (the first cut at or behind it) */
     long mid = low + (high - low) / 2;
-    if (!mrbbc_int_read(p + mid, &v)) return 0;
+    if (!mrbbc_int_read_here(p + mid, &v)) return 0;
     if (v < a) low = mid + 1;
     else high = mid;
   }
   if (low > 0) {
-    if (low > sums || !mrbbc_int_read(g + low - 1, &after) || !mrbbc_int_read(p + low - 1, &v)) return 0;
-    if (low > 1 && !mrbbc_int_read(g + low - 2, &before)) return 0;
+    if (low > sums || !mrbbc_int_read_here(g + low - 1, &after) || !mrbbc_int_read_here(p + low - 1, &v)) return 0;
+    if (low > 1 && !mrbbc_int_read_here(g + low - 2, &before)) return 0;
     inside = a - v;
     a -= before + (inside < after - before ? inside : after - before);
   }
@@ -877,7 +881,7 @@ int nfcx_modfn_nfld_riscv_relocs(MV *ret, MV *out, MV *base, MV *data, MV *at, M
       prev = off;
       continue;
     }
-    if (sym >= (uint64_t)count || !mrbbc_int_read(items + sym, &v)) break;
+    if (sym >= (uint64_t)count || !mrbbc_int_read_here(items + sym, &v)) break;
     if (width == 10) {
       prev = off;
       continue;

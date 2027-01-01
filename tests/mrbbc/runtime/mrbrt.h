@@ -118,6 +118,17 @@ long long mrbbc_flt_bits(const MV *v);
 /* the live and ever-allocated object counts of each mrb_vtype (13 entries, mruby's order), from the collector */
 void mrbbc_gc_type_counts(size_t *live, size_t *allocs);
 int mrbbc_int_read(const MV *value, int64_t *out);
+/* mrbbc_int_read with no call for an Integer that is in the value itself (the small range of a word layout): for a
+ * native's loop over an Array of them. */
+static inline int mrbbc_int_read_here(const MV *value, int64_t *out) {
+#if MRBBC_VALUE == 8 || MRBBC_VALUE == 4
+  if (value->w & 1) {
+    *out = (int64_t)((MRBBC_SWORD)value->w >> 1);
+    return 1;
+  }
+#endif
+  return mrbbc_int_read(value, out);
+}
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
 /* The record sits in the frame of every function with a rescue, and in the stack of each protect: a small target shrinks the

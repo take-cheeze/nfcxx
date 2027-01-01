@@ -604,6 +604,12 @@ jobs:
             - "tests/mrustc/**"
             - "tests/mrustc-borrow/**"
             - "tests/mrustc-lean/**"
+            - "tests/cpp-lean/**"
+            - "scripts/cpp-to-lean.rb"
+            - "scripts/lean-cfg.rb"
+            - "tools/pathb-proof/lib/ir_parse.rb"
+            - "tools/pathb-proof/lib/sexp.rb"
+            - "tools/pathb-proof/lib/types.rb"
             - "lean/lean-toolchain"
             - "lean/RustModel/**"
             - "lean/lakefile.lean"
@@ -1332,6 +1338,30 @@ jobs:
 
       - name: The Lean translator's own loan check, on the borrow checker's cases
         run: tests/mrustc-lean/loans.sh
+
+      # C++ functions as Lean definitions (scripts/cpp-to-lean.rb): the front end of the Path B harness and this Lean.
+      - name: Submodule (the C++ front end)
+        run: git submodule update --init --depth 1 3rd/edg
+
+      - name: Path B harness cache key
+        id: pathb-key
+        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Path B harness
+        id: harness
+        uses: actions/cache@v6
+        with:
+          path: build/pathb
+          key: pathb-${{ runner.os }}-${{ steps.pathb-key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/edg-repro.rb', 'scripts/setup-pathb.sh') }}
+
+      - name: Build the Path B harness
+        if: steps.harness.outputs.cache-hit != 'true'
+        env:
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
+
+      - name: C++ functions as Lean definitions
+        run: tests/cpp-lean/run.sh
 
   # The linker (scripts/nfld.rb, docs/notes/nfld.md): its options and refusals, programs of gcc, clang, rustc and go, and real programs
   # (pathb-cg, Lua), each against the system's linker. On Ubuntu 24.04 with the native build, which must write what Ruby
