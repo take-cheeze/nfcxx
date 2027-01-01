@@ -1782,8 +1782,11 @@ spells it) has a kind whatever its receiver is: `!` and `!=` give true or false,
 `cos` and `atan2` a Float. `==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
 `>=` may also be nil (`Module#<`), and have no kind in a program with `method_missing`; two numbers compare to true or
 false. A receiver that may have readers made at run time is not covered, nor is one that may reach `method_missing`.
+An Array (exactly one: a literal's, or a variable the flow has as one) times an Integer is a new Array (`[0] * 16`), where
+no `*` of the program's or a native's can be the Array's.
 `--no-flow-core-results` turns it off. Variables with a kind: optcarrot's PPU 23 of 70 before, 35 after; DOOM's Renderer
-10 of 47 before, 13 after.
+10 of 47 before, 13 after (before `Array#*`). With `Array#*`, optcarrot's `@bg_pixels`, `@output_color` and `@sp_map` are
+Arrays and its frame is 0.8M instructions shorter (33.3M in all).
 
 `UNPACK_KINDS`: what a multiple assignment reads from an Array (`AREF`) has the element's kind, and nil past the end, when
 the Array is (1) a literal made in the same straight line that nothing but these reads has used since, and that no block reads

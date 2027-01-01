@@ -3264,6 +3264,11 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       int r = stays_small(i, A, B) ? kTySmall : math ? arith(A, B) : kTyNone;
       if (r == kTyNone && !math && g_flow.on && g_flow_sh != nullptr)
         r = flow_compare_result(*g_flow_sh, in.op == mrb::OP_EQ ? "==" : in.op == mrb::OP_LT ? "<" : in.op == mrb::OP_LE ? "<=" : in.op == mrb::OP_GT ? ">" : ">=", A, B);
+      // CORE_RESULTS for Array#*: exactly an Array times an Integer is a new Array
+      if (r == kTyNone && in.op == mrb::OP_MUL && g_flow.on && g_flow_core_results && g_flow_sh != nullptr &&
+          (B == kTyInt || B == kTySmall) && (A == kTyArr || (arrs_class(A) >= 0 && !ty_has_nil(A) && arrs_plain(A) == kTyArr)) &&
+          arrs_core_name(*g_flow_sh, "*"))
+        r = kTyArr;
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
     } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV) {

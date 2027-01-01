@@ -2320,6 +2320,12 @@ RUBY
     done
   done <<'TABLE'
 to_f|flt|v.to_f|
+times|exact:Array|[v] * 3|
+times_zeros|exact:Array|[0] * 16|
+times_join|none|[v] * ","|
+times_value|none|[v] * v|
+times_other|none|v * 3|
+own_times|none|[v] * 3|class Array; def *(o) = 1; end
 to_i|int|v.to_i|
 not|bool|!v|
 ne|bool|v != 1|
