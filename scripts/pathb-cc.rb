@@ -181,7 +181,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--target=rv32", "--target=rv32i", "--target=rv32f", "--target=rv32d", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--math=lib", "--math=noerrno", "--optsize", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--fma", "--math=lib", "--math=noerrno", "--optsize", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz", "--no-null-faults", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -562,6 +562,8 @@ avx2 = 0
 avx512 = 0
 zmm = 0
 zmmbw = 0
+fma = 0      # --fma (-mfma / -march= with FMA): only contracts with -ffp-contract=fast
+contract = 0 # -ffp-contract=fast
 math = nil
 vec_report = nil
 trapchk = 0
@@ -673,6 +675,9 @@ while !args.empty?
   when "--avx512" then avx512 = 1
   when "--zmm" then zmm = 1
   when "--zmmbw" then zmmbw = 1
+  when "--fma" then fma = 1
+  when "-ffp-contract=fast" then contract = 1
+  when /\A-ffp-contract=/ then contract = 0
   when "--math=lib", "--math=noerrno" then math = x   # sqrt, fmin, fmax: calls; instructions that set no errno (without one: where no errno is due)
   when /\A--vec-report=(optimized|missed|all)\z/ then vec_report = x
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
@@ -1198,6 +1203,7 @@ ldopt << "--avx2" if avx2 != 0 && vectorize != 0
 ldopt << "--avx512" if avx512 != 0 && vectorize != 0
 ldopt << "--zmm" if zmm != 0 && vectorize != 0
 ldopt << "--zmmbw" if zmmbw != 0 && vectorize != 0
+ldopt << "--fma" if fma != 0 && contract != 0 && emitter == "ssa"
 math = "--math=lib" if opts.include?("-ffreestanding")
 ldopt << math if math && emitter == "ssa"
 ldopt << vec_report if vec_report && vectorize != 0
@@ -1243,6 +1249,7 @@ if il_only
   ldopt.delete("--avx512")
   ldopt.delete("--zmm")
   ldopt.delete("--zmmbw")
+  ldopt.delete("--fma")
   ldopt.delete(math)
   ldopt.delete(vec_report)
   ldopt.delete("--null-faults")

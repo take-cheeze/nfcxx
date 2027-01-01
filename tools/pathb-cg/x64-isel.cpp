@@ -752,6 +752,18 @@ struct X64Sel : Sel {
         return extend(i.to, i.a, i.cls, i.size, i.sign);
       }
       case Fmin: case Fmax: return binary(i, p, i.op == Fmin ? AluFmin : AluFmax, false);
+      case Fma: {   // vfmadd213: d = d * a + b, with d tied to a (the first of the mul's operands) and b the addend (aux)
+        MIns o = make(MAlu, i.cls, i.to);
+        o.alu = AluFma;
+        o.tied = true;
+        o.amem = true;
+        o.bmem = true;
+        o.cmem = true;
+        o.a = use(i.a, i.cls);
+        o.b = use(i.aux, i.cls);
+        o.c = use(i.b, i.cls);
+        return out(o);
+      }
       case Fsqrt: case Fround: {
         MIns o = make(i.op == Fsqrt ? MSqrt : MRound, i.cls, i.to);
         if (i.op == Fround) o.imm = i.cc;

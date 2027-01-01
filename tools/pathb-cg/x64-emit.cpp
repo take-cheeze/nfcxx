@@ -477,6 +477,17 @@ struct X64Emit : Emit {
         return nl();
       case MAlu: {
         static const char *const Int[9] = {"add", "or", "", "", "and", "sub", "xor", "", "imul"};
+        if (i.alu == AluFma) {   // vfmadd213: d = d * a + b, d tied to a, b the addend
+          t("\tvfmadd213s");
+          t(i.sz == 4 ? "s" : "d");
+          o += ' ';
+          rm(i.b, 16);   // (AT&T order: src2, src1, dest: the addend, the second mul operand, the tied dest)
+          comma();
+          rm(i.c, 16);
+          comma();
+          rm(i.d, 16);
+          return nl();
+        }
         if (i.alu >= AluFadd) {
           if (i.alu >= AluFxor) v(i.alu == AluFxor ? "xorps " : "andps ");
           else {

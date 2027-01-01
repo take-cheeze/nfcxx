@@ -52,6 +52,7 @@ enum Op : uint8_t {
   Rol,                   // x86-64: rotate left by constant
   Fsqrt, Fmin, Fmax,     // x86-64: of S or D; min, max: a < b ? a : b, a > b ? a : b (b where one is a NaN)
   Fround,                // x86-64, SSE4.1: a rounded to an integral value; cc: the mode (4 the current one, 9 down, 10 up, 11 to zero)
+  Fma,                   // x86-64, FMA: a * b + aux, rounded once (--fma, -ffp-contract=fast); opt.cpp's contract_fma
 };
 // The operations on vectors (classes X, Y and Z).
 enum VOp : uint8_t {
@@ -266,6 +267,7 @@ struct Options {
   bool rvv = false;              // -Y on riscv64: the V extension, 16 bytes of its registers
   bool neon = false;             // -V on arm64: Advanced SIMD, which every processor has; the vectorizer's operations are RVV's
   bool report = false;           // -R: say which loops are vectorized, and why the others are not
+  bool fma = false;              // --fma: contract a * b + c into one instruction (opt.cpp's contract_fma)
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
   bool noerrno = false;          // -Me: and nothing reads the errno that sqrt sets
   int unroll = 4;                // --unroll=N: the factor of the scalar pointer-end unroll (opt.cpp), 0 off
@@ -472,7 +474,7 @@ enum MOp : uint8_t {
 
 // a64: what is done to the operand b before its use, by imm bits (the extended ones after the extension)
 enum Mod : uint8_t { ModNone, ModLsl, ModLsr, ModAsr, ModUxtw, ModSxtw };
-enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFmin, AluFmax, AluFxor, AluFand };
+enum Alu : uint8_t { AluAdd, AluOr, AluAnd = 4, AluSub, AluXor, AluImul = 8, AluFadd, AluFsub, AluFmul, AluFdiv, AluFmin, AluFmax, AluFxor, AluFand, AluFma };
 
 struct Mem {
   int32_t base = 0, index = 0;   // temporaries, after the allocation registers + 1 (0: none)
@@ -494,14 +496,14 @@ struct MIns {
   uint8_t op, sz = 4;            // sz: the operation's bytes, 4 or 8 (also of S and D)
   uint8_t alu = 0, cc = 0, size = 0;
   bool sign = false, tied = false, comm = false, hasimm = false, early = false;
-  bool bmem = false, amem = false;   // b, or a, may be a spill slot
+  bool bmem = false, amem = false, cmem = false;   // b, a or c may be a spill slot
   bool memfirst = false;             // MCmp, MTest: mem is the first operand, not the second
   bool fp = false, afp = false;
   uint8_t mod = 0;               // Mod; r64: MVec: the lanes, of a load or store of 16 bytes or less: the bytes of one (0: 8)
   bool inv = false;              // a64: and, or, xor of the inverted b
   bool vol = false;              // MLoad: a volatile one, which is no half of a pair
   int8_t fd = NoReg, fd2 = NoReg, fa = NoReg, fb = NoReg;
-  int32_t d = 0, d2 = 0, a = 0, b = 0;
+  int32_t d = 0, d2 = 0, a = 0, b = 0, c = 0;   // c: a third source (MAlu's AluFma: the addend)
   Mem mem;
   int64_t imm = 0;
   RegSet clob = 0;

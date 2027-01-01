@@ -220,6 +220,7 @@ struct Alloc_ {
   template <class F> void uses(const MIns &i, F fn) const {
     if (i.a) fn(i.a, i.fa, 1);
     if (i.b) fn(i.b, i.fb, 2);
+    if (i.c) fn(i.c, (int8_t)NoReg, 3);
     if (i.mem.base) fn(i.mem.base, (int8_t)NoReg, 0);
     if (i.mem.index) fn(i.mem.index, (int8_t)NoReg, 0);
     if (i.call >= 0)
@@ -1013,6 +1014,7 @@ struct Alloc_ {
     };
     place(x.a);
     place(x.b);
+    place(x.c);
     place(x.mem.base);
     place(x.mem.index);
     bool tied = x.tied && d;

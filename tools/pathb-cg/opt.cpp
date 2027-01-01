@@ -5181,6 +5181,36 @@ static bool sink_pure(Fn &f) {
   return any;
 }
 
+// a * b + c into one fused instruction, rounded once: `vfmadd213sd` (Fma, aux the addend). Only where the target has
+// FMA and the compile asked for contraction (-ffp-contract=fast, -mfma): a separate mul and add round twice, and the
+// contraction changes the result. Run after vectorization, so a loop that vectorized keeps its vectors; the mul's
+// other uses, if any, keep the mul. Only an add: a subtraction would need the addend negated first.
+static bool contract_fma(Fn &f, const Options &opt) {
+  if (!opt.fma || opt.arch != X64 || opt.ia32 || opt.words()) return false;
+  auto def = [&](Ref r) -> const Ins * {
+    if (r <= 0 || (size_t)r >= f.tmp.size() || f.tmp[r].blk < 0 || f.tmp[r].ins < 0) return nullptr;
+    return &f.blk[f.tmp[r].blk].ins[(size_t)f.tmp[r].ins];
+  };
+  bool any = false;
+  for (int32_t bi : f.order)
+    for (Ins &i : f.blk[bi].ins) {
+      if (i.op != Add || !isfp(i.cls)) continue;
+      const Ins *m = def(i.a);
+      Ref addend = i.b;
+      if (!m || m->op != Mul || m->cls != i.cls) {
+        m = def(i.b);
+        addend = i.a;
+      }
+      if (!m || m->op != Mul || m->cls != i.cls) continue;
+      i.op = Fma;
+      i.a = m->a;
+      i.b = m->b;
+      i.aux = addend;
+      any = true;
+    }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   {
     const auto &sizes = m.sizes ? *m.sizes : m.symsize;
@@ -5337,6 +5367,15 @@ void optimize(Module &m, Fn &f) {
       repair(f);
       loops = has_loops(f);
     }
+  }
+  if (contract_fma(f, opt)) {
+    Opt o(f, opt.ptr(), &m);
+    o.gvn();
+    if (o.changed) {
+      prune_edges(f);
+      repair(f);
+    }
+    place(f);
   }
   if (opt.arch == R64 && !opt.rv32) {
     place(f);
