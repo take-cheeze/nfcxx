@@ -51092,7 +51092,7 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
 #endif
 /* two values at once, where a count is known (ROTATE_HALF and SPLICE_SAME of eight): a compiler moves the pair as one */
 typedef struct MVPair { MV a, b; } MVPair;
-static inline void mv_copy2(MV *to, const MV *from) {
+static inline __attribute__((always_inline)) void mv_copy2(MV *to, const MV *from) {
   MVPair x;
   memcpy(&x, from, sizeof x);
   memcpy(to, &x, sizeof x);
