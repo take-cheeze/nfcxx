@@ -2808,6 +2808,7 @@ void emit_native_call(Ctx &c, const std::string &id, const std::string &ret, con
 // allowed), and the instance is the value.
 // blk: the register of a block given to new (`Klass.new(args) { ... }`), passed to initialize; empty for none. With one, the
 // receiver must be a program class or Set (mrbbc_new_blk_check): another builtin class's new would drop the block.
+bool method_cannot_unwind(Shared &sh, int m);
 void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk);
 void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk) {
   // the new of a class whose initialize is a simple one (esc_new_fast) runs without the call, and otherwise as below; a new
@@ -2819,7 +2820,7 @@ void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std:
 
 void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk) {
   const auto initializers = sh.methods_named.find("initialize");
-  const bool share = g_shared_dispatch && blk.empty() && initializers != sh.methods_named.end() &&
+  const bool share = g_shared_dispatch && blk.empty() && c.new_kind < 0 && initializers != sh.methods_named.end() &&
                      initializers->second.size() > 1;
   auto call_init = [&](const std::string &argv, const std::string &argc, const std::string &kw, const std::string &ret) {
     if (share) {
@@ -2846,11 +2847,18 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
         c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
       }
       const std::string block = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
-      const bool shared = emit_method_branches(c, sh, "initialize", id, ret, argv, block, argc, kw);
-      if (sh.native_names.count("initialize") != 0 && !shared)
+      std::set<int> only_init;
+      const std::set<int> *only = nullptr;
+      if (c.new_m >= 0 && !g_module_mode) {
+        only_init.insert(c.new_m);
+        only = &only_init;
+      }
+      const bool shared = emit_method_branches(c, sh, "initialize", id, ret, argv, block, argc, kw, nullptr, "", nullptr, only);
+      if (sh.native_names.count("initialize") != 0 && !shared && !(c.new_m >= 0 && !g_module_mode))
         emit_native_call(c, id, ret, argv, block, argc, kw, k);
     }
-    emit_unwind_check(c);
+    if (!(c.new_m >= 0 && blk.empty() && !g_module_mode && method_cannot_unwind(sh, c.new_m)))
+      emit_unwind_check(c);
   };
   if (!blk.empty()) c.line("(eval (call void &\"mrbbc_new_blk_check\" " + c.reg(a) + " " + blk + "))");
   if (n == 15) {
@@ -2899,8 +2907,36 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     }
     return;
   }
-  // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
-  if (k == 0 && n <= 2) {
+  // Statically proved builtin new (Class.new, Hash.new(default), Array.new): bypass mrbbc_new_kind and mrbbc_find_init.
+  if (blk.empty() && k == 0 && c.new_kind > 0) {
+    if (c.new_kind == 1 && n <= 1) {
+      c.line("(eval (call void &\"mrbbc_class_new\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
+             c.reg(n == 1 ? a + 1 : a) + "))");
+      g_direct_sites.insert({&c.irep, c.new_pc});
+      return;
+    }
+    if (c.new_kind == 2 && n == 1) {
+      c.line("(eval (call void &\"mrbbc_hash_new_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      g_direct_sites.insert({&c.irep, c.new_pc});
+      return;
+    }
+    if (c.new_kind == 3 && n <= 2) {
+      c.line("(eval (call void &\"mrbbc_array_new\" " + c.reg(a) + " (const long " + num(n) + ") " +
+             c.reg(n >= 1 ? a + 1 : a) + " " + c.reg(n == 2 ? a + 2 : a) + "))");
+      g_direct_sites.insert({&c.irep, c.new_pc});
+      return;
+    }
+  }
+  // Statically proved plain program class with no initialize (0 args): only allocate.
+  if (blk.empty() && k == 0 && n == 0 && c.new_no_init) {
+    alloc_args();
+    finish();
+    g_direct_sites.insert({&c.irep, c.new_pc});
+    return;
+  }
+  // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below.
+  // Skipped when recv_direct_prepare proved the receiver is not one of mrbbc_new_kind's special builtin classes (new_kind == 0).
+  if (k == 0 && n <= 2 && c.new_kind != 0) {
     // mrbbc_new_kind: 1 for Class.new, 2 for Hash.new(default) (one argument), 3 for Array.new (up to two arguments: the
     // size and the value, or an Array to copy), 0 for any other receiver
     const std::string isc = c.fresh();
@@ -5018,6 +5054,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_set_names.clear();
   g_const_fact.clear();
+  g_core_new_const.clear();
   g_ivar_pool.clear();
   g_init_ireps.clear();
   g_const_val_pool.clear();
@@ -5332,7 +5369,13 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       if (in.op != mrb::OP_GETCONST) continue;
       const std::string name = sym_at(*d.first, in.args[1], in.pc);
       const auto e = ending.find(name);
-      if (e == ending.end()) continue;
+      if (e == ending.end()) {
+        if ((name == "Array" || name == "Hash" || name == "Class") &&
+            setconst_names.count(name) == 0 && assigned.count(name) == 0 && g_const_set_names.count(name) == 0) {
+          g_core_new_const[{d.first, in.pc}] = name == "Array" ? 3 : (name == "Hash" ? 2 : 1);
+        }
+        continue;
+      }
       std::string full = e->second.first;
       const bool lexical = e->second.second != 1;
       if (lexical) {
@@ -6226,15 +6269,28 @@ bool pure_mixin_bind_ok(const Shared &sh, const std::string &name) {
          (!mruby_builtin_name(name) || name == "initialize");
 }
 
-bool method_takes_kw(const Shared &sh, int m, unsigned n, unsigned k) {
+bool method_takes_kw(const Shared &sh, int m, unsigned n, unsigned k, bool has_blk = false) {
   if (k == 0) return true;
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return false;
   const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
   if (body == nullptr) return false;
   Params bp;
   if (!body_params(*body, bp)) return false;
+  if (bp.noblock && has_blk) return false;
   const long pos = (bp.kd != 0 || bp.kdict) ? static_cast<long>(n) : static_cast<long>(n) + 1;
-  return arity_takes(*body, pos);
+  if (pos < bp.req + bp.post) return false;
+  if (bp.rest == 0 && pos > bp.req + bp.opt + bp.post) return false;
+  return true;
+}
+
+bool arity_takes_call(const mrb::Irep &body, long n, bool has_blk) {
+  Params p;
+  if (!body_params(body, p)) return false;
+  if (p.noblock && has_blk) return false;
+  if ((p.kd != 0 || p.kdict) && !required_keywords(body).empty()) return false;
+  if (n < p.req + p.post) return false;
+  if (p.rest == 0 && n > p.req + p.opt + p.post) return false;
+  return true;
 }
 
 int unique_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
@@ -6442,15 +6498,77 @@ int recv_direct_target(const Shared &sh, const std::string &scope, const std::st
   return subclass_uniform_method_on(sh, scope, name, n, allow_reopen);
 }
 
+// Whether `scope` is a plain program class (inheriting only from Object/BasicObject and plain program classes) with no
+// `initialize` method anywhere on its ancestor chain (so `scope.new` with 0 args only needs mrbbc_alloc).
+bool no_init_on(const Shared &sh, const std::string &scope, bool allow_reopen) {
+  if ((sh.direct_disabled && !pure_mixin_bind_ok(sh, "initialize")) || sh.dm_id >= 0 || sh.dyn_reader >= 0 ||
+      sh.dyn_writer >= 0 || sh.native_names.count("initialize") != 0 || sh.direct_no_bind.count("initialize") != 0 ||
+      sh.top.count("initialize") != 0)
+    return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == "initialize" || al.second == "initialize") return false;
+  }
+  if (g_chain_unknown_global || kCoreSuper.count(scope) != 0) return false;
+  const auto chain = g_class_chain.find(scope);
+  if (chain == g_class_chain.end()) return false;
+  const auto named = sh.methods_named.find("initialize");
+  auto has_def_at = [&](const std::string &home) {
+    if (named == sh.methods_named.end()) return false;
+    for (const int m : named->second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return true;
+      std::string where = method_home_raw(sh, m);
+      for (char &ch : where) {
+        if (ch == '|') ch = ':';
+      }
+      if (where == home) return true;
+    }
+    return false;
+  };
+  static const std::set<std::string> kSafeCoreMods = {"Comparable", "Enumerable", "Kernel"};
+  std::set<std::string> known_mods;
+  for (const mrb::Irep *mb : sh.module_bodies) known_mods.insert(body_cref(sh, mb));
+  bool ok = true;
+  std::function<void(const std::string &, std::set<std::string> &, int)> expand = [&](const std::string &anc,
+                                                                                      std::set<std::string> &out, int depth) {
+    if (!ok || depth > 64) { ok = false; return; }
+    if (!out.insert(anc).second) return;
+    if (const auto p = g_prepends.find(anc); p != g_prepends.end())
+      for (const std::string &pm : p->second) expand(pm, out, depth + 1);
+    if (const auto inc = g_includes.find(anc); inc != g_includes.end())
+      for (const std::string &im : inc->second) expand(im, out, depth + 1);
+  };
+  for (const std::string &cls : chain->second) {
+    if (g_chain_unknown.count(cls) != 0) return false;
+    if (cls != "Object" && cls != "BasicObject" && kCoreSuper.count(cls) != 0) return false;
+    if (reopen_blocks_method(cls, "initialize", false, allow_reopen)) return false;
+    if (has_def_at(cls)) return false;
+    std::set<std::string> mods;
+    if (const auto p = g_prepends.find(cls); p != g_prepends.end())
+      for (const std::string &pm : p->second) expand(pm, mods, 0);
+    if (const auto inc = g_includes.find(cls); inc != g_includes.end())
+      for (const std::string &im : inc->second) expand(im, mods, 0);
+    if (!ok) return false;
+    for (const std::string &mod : mods) {
+      if (known_mods.count(mod) == 0 && kSafeCoreMods.count(mod) == 0) return false;
+      if (reopen_blocks_method(mod, "initialize", true, allow_reopen)) return false;
+      if (has_def_at(mod)) return false;
+    }
+  }
+  return true;
+}
+
 // recv_direct_prepare (--direct-static-sends): the send's binding, for the instruction being lowered (Ctx::recv_pc, new_pc).
 // A send whose explicit receiver the type facts prove an instance of a class binds to that class's one method of the name
 // (recv_direct_target); a new of a class object the facts prove (no new of the program's own) binds its initialize, the one
 // method of initialize on the class's chain (unique_method_on). Only sends with no block and no keyword arguments.
-void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts) {
+void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const RegFacts &facts,
+                         const std::vector<mrb::Insn> *insns = nullptr, std::size_t idx = 0) {
   c.recv_pc = SIZE_MAX;
   c.recv_m = -1;
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
+  c.new_kind = -1;
+  c.new_no_init = false;
   c.send_fact = kTyNone;
   if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && !in.args.empty()) {
     if (const auto f = facts.find(in.args.at(0)); f != facts.end()) c.send_fact = f->second;
@@ -6470,19 +6588,70 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const Re
   const bool zero = in.op == mrb::OP_SEND0;
   const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
   if (n >= 15 || k >= 15 || in.args.at(1) >= c.irep.syms.size()) return;
-  const auto rf = facts.find(in.args.at(0));
-  if (rf == facts.end()) return;
   const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end()) {
+    // Builtin Array.new / Hash.new(default) / Class.new when the class constant is un-reopened (g_core_new_const).
+    if (name == "new" && g_new_safe && k == 0 && n <= 2 && insns != nullptr && !g_core_new_const.empty()) {
+      const unsigned a = in.args.at(0);
+      for (std::size_t j = idx; j-- > 0 && idx - j <= 6;) {
+        const mrb::Insn &w = (*insns)[j];
+        if (is_jump_op(w.op)) break;
+        if (w.op == mrb::OP_GETCONST && !w.args.empty() && w.args[0] == a) {
+          const auto ck = g_core_new_const.find({&c.irep, w.pc});
+          if (ck == g_core_new_const.end()) break;
+          const int kind = ck->second;
+          if ((kind == 1 && n > 1) || (kind == 2 && n != 1) || (kind == 3 && n > 2)) break;
+          bool cfg_ok = true;
+          for (const auto &ch : c.irep.catches) {
+            if (ch.target > w.pc && ch.target <= in.pc) { cfg_ok = false; break; }
+          }
+          for (const mrb::Insn &u : *insns) {
+            if (!cfg_ok || !is_jump_op(u.op) || u.args.empty()) continue;
+            const std::size_t tgt = static_cast<std::size_t>(
+                static_cast<std::ptrdiff_t>(u.pc + u.len) + static_cast<std::int16_t>(u.args.back()));
+            if (tgt > w.pc && tgt <= in.pc) { cfg_ok = false; break; }
+          }
+          if (cfg_ok) {
+            c.new_pc = in.pc;
+            c.new_kind = kind;
+          }
+          break;
+        }
+        if (is_send(w.op) && !w.args.empty() && w.args[0] <= a) break;
+        if (!w.args.empty() && w.args[0] == a) break;
+      }
+    }
+    return;
+  }
   const long arity_n = k == 0 ? static_cast<long>(n) : -1L;
   const bool allow_reopen = c.kind != Kind::Main;
   if (name == "new" && ty_is_cls(rf->second)) {
     if (!g_new_safe) return;
     const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj - 1) / 2));
+    static const std::set<std::string> kSpecialNew = {"Class", "Module", "WeakRef", "Pathname", "Queue", "Hash", "Array"};
+    if (kSpecialNew.count(scope) != 0) {
+      if (k == 0) {
+        if (scope == "Array" && n <= 2) { c.new_pc = in.pc; c.new_kind = 3; }
+        else if (scope == "Hash" && n == 1) { c.new_pc = in.pc; c.new_kind = 2; }
+        else if (scope == "Class" && n <= 1) { c.new_pc = in.pc; c.new_kind = 1; }
+      }
+      return;
+    }
     int m = unique_method_on(sh, scope, "initialize", arity_n);
     if (m < 0) m = chain_method_on(sh, scope, "initialize", arity_n, false, false, allow_reopen);
-    if (m < 0 || !method_takes_kw(sh, m, n, k)) return;
-    c.new_pc = in.pc;
-    c.new_m = m;
+    if (m >= 0 && method_takes_kw(sh, m, n, k)) {
+      c.new_pc = in.pc;
+      c.new_m = m;
+      c.new_kind = 0;
+      return;
+    }
+    if (m < 0 && n == 0 && k == 0 && no_init_on(sh, scope, allow_reopen)) {
+      c.new_pc = in.pc;
+      c.new_kind = 0;
+      c.new_no_init = true;
+      return;
+    }
     return;
   }
   // An exact instance: the one method of the name on its class's chain, even when other classes define the name too
@@ -8227,7 +8396,7 @@ int singleton_self_target_impl(const Shared &sh, const std::string &scope, const
 // (for a class, the first of its superclass chain), or -1. In Kind::Main (main_kind), every owner on the chain must be
 // opened once (not in g_reopened) so the constant load guarantees the single body already ran.
 int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, long n, bool is_class,
-                     bool main_kind = false) {
+                     bool main_kind = false, bool has_blk = false) {
   if (!bindable_name(sh, name) || g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global) return -1;
   std::vector<std::string> order{scope};
   if (is_class) {
@@ -8247,7 +8416,7 @@ int singleton_target(const Shared &sh, const std::string &scope, const std::stri
     if (it->second.size() != 1) return -1;
     const mrb::Irep *body = it->second.front();
     const auto id = sh.method_ids.find(body);
-    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || (n >= 0 && !arity_takes(*body, n))) return -1;
+    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || (n >= 0 && !arity_takes_call(*body, n, has_blk))) return -1;
     return id->second;
   }
   return -1;

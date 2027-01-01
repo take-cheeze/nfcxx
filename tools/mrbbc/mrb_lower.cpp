@@ -1247,6 +1247,8 @@ struct Ctx {
   std::vector<std::pair<int, std::vector<std::string>>> guard_arms;
   std::size_t new_pc = SIZE_MAX;   // the new whose class the facts prove (recv_direct_prepare): its initialize is bound to new_m
   int new_m = -1;
+  int new_kind = -1;               // proved mrbbc_new_kind result (0=program class, 1=Class, 2=Hash, 3=Array), -1=unknown
+  bool new_no_init = false;        // proved plain program class with no initialize (n==0, k==0)
   std::string typed_sym;
   std::vector<std::string> typed_params;
   // A typed native's send to an unproven receiver (NATIVE_WRAPPER): the table's owner, whose exact class the receiver must be
@@ -1616,6 +1618,8 @@ std::map<const mrb::Irep *, int> g_self_fact;
 // the last names a SETCONST or a `class A::B` gives a class: a body of one may not be of the class its scope spells
 std::set<std::string> g_const_set_names;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
+// GETCONST sites known to resolve to the builtin Class (1), Hash (2), or Array (3) class object.
+std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_core_new_const;
 // Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
 // - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
 // - g_const_val_pool: bare constant name -> joined TyK when all SETCONSTs agree.
