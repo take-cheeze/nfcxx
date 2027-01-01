@@ -868,6 +868,9 @@ module NfcxxBody
 
   def pb_flags
     flags = a("pb_flags").dup
+    # the -O level (pathb-cc.rb maps it onto the IR passes, the inliner caps and vectorizing); only when it is not the
+    # -O2 default, so a plain compile's pb_flags are unchanged
+    flags << v("optlvl") unless v("optlvl").empty? || v("optlvl") == "-O2"
     flags.unshift("--ir-opt=#{v("ir_opt")}") if flag?("ir_opt_set")
     debug = @argv.reverse.find { |x| x.match?(/\A-g(gdb)?[0-3]?\z/) }   # the last -g, as scripts/nfcxx-pathb.rb
     flags << "-g" if debug && !debug.end_with?("0")

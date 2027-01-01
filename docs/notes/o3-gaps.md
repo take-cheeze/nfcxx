@@ -27,18 +27,28 @@ So `--backend=gcc -O3` compiled the generated C at `-O2`, and Path B did not rea
 - Covered by `tests/nfcxx-optlvl/run.sh` (planner honouring/defaulting, loop recording and
   refusals) and by `tests/nfcxx/loop-state.sh` still passing at its baseline.
 
-`-Os`/`-Og` on the gcc backend now mean what GCC means by them, for the generated C. On Path B
-they still do not switch anything (see below).
+`-Os`/`-Og` on the gcc backend now mean what GCC means by them, for the generated C. The
+freestanding planner (`scripts/nfcxx-freestanding.rb`) now records `optlvl` the same way and
+uses it for its gcc C compile and its `pb_flags`.
+
+## Done: Path B -O levels
+
+See section 1 below: `scripts/pathb-cc.rb` maps `-O*` onto the IR passes, the inliner caps,
+`--optsize` and vectorizing, and the driver threads `optlvl` into `pb_flags` (and the
+`scripts/nfcxx-pathb.rb` twin) when it is not `-O2`. Covered by `tests/pathb-optlvl/run.sh`.
 
 ## Still missing, by ROI
 
-### 1. Path B has no -O levels at all
+### 1. Path B -O levels (done, as plumbing over the existing switches)
 
-Path B is the default backend and reads no `-O*`: `-O0` and `-O3` produce the same pipeline
-(`scripts/pathb-cc.rb`, `tools/pathb-cg/opt.cpp`). The switches that exist are the fine-grained
-`--no-*` ones (`docs/notes/pathb-cg.md`). A size level (`-Os`: smaller inlining budgets, no
-unrolling) and a debug level (`-Og`: no inlining) are the cheap first steps; they are plumbing,
-not passes.
+`scripts/pathb-cc.rb` now maps `-O*` (last wins; the driver threads `optlvl` into `pb_flags`
+only when it is not the `-O2` default): `-O0` takes the IR passes and vectorizing off, `-Og`
+keeps inline only with tight caps and no vectorizing, `-O1` runs `inline,hoist-pure` with
+tighter inliner caps, `-O3`/`-O4` widen the inliner caps, `-Os`/`-Oz` set `--optsize` with
+tighter caps. An explicit `--ir-opt=` or `--vectorize`/`--no-vectorize` wins over the level, in
+either order; `-Ofast` and unknown `-O*` are refused. This is still plumbing, not passes:
+`tools/pathb-cg` has no `-O0` codegen mode (its local passes always run), and the levels do not
+yet change vectorization aggressiveness beyond on/off. `tests/pathb-optlvl/run.sh` covers it.
 
 ### 2. No general unrolling
 
