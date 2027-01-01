@@ -1,0 +1,30 @@
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+NoMethodError: undefined method '&' for Float
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 2.5 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 1.5 can't be coerced into Integer
+TypeError: 3.0 can't be coerced into Integer
+TypeError: 3.0 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+NoMethodError: undefined method '&' for Float
+TypeError: NaN can't be coerced into Integer
+TypeError: 0.5 can't be coerced into Integer
+TypeError: 0.5 can't be coerced into Integer
+TypeError: 0.5 can't be coerced into Integer
+NoMethodError: undefined method '&' for Float
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 2.5 can't be coerced into Integer
+TypeError: 2.0 can't be coerced into Integer
+TypeError: 1.5 can't be coerced into Integer
+TypeError: 3.0 can't be coerced into Integer
+TypeError: 3.0 can't be coerced into Integer
+TypeError: 0.5 can't be coerced into Integer
+NoMethodError: undefined method '&' for Float
+TypeError: NaN can't be coerced into Integer
+:done
+:done
