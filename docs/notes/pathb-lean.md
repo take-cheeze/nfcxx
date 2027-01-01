@@ -1,0 +1,75 @@
+# Borrow-checked Path B IR as Lean definitions (`scripts/pathb-to-lean.rb`)
+
+Writes the functions of a C++ or Rust program as pure Lean definitions, so that a property of the program can be
+proved about a definition nobody transcribed by hand. The idea is that of
+[Aeneas](https://github.com/AeneasVerif/aeneas): in a program a borrow checker accepts, references can be compiled
+away into values passed in and handed back. The input is the IR [pathb-borrowck.md](pathb-borrowck.md) checks, so
+one translator serves both front ends.
+
+```sh
+scripts/pathb-to-lean.rb prog.cpp -o Prog.lean        # or prog.rs; --ir prog.ir --lang c++|rust for a dump
+(cd lean && lake build RustModel && lake env lean ../Prog.lean)
+tests/pathb-lean/run.sh
+```
+
+It exits 1 or 3 and writes nothing when `pathb-borrowck` rejects or refuses the module. C++ needs
+`scripts/setup-pathb.sh`; Rust also `scripts/setup-mrustc.sh`.
+
+## What is written
+
+- A function `int f(int a, int &b)` or `fn f(a: i32, b: &mut i32) -> i32` is
+  `def f (a : Int32) (b : Int32) : ... (Int32 × Int32)`: the result, then the last value of each reference parameter
+  it writes. The result type is `Cxx.Result` or `Rust.Result` ([lean/RustModel](../../lean/RustModel)): a value, a
+  failure or divergence.
+- Integers are Lean's fixed-width ones; a struct is a `structure` (Rust field names come from mrustc's HIR dump), a
+  Rust tuple a product.
+- A block of the IR entered from several places is a definition of its own, `f.joinN` or `f.loopN`; loops are
+  `partial_fixpoint`, which needs no termination proof. Assignments nothing reads are removed, so the numbers count
+  the blocks that are left.
+- **Pointers** are followed, not modelled: each is a variable and a field of it, known on each path. A block entered
+  with different targets is written once for each.
+
+## Returned references
+
+A function that returns a reference returns its value and a **backward function**, as in Aeneas: given the
+reference's last value, it says what the reference parameters are once the borrow ends.
+
+```lean
+def choose (c : Bool) (x y : Int32) : Rust.Result (Int32 × (Int32 → (Int32 × Int32)))
+--  choose true x y = (x, fun v => (v, y))
+```
+
+A caller applies it when what was borrowed is next touched, or on return, innermost first. The translator tracks
+this on each path itself, whatever the checker allowed: a borrow of an object that is read or written after a write
+through the reference gets that write first, and a reference used after its object changed under it leaves the
+function out. Two borrows of one object may both be read; writing one ends the other.
+
+## Failures
+
+| In the source | In Lean |
+|---|---|
+| C++ signed `+ - *`, `++`, unary `-` that overflows | `.overflow` |
+| `/` or `%` by zero; `MIN / -1`, `MIN % -1` | `.divByZero`, `.divOverflow` |
+| a shift amount below zero or not below the width | `.undefined` |
+| `__builtin_unreachable`; the end of a non-void C++ function | `.undefined` |
+| a Rust panic function of `core` | `.explicit` |
+
+C++ is asked for checked operations (`NFCXX_IR_OVERFLOW=trap`), although nfcxx compiles signed overflow as
+wrapping. Rust arithmetic wraps, as mrustc compiles it. `progress` steps through a definition with the
+specifications of the checked operations and of division.
+
+## Left out
+
+A function outside the subset is left out with the reason, and so is each function that calls it: pointers kept in
+memory, arithmetic on pointers, C++ pointer parameters, arrays, globals, floating point, enums, indirect and library
+calls (but `wrapping_*` and unsigned `saturating_*`), mutual recursion, and a program with too many paths to write
+out. Rust's `main` is usually left out (`println!`).
+
+**References are taken to be distinct.** A call inside the program that passes one object twice and writes it is
+rejected or left out; a theorem says nothing about a caller outside that does.
+
+## What is trusted
+
+The front ends (EDG, mrustc), their IR writers, the checker and the translator: none is proved. What runs is what a
+back end makes of the IR, not the Lean definition. `tests/pathb-lean` compares the two on C++ calls and on what the
+Rust cases print, and holds proofs to Lean's own three axioms.

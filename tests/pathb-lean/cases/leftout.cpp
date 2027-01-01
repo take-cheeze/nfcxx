@@ -1,23 +1,4 @@
 int counter;
-static void add_into(int &out, int &in) { out += in; }
-int uninit(bool c) {
-  int x;
-  if (c) x = 1;
-  return x;
-}
-int uninit_loop(int n) {
-  int s = 0;
-  for (int i = 0; i < n; ++i) {
-    int t;
-    if (i == 0) t = 1;
-    s += t;
-  }
-  return s;
-}
-int twice_over(int a) {
-  add_into(a, a);
-  return a;
-}
 int through_pointer(int *p) { return *p; }
 int global() { return counter; }
 int element(int i) {

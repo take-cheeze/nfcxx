@@ -1,4 +1,4 @@
--- What the Rust program prints (tests/mrustc-lean/run.sh compares the two).
+-- What the Rust program prints (tests/pathb-lean/run.sh compares the two).
 #eval Sum.sum_to 0
 #eval Sum.sum_to 10
 #eval Sum.sum_to 100000
@@ -7,19 +7,19 @@ namespace Sum
 
 /-- The loop, from any state it can be in: `i` more rounds are left, and each adds the next number. -/
 theorem loop_spec (n : UInt32) (k : Nat) : ∀ (s i : UInt32), i.toNat + k = n.toNat →
-    sum_to.loop1 n s i = Rust.ok (s + UInt32.ofNat (k * i.toNat + k * (k + 1) / 2)) := by
+    sum_to.loop2 n s i = Rust.ok (s + UInt32.ofNat (k * i.toNat + k * (k + 1) / 2)) := by
   induction k with
   | zero =>
     intro s i h
     have hi : ¬ i < n := by rw [UInt32.lt_iff_toNat_lt]; omega
-    rw [sum_to.loop1]
+    rw [sum_to.loop2]
     simp [hi]
   | succ k ih =>
     intro s i h
     have hi : i < n := by rw [UInt32.lt_iff_toNat_lt]; omega
     have h1 : (i + 1).toNat = i.toNat + 1 := by
       rw [UInt32.toNat_add]; have := n.toNat_lt; simp; omega
-    rw [sum_to.loop1]
+    rw [sum_to.loop2]
     simp only [hi, decide_true, ite_true, Rust.pure_eq_ok]
     rw [ih (s + (i + 1)) (i + 1) (by omega), UInt32.add_assoc]
     congr 2

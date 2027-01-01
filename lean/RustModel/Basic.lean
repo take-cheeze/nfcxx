@@ -3,7 +3,7 @@ import Lean.Elab.Tactic.Basic
 import Lean.Meta.Match.MatcherApp.Basic
 
 /-!
-What the definitions written by `scripts/mrustc-to-lean.rb` are made of (docs/notes/mrustc-lean.md): the result of a
+What the definitions written by `scripts/pathb-to-lean.rb` are made of (docs/notes/pathb-lean.md): the result of a
 Rust function, the operations that can fail, the standard-library calls the translator knows with the specification
 of each, and the `progress` tactic that steps through a translated body one specification at a time.
 -/
