@@ -48,5 +48,14 @@ rm -f /tmp/nfcast-f.$
 if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    zl/t_http.js"
 else fail=$((fail+1)); echo "FAIL  zl/t_http.js"; fi
 rm -f /tmp/nfcast-n.$$ /tmp/nfcast-f.$$
+# readline reads stdin: each test gets its own input file
+checkin() { # dir, file, input
+  (cd "$here/tests/$1" && "$node_bin" "$2" < "$3" > /tmp/nfcast-n.$$ 2>&1; "$host" "$prelude" "$2" < "$3" > /tmp/nfcast-f.$$ 2>&1)
+  if cmp -s /tmp/nfcast-n.$$ /tmp/nfcast-f.$$; then pass=$((pass+1)); echo "ok    $1/$2"
+  else fail=$((fail+1)); echo "FAIL  $1/$2"; diff /tmp/nfcast-n.$$ /tmp/nfcast-f.$$ | head -5; fi
+  rm -f /tmp/nfcast-n.$$ /tmp/nfcast-f.$$
+}
+checkin readline t_rl.js input.txt
+checkin readline t_rl_iter.js input2.txt
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
