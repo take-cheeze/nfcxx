@@ -5704,9 +5704,8 @@ lower_one = lambda do |fn|
   end
   $abstracted_why = nil
   if $borrow
-    written = body
-    body = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params)
-    abstracted("a Box or a container rewritten as the checker's model") if body != written
+    body, exact = MonomirStd.rewrite_boxes(body, types, body.scan(/^\tlet (.+?): (.+);$/).to_h { |n, t| [n.strip, t.strip] }, params)
+    abstracted("a Box or a container rewritten as the checker's model") unless exact
   end
   $lit_slots = []
   $cur_ret = ret

@@ -66,10 +66,16 @@ module PathbLean
   class Types
     Field = Struct.new(:name, :offset, :type)
     Layout = Struct.new(:lean, :size, :fields, :bytes)
+    BOX = /\AZRG\dcF10alloc0_0_05boxed3Box/
+
+    def struct_of(node)
+      PathbLean.text(node[1]) if PathbLean.head(node) == "struct"
+    end
+
     # In a Rust program, the types whose layout is the program's: its own, tuples, Option and Result. The checker's
     # IR gives a library type a model of it.
     def own_type?(name)
-      name.match?(/\A(ZR[A-Z]*G\d+cD3bin|ZRTT|ZRG\dcE9core0_0_06(option6Option|result6Result))/)
+      @boxes.include?(name) || name.match?(/\A(ZR[A-Z]*G\d+cD3bin|ZRTT|ZRG\dcE9core0_0_06(option6Option|result6Result))/)
     end
 
     # The type of a field found by its use, not declared by the layout.
@@ -84,20 +90,28 @@ module PathbLean
       @lang = lang
       @structs = {}
       @used = []
+      @boxes = []
       taken = Set.new
       forms.each do |f|
         next unless PathbLean.head(f) == "borrow-layout"
 
         name = PathbLean.text(f[1][1])
         short = (lang == "rust" ? PathbLean.rust_name(name) || name[/6(?:option6(Option)|result6(Result))/, 1] || name[/6result6(Result)/, 1] : name) || name
+        fields = f[4..].map { |x| Field.new(PathbLean.text(x[1]), x[2].to_s.to_i, x[3]) }
+        # The checker's model of a Box of a sized value: the value, and a word for the allocation that nothing reads.
+        box = lang == "rust" && name.start_with?(BOX) && fields.size == 2 && struct_of(fields[1].type) == "nfcxx.box"
+        if box
+          fields = [Field.new("val", 0, fields[0].type)]
+          short = "Box_#{short == name ? 'value' : short}"
+        end
         short = short.gsub(/[^A-Za-z0-9_]/, "_")
         short = "#{short}_#{taken.size}" if taken.include?(short)
         taken << short
-        fields = f[4..].map { |x| Field.new(PathbLean.text(x[1]), x[2].to_s.to_i, x[3]) }
         # An enum's layout says only how many bytes it is. It becomes a record of the parts the program uses: the tag
         # and each payload, by offset and type.
         bytes = fields.size == 1 && fields[0].name == "<bytes>"
         @structs[name] = Layout.new(PathbLean.lean_name(short), f[2].to_s.to_i, bytes ? [] : fields, bytes)
+        next @boxes << name if box
         # The checker's layout numbers a Rust struct's fields (f0, f1, ...); the program's names are in mrustc's HIR.
         real = lang == "rust" && names[short]
         next unless real && real.size == f.size - 4 && fields.all? { |x| x.name.match?(/\Af\d+\z/) }
@@ -947,6 +961,9 @@ module PathbLean
     end
 
     def copy(st)
+      # `(move N place)` only says that the place was moved from.
+      return if head(st) == "move" && st.size == 3
+
       size = Integer(st[1].to_s)
       dst = pointer(st[2]) or PathbLean.refuse("a copy to a null pointer")
       src = pointer(st[3]) or PathbLean.refuse("a copy from a null pointer")
@@ -1152,6 +1169,16 @@ module PathbLean
       end
     end
 
+    BOX_NEW = /\AZRIG\dcF10alloc0_0_05boxed3Box.*3new0g\z/
+
+    # `Box::new(x)`: the box is its value.
+    def box_new(args)
+      PathbLean.refuse("a Box made in an unknown way") unless args.size == 2 && head(args[0]) == "sret"
+      place = pointer(args[0][2]) or PathbLean.refuse("a Box without a place")
+      e, type, uses = operand(args[1])
+      write(place, type, e, uses)
+    end
+
     # [expression, type, variables, parts needed] of an argument that is a number or a reference to one.
     def by_value(node)
       key = node.to_s
@@ -1192,6 +1219,8 @@ module PathbLean
         top = core[1] == "add" ? " (-1 : #{lean_type(t)})" : ""
         return let(dst, "Rust.sat#{core[1].capitalize}#{top} #{paren(a)} #{paren(b)}", au + bu)
       end
+      return box_new(args) if @lang == "rust" && sym.name.match?(BOX_NEW)
+
       callee = @done[sym.name] or PathbLean.refuse("a call of #{PathbLean.rust_name(sym.name) || PathbProof::IRParse.demangle(sym.name)}")
 
       result_place = nil

@@ -28,6 +28,8 @@ It exits 1 or 3 and writes nothing when `pathb-borrowck` rejects or refuses the 
 - An array of fixed size is a `Vector`. An index not known before the program runs is checked where the element's
   address is taken (`Rust.index`), and a function that keeps a reference to an element while that index changes is
   left out. Slices are left out: the checker's IR does not keep the index into one.
+- A Rust `Box` of a sized value is a record of that value (`val`). A boxed slice, a `Box<dyn ..>` and a recursive type
+  are left out.
 - A C++ method takes `this` as a reference parameter. A constructor returns the object it makes, and must give every
   member a value.
 - Rust's drops run nothing here, so in a program with a `Drop` of its own the functions that drop a value are left
@@ -71,7 +73,7 @@ specifications of the checked operations and of division.
 ## What the IR only approximates (Rust)
 
 The Rust IR is lowered to be checked, not run, and in places it says less than the program does: a `Vec` is one
-element, a `Box` is rewritten, a slice loses its indexes, some library calls and intrinsics are replaced by what they
+element, a boxed slice or a recursive type is rewritten, a slice loses its indexes, some library calls and intrinsics are replaced by what they
 may do with references. `monomir-to-pathb.rb --abstracted` lists the functions where that happened, with the reason,
 and the translator leaves them out. It writes only functions of the program's own crate, not the checker's stand-ins
 for library ones, and uses only the layouts of the program's types, tuples, `Option` and `Result`. A Rust IR given with

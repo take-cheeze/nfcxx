@@ -1,14 +1,6 @@
-// What the checker's IR only approximates is left out: a Box and a Vec (modelled by one element), a slice (without its
+// What the checker's IR only approximates is left out: a Vec (modelled by one element), a slice (without its
 // indexes) and library calls. `plain` is the program's own and exact.
-struct P {
-    x: u32,
-}
 
-fn boxed(k: u32) -> u32 {
-    let mut b = Box::new(P { x: k });
-    b.x += 1;
-    b.x
-}
 
 fn vecs(k: u32) -> u32 {
     let mut v = vec![1u32, 2, 3];
@@ -34,5 +26,5 @@ fn plain(x: u32) -> u32 {
 }
 
 fn main() {
-    println!("{} {} {} {} {}", boxed(1), vecs(5), sliced(2), swapped(2), plain(2));
+    println!("{} {} {} {}", vecs(5), sliced(2), swapped(2), plain(2));
 }
