@@ -200,6 +200,39 @@ static void net_emit(int id, const char* type, Value a, Value b) {
   if (res.status == Result::Error) fatal(res);
 }
 static NetSock* net_new() { NetSock* s = new NetSock(); s->id = g_nextSock++; uv_tcp_init(L, &s->h); s->h.data = s; g_socks[s->id] = s; return s; }
+// ---- dns (see the __dnsLookup native)
+struct DnsReq { uv_getaddrinfo_t req; int id = 0; };
+static std::map<int, DnsReq*> g_dns;
+static void dns_done(uv_getaddrinfo_t* r, int status, addrinfo* res) {
+  DnsReq* d = (DnsReq*)r->data;
+  int id = d->id;
+  std::string list = "[";
+  bool first = true;
+  if (status == 0) {
+    for (addrinfo* p = res; p; p = p->ai_next) {
+      char buf[64] = {0};
+      int fam = 0;
+      if (p->ai_family == AF_INET) { fam = 4; uv_inet_ntop(AF_INET, &((sockaddr_in*)p->ai_addr)->sin_addr, buf, sizeof buf); }
+      else if (p->ai_family == AF_INET6) { fam = 6; uv_inet_ntop(AF_INET6, &((sockaddr_in6*)p->ai_addr)->sin6_addr, buf, sizeof buf); }
+      else continue;
+      if (!first) list += ",";
+      first = false;
+      list += "[" + json_str(buf) + "," + std::to_string(fam) + "]";
+    }
+    uv_freeaddrinfo(res);
+  }
+  list += "]";
+  g_dns.erase(id);
+  delete d;
+  State& S = *G;
+  Value fn = S.get_global("__dnsDone");
+  // Node reports a name that does not resolve as ENOTFOUND; the other getaddrinfo errors keep their names
+  Value errName = S.str(status == 0 ? "" : status == UV_EAI_NONAME ? "ENOTFOUND" : uv_err_name(status));
+  Ref re(S, errName);
+  std::vector<Value> args = {Value::number(id), re.get(), S.str(list)};
+  Result out = S.call(fn, Value(), args);
+  if (out.status == Result::Error) fatal(out);
+}
 // ---- TLS over a TCP socket: OpenSSL with memory BIOs. The ciphertext moves through the socket's libuv writes; the
 // prelude feeds received bytes in (__tlsFeed) and gets plaintext back by the __tlsEvent callback.
 struct TlsConn { int id = 0; int sock = 0; SSL* ssl = nullptr; SSL_CTX* ctx = nullptr; bool secure = false, server = false, dead = false, busy = false; };
@@ -654,6 +687,25 @@ int main(int argc, char** argv) {
   }));
   S.set_global("__cwd", S.native("__cwd", [](State& S, const CallArgs&, void*) {
     return NRes::ret(S.str(fs::current_path().string()));
+  }));
+  // ---- dns: uv_getaddrinfo on libuv's worker threads. __dnsLookup(id, host, family, flags) -> 0 when started;
+  // the answer comes back as __dnsDone(id, error name or "", JSON list of [address, family]).
+  S.set_global("__dnsLookup", S.native("__dnsLookup", [](State& S, const CallArgs& a, void*) {
+    DnsReq* d = new DnsReq();
+    d->id = (int)num(S, a[0]);
+    std::string host = S.str_utf8(a[1]);
+    int family = (int)num(S, a[2]);
+    int flags = (int)num(S, a[3]);
+    addrinfo hints;
+    std::memset(&hints, 0, sizeof hints);
+    hints.ai_family = family == 4 ? AF_INET : family == 6 ? AF_INET6 : AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = flags;
+    d->req.data = d;
+    g_dns[d->id] = d;
+    int rc = uv_getaddrinfo(L, &d->req, dns_done, host.c_str(), nullptr, &hints);
+    if (rc != 0) { g_dns.erase(d->id); delete d; return NRes::ret(S.str(uv_err_name(rc))); }
+    return NRes::ret(Value::boolean(true));
   }));
   // ---- vm: a context is a realm (State::create_realm) with its own built-ins; the prelude copies sandbox values in and out
   S.set_global("__vmNewRealm", S.native("__vmNewRealm", [](State& S, const CallArgs&, void*) {

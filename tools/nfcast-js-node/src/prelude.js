@@ -1966,19 +1966,41 @@
     emitKeypressEvents: function () {}
   };
 
-  // dns: lookup answers for localhost from the loopback; other names need a resolver, which is not implemented
-  function lookupError(host, cb) {
-    var e = new Error('getaddrinfo ENOTFOUND ' + host);
-    e.code = 'ENOTFOUND'; e.errno = 'ENOTFOUND'; e.syscall = 'getaddrinfo'; e.hostname = host;
-    cb(e);
+  // dns: lookup through uv_getaddrinfo (see the __dnsLookup native). Record queries (resolve4 and the rest) need c-ares,
+  // which libuv does not include, so they fail with ENOTSUP.
+  var dnsPending = Object.create(null), dnsNext = 1;
+  globalThis.__dnsDone = function (id, errName, json) {
+    var p = dnsPending[id];
+    if (!p) return;
+    delete dnsPending[id];
+    if (errName) {
+      var e = new Error('getaddrinfo ' + errName + ' ' + p.host);
+      e.code = errName; e.errno = errName; e.syscall = 'getaddrinfo'; e.hostname = p.host;
+      p.cb(e);
+    } else {
+      p.cb(null, JSON.parse(json));
+    }
+  };
+  function lookupAll(host, family, flags, cb) {
+    var id = dnsNext++;
+    dnsPending[id] = { host: host, cb: cb };
+    var r = __dnsLookup(id, String(host), family | 0, flags | 0);
+    if (typeof r === 'string') {
+      delete dnsPending[id];
+      process.nextTick(function () { var e = new Error('getaddrinfo ' + r + ' ' + host); e.code = r; e.errno = r; e.syscall = 'getaddrinfo'; e.hostname = host; cb(e); });
+    }
   }
   function lookup(host, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
     if (typeof opts === 'number') opts = { family: opts };
     opts = opts || {};
-    process.nextTick(function () {
-      if (host === 'localhost') cb(null, '127.0.0.1', 4);
-      else lookupError(host, function (e) { cb(e); });
+    var family = opts.family === 'IPv4' ? 4 : opts.family === 'IPv6' ? 6 : (opts.family | 0);
+    var flags = (opts.hints | 0);
+    lookupAll(host, family, flags, function (e, list) {
+      if (e) return cb(e);
+      if (opts.all) return cb(null, list.map(function (x) { return { address: x[0], family: x[1] }; }));
+      if (!list.length) { var ne = new Error('getaddrinfo ENOTFOUND ' + host); ne.code = 'ENOTFOUND'; ne.errno = 'ENOTFOUND'; ne.syscall = 'getaddrinfo'; ne.hostname = host; return cb(ne); }
+      cb(null, list[0][0], list[0][1]);
     });
   }
   function resolve(host, rrtype, cb) {
@@ -1989,9 +2011,10 @@
     lookup: lookup, resolve: resolve,
     ADDRCONFIG: 32, V4MAPPED: 8, ALL: 16,
     promises: {
-      lookup: function (host, opts) { return new Promise(function (res, rej) { lookup(host, opts, function (e, a, f) { if (e) rej(e); else res({ address: a, family: f }); }); }); }
+      lookup: function (host, opts) { return new Promise(function (res, rej) { lookup(host, opts, function (e, a, f) { if (e) rej(e); else if (Array.isArray(a)) res(a); else res({ address: a, family: f }); }); }); }
     }
   };
+
 })();
 
 // ---- net, http, https, tls over the libuv TCP natives and the streaming HTTP/1 parser ----

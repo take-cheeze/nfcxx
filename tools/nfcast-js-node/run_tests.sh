@@ -36,6 +36,7 @@ check qs t_qs.js
 check v8 t_v8.js
 check vm t_vm.js
 check tls t_tls.js
+check dns t_dns.js
 check nodeio t_misc.js
 # readline and its interface stub: Node needs a real input stream, so this one is compared with a checked-in file
 (cd "$here/tests/nodeio" && "$host" "$prelude" t_readline_stub.js > /tmp/nfcast-f.$ 2>&1)
