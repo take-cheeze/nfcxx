@@ -298,6 +298,7 @@ class Plan
     @optlvl = "-O2" # the -O level (pathb-cc.rb maps it onto the IR passes and vectorizing); -O* sets it, last wins
     @stdin_src = false
     @compile_only = false
+    @asm = false   # -S: the output is assembly (--asm to pathb-cc), not an object
     @outset = false
     @out = "a.out"
     @std = "c++23"
@@ -461,6 +462,10 @@ class Plan
         refuse("nfcxx: #{x} is not supported (only -O, -O0, -O1, -O2, -O3, -Os, -Og, -Oz)")
       elsif x == "-c"
         @compile_only = true
+        @files << x
+      elsif x == "-S"
+        @compile_only = true
+        @asm = true
         @files << x
       elsif x == "-o"
         unported("-o with no file") if nxt.nil?
@@ -668,6 +673,7 @@ class Plan
     f << "--pic" if @pic
     f << "-g" if @dbg_g && !%w[-g0 -ggdb0].include?(@dbg_g) # -g (the last, unless -g0): the line table
     f << @optlvl unless @optlvl == "-O2" # pathb-cc.rb's -O level; only when not the default
+    f << "--asm" if @asm
     f << @vec_pb if @vec_pb
     f << "--vectorize-assoc" if @vec_assoc
     f.concat(@section_opts)
@@ -746,7 +752,7 @@ class Plan
   def cp_c_objects
     exit_with("nfcxx: -c with -o needs exactly one source", 2) if @outset && @c_objs.size != 1
     @cfiles.each_with_index do |c, i|
-      dst = @outset ? @out : "#{File.basename(c).sub(/\.c\z/, '')}.o"
+      dst = @outset ? @out : "#{File.basename(c).sub(/\.c\z/, '')}#{@asm ? '.s' : '.o'}"
       @lines << ["RUN", "cp", @c_objs[i], dst]
     end
   end
@@ -756,7 +762,7 @@ class Plan
     @files.each do |x|
       next if x.start_with?("-") || x.end_with?(".o", ".a") || x.match?(/\.so(?:\.[0-9]+)*\z/)
 
-      dst = @outset ? @out : "#{File.basename(x).sub(/\.[^.]*\z/, '')}.o"
+      dst = @outset ? @out : "#{File.basename(x).sub(/\.[^.]*\z/, '')}#{@asm ? '.s' : '.o'}"
       check_status(x, pathb_cc(x, dst))
     end
   end
@@ -959,8 +965,9 @@ class CompilePlan
     list("files").each do |f|
       next if f.start_with?("-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
 
-      dst = scalar("outset") == "1" ? scalar("out") : NfcxxObjname.object_name(f).to_s
-      argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), "-std=#{scalar("std").delete_prefix("--")}",
+      asm = scalar("asm") == "1"
+      dst = scalar("outset") == "1" ? scalar("out") : asm ? File.basename(f).sub(/\.[^.]*\z/, ".s") : NfcxxObjname.object_name(f).to_s
+      argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), *(["--asm"] if asm), "-std=#{scalar("std").delete_prefix("--")}",
               *list("cflags"), *list("pb_pre"), *list("cuda_opts"), *module_opts, f, "-o", dst]
       @lines << ["RUN", *argv]
       check(f)

@@ -47,7 +47,7 @@ end
 LOOP_SCALARS = %i[std out outset emit_c emit_hip backend backend_explicit path_b ir_opt ir_opt_set eh_unwind_on eh_shim_on optlvl
                   cache_dir cache_log_file keep_intermediates time_log instantiate promote_slots unroll struct_slots pathb_c
                   ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr
-                  sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
+                  sanitize shared pic rdynamic compile_only asm pthread preprocess xlang stdin_src depmode dfile dtarget depphony
                   ncpp nobj system_paths vec_assoc].freeze
 # the array state of the loop, in the order the text output prints them
 # the options of -E that shape its output (-dM: the macros, which Meson asks for)
@@ -108,6 +108,7 @@ class LoopState
     @pic = 0
     @rdynamic = 0
     @compile_only = 0
+    @asm = 0
     @pthread = 0
     @preprocess = 0
     @xlang = ""
@@ -324,6 +325,11 @@ def run_loop(args, state, ld_available)
     elsif a == "-c"
       state.compile_only = 1
       state.files << "-c"
+    elsif a == "-S"
+      # assembly only: a compile, whose output is .s (the body passes --asm to pathb-cc)
+      state.compile_only = 1
+      state.asm = 1
+      state.files << "-S"
     elsif a == "-o"
       state.out = value_at(args, i, a)
       state.outset = 1
@@ -454,6 +460,7 @@ def emit(state)
   scalars.each { |name| $stdout.write("#{name}=#{state.public_send(name)}\n") }
   # -fassociative-math (only when it is given: the frozen bash body's state has no such line otherwise)
   $stdout.write("vec_assoc=1\n") if state.vec_assoc.to_s == "1"
+  $stdout.write("asm=1\n") if state.asm.to_s == "1"
   $stdout.write("vec_pb=#{state.vec_pb}\n") if state.vec_pb
   %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].each do |name|
     state.public_send(name).each { |x| $stdout.write("#{name}+=#{x}\n") }
