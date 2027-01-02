@@ -46,6 +46,7 @@ accepts and ignores or maps: `abi-type` headers (ignored: no aggregates), `(weak
   accepted only of an integer whose single definition is a load through a pointer (a context field); any other integer is
   refused. A variable packet index is emitted as base + index * size with no check of its own: the program must make the
   check (e.g. `d + i + 1 > e` before `d[i]`), and the verifier proves the access or rejects it (`cpp_pkt_sum`, `cpp_pkt_sum_unchecked`).
+- Helpers: a call to a name in `Emitter::HELPERS` becomes a call to the kernel helper by id. Any other undefined callee is refused.
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
   no trap instruction), indirect or variadic calls, globals, and any other form. A refusal exits 3, and nothing is
   written.
@@ -86,8 +87,9 @@ program was rejected.
 - The verifier has now accepted a real loop (`cpp_lcg_loop`), with a constant trip count. A runtime-bounded loop is not
   tested: the entry takes no parameters and the context is not in the IR, so no runtime value reaches the loop.
 - `%` (`crem`) and shifts are refused, so the C++ cases avoid them.
-- The context is read-only and only loaded. Packet reads are the forms above, and only on tc. Helper calls are not in the
-  subset: the IR has no helper calls for them. A variable index into a packet is emitted without a check of its own; the
+- The context is read-only and only loaded. Packet reads are the forms above, and only on tc. Helper calls are limited to
+  the zero-argument helpers in `Emitter::HELPERS` (`bpf_ktime_get_ns` id 5, `bpf_get_smp_processor_id` id 8): each is
+  called through its id, as libbpf does. Helpers with arguments need maps or pointers and are refused. A variable index into a packet is emitted without a check of its own; the
   program's check must precede the access, and the verifier enforces it.
 - Socket filters do not allow `data` and `data_end` on this kernel (both 4- and 8-byte reads are `invalid bpf_context
   access`), so packet reads need `sched_cls`. The kernel's test run of a tc program passes all 64 bytes (no header is
