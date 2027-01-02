@@ -11,6 +11,7 @@ using namespace nfcast::py;
 
 static void run(const char* name, const std::string& src, std::uint64_t ops) {
   State S;
+  S.tier_warm = 1;  // measure the specialized tier, not the feedback-only warmup tier
   auto t0 = std::chrono::steady_clock::now();
   Result r = S.exec(src, "<bench>");
   auto t1 = std::chrono::steady_clock::now();
@@ -24,7 +25,7 @@ static void run(const char* name, const std::string& src, std::uint64_t ops) {
 int main() {
   run("int-loop", "def run():\n    s = 0\n    for i in range(2000000):\n        s = s + i\nrun()\n", 2000000);
   run("float-loop", "def run():\n    s = 0.0\n    for i in range(2000000):\n        s = s + i * 0.5\nrun()\n", 2000000);
-  run("global-load", "x = 1\ns = 0\nfor i in range(2000000):\n    s += x\n", 2000000);
+  run("global-load", "x = 1\ndef run():\n    s = 0\n    for i in range(2000000):\n        s += x\n    return s\nrun()\n", 2000000);
   run("list-subscr", "def run():\n    xs = list(range(1000))\n    s = 0\n    for i in range(2000000):\n        s += xs[i % 1000]\nrun()\n", 2000000);
   run("dict-subscr", "def run():\n    d = {str(i): i for i in range(1000)}\n    s = 0\n    for i in range(1000000):\n        s += d[str(i % 1000)]\nrun()\n", 1000000);
   run("method-call", "class C:\n    def get(self, i):\n        return i + 1\ndef run():\n    c = C()\n    s = 0\n    for i in range(200000):\n        s += c.get(i)\nrun()\n", 200000);
