@@ -2275,11 +2275,12 @@ void place(Fn &f) {
 }
 
 // Instruction scheduling: reorder one block's instructions so independent work fills the
-// latency of the work it waits on. Only pure scalar instructions (cls <= D, no side effects)
-// move, and only within a run between calls; loads, stores and the other effects keep their
-// relative order through a chain, and every use keeps its definition ahead of it. The choice
-// is by critical-path height, then the original order, with a per-architecture issue width
-// and rough latencies. SSA needs no anti- or output dependences: each temporary is made once.
+// latency of the work it waits on. Pure scalar and vector instructions (no side effects)
+// move, and only within a run between calls; loads, stores, gathers and the other effects
+// keep their relative order through a chain, and every use keeps its definition ahead of it.
+// The choice is by critical-path height, then the original order, with a per-architecture
+// issue width and rough latencies. SSA needs no anti- or output dependences: each temporary
+// is made once.
 static void schedule(Fn &f, const Options &opt) {
   if (!opt.schedule) return;
   const int width = opt.arch == X64 || opt.arch == A64 ? 4 : 2;
@@ -2291,22 +2292,25 @@ static void schedule(Fn &f, const Options &opt) {
       case Mul: case Mulh: case Bsf: return 3;
       case Add: case Sub: case Fmin: case Fmax: case Fround: case Fma:
       case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: case Cast: return 4;
+      case Vec: return i.cc == VDiv ? 12 : i.cc == VShl || i.cc == VShr || i.cc == VSar || i.cc == VBcast ||
+                                              i.cc == VLow || i.cc == VConst || i.cc == VHalf ? 1 : 4;
       default: return 1;
     }
   };
   auto movable = [](const Ins &i) {
-    if (i.cls > D) return false;   // vectors and block copies keep their order
+    if (i.op == Vec) return i.cc != VGather;   // pure vector work moves; a gather reads memory
+    if (i.cls > D) return false;   // block copies keep their order
     switch (i.op) {
       case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel:
       case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1:
-      case Maskload: case Maskstore: case Alloc: case Tlv: case Vec: return false;
+      case Maskload: case Maskstore: case Alloc: case Tlv: return false;
       default: return true;
     }
   };
   auto operand = [](const Ins &i, int k) -> Ref {
     if (k == 0) return i.a;
     if (k == 1) return i.b;
-    return i.op == Select || i.op == Fma ? (Ref)i.aux : 0;   // the condition, or Fma's addend (Tlv and Vec are not movable)
+    return i.op == Select || i.op == Fma || (i.op == Vec && i.cc == VFma) || i.op == Maskstore ? (Ref)i.aux : 0;   // the condition, an addend, or a maskstore's value (Tlv's aux is not a Ref)
   };
   for (int32_t bi : f.order) {
     Blk &b = f.blk[bi];

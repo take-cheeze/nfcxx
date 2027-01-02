@@ -113,14 +113,16 @@ mul/shift, conditional stores under SSE2). FMA contraction (scalar and vector) i
 ### 7. Instruction scheduling (basic, in pathb-cg)
 
 `opt.cpp`'s `schedule` runs as the last pass of `optimize()`: a per-block list scheduler over
-pure scalar instructions (cls <= D), respecting data dependences (including `Fma`'s `aux`
-addend) and keeping loads, stores and calls in order, prioritized by critical-path height
-with rough latencies and a per-architecture issue width (4 on x86-64/arm64, 2 elsewhere).
-Independent work floats above long-latency instructions (a load above an `idivq`). It is on
-by default (`--no-schedule` in `tools/pathb-cg`, `-fno-schedule-insns` via `scripts/pathb-cc.rb`)
-and covered by `tests/pathb-schedule/run.sh`. Still missing: macro-op fusion, scheduling
-across basic blocks, and vector-instruction scheduling (vector ops keep their order). The
-e-graph cost model still ignores latency and register pressure (`docs/notes/pathb-egraph.md:308-317`).
+pure scalar and vector instructions, respecting data dependences (including `Fma`/`VFma`'s
+`aux` addend and a `Maskstore`'s `aux` value) and keeping loads, stores, gathers and calls
+in order, prioritized by critical-path height with rough latencies (a vector divide is 12,
+shifts/broadcasts 1) and a per-architecture issue width (4 on x86-64/arm64, 2 elsewhere).
+Independent work floats above long-latency instructions (a load above an `idivq`, a
+broadcast above a `vdivpd`). It is on by default (`--no-schedule` in `tools/pathb-cg`,
+`-fno-schedule-insns` via `scripts/pathb-cc.rb`) and covered by `tests/pathb-schedule/run.sh`
+and `tests/pathb-vec-schedule/run.sh`. Still missing: macro-op fusion and scheduling across
+basic blocks. The e-graph cost model still ignores latency and register pressure
+(`docs/notes/pathb-egraph.md:308-317`).
 
 ### 8. Smaller items
 
