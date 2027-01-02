@@ -3700,17 +3700,24 @@ static bool unroll(Fn &f, const Options &opt) {
     if (pre < 0 || latch < 0 || latch == h) continue;
     if (f.blk[pre].jt != Jjmp || f.blk[pre].s1 != h || f.blk[pre].eh >= 0) continue;
 
-    // Header must contain only the loop-exit comparison feeding jarg.
-    int hcmp_idx = -1, hnonnop = 0;
+    // Header: the loop-exit comparison feeding jarg, plus pure pass-throughs (Copy/Ext)
+    // feeding it (e.g. extsw of a w counter against an l bound). The pass-throughs are
+    // re-emitted per unrolled copy below, so the body may use them.
+    int hcmp_idx = -1;
+    std::vector<int> hpass;
+    bool bad_header = false;
     for (size_t j = 0; j < f.blk[h].ins.size(); j++) {
       const Ins &i = f.blk[h].ins[j];
       if (i.op == Nop) continue;
-      hnonnop++;
       if (i.op == Cmp && i.to == f.blk[h].jarg && (i.acls == L || i.acls == W) &&
           (i.cc == CcNE || i.cc == CcE || i.cc == CcL || i.cc == CcGE || i.cc == CcB || i.cc == CcAE ||
-           i.cc == CcG || i.cc == CcLE || i.cc == CcA || i.cc == CcBE)) hcmp_idx = (int)j;
+           i.cc == CcG || i.cc == CcLE || i.cc == CcA || i.cc == CcBE)) {
+        if (hcmp_idx >= 0) bad_header = true;
+        hcmp_idx = (int)j;
+      } else if (i.op == Copy || i.op == Ext) hpass.push_back((int)j);
+      else bad_header = true;
     }
-    if (hnonnop != 1 || hcmp_idx < 0) continue;
+    if (bad_header || hcmp_idx < 0) continue;
     const Ins &hc = f.blk[h].ins[(size_t)hcmp_idx];
     // CcNE / CcL / CcB / CcG / CcA: the body is on the true edge; CcE / CcGE / CcAE / CcLE / CcBE:
     // on the false edge. The counter tests run the body while i < end (upward: CcL / CcGE / CcB /
@@ -3738,20 +3745,35 @@ static bool unroll(Fn &f, const Options &opt) {
     if (chain.empty() || chain.back() != latch) continue;
     auto in_chain = [&](int32_t b) { return std::find(chain.begin(), chain.end(), b) != chain.end(); };
 
-    // Identify the induction phi `pv` and loop-invariant `end`.
+    // Identify the induction phi and loop-invariant `end`, following header pass-throughs
+    // (Copy/Ext) back to a phi or an invariant. Exactly one comparison operand is the phi.
+    auto trace = [&](Ref r, bool &is_phi, bool &had_ext) -> Ref {
+      is_phi = false; had_ext = false;
+      std::vector<Ref> seen;
+      while (r > 0 && f.tmp[r].blk == h && f.tmp[r].ins >= 0) {
+        const Ins &di = f.blk[h].ins[(size_t)f.tmp[r].ins];
+        if (di.op != Copy && di.op != Ext) return 0;
+        if (di.op == Ext) had_ext = true;
+        if (std::find(seen.begin(), seen.end(), r) != seen.end()) return 0;
+        seen.push_back(r);
+        r = di.a;
+      }
+      if (r > 0 && f.tmp[r].blk == h && f.tmp[r].ins < 0) is_phi = true;
+      return r;
+    };
+    bool a_phi, b_phi, a_ext, b_ext;
+    Ref ra = trace(hc.a, a_phi, a_ext), rb = trace(hc.b, b_phi, b_ext);
+    if (!ra || !rb || a_phi == b_phi) continue;
     int p_phi = -1;
-    Ref end = 0;
-    for (size_t pi = 0; pi < f.blk[h].phi.size(); pi++) {
-      Ref t = f.blk[h].phi[pi].to;
-      if (t == hc.a && f.blk[h].phi[pi].cls == hc.acls) { p_phi = (int)pi; end = hc.b; break; }
-      if (t == hc.b && f.blk[h].phi[pi].cls == hc.acls) { p_phi = (int)pi; end = hc.a; break; }
-    }
-    if (p_phi < 0 || end <= 0) continue;
-    // A pointer-end loop needs `end` built in pre (see below); a counter's bound may be any value
-    // defined before pre (an argument, a constant, or an earlier block) -- the guard arithmetic
-    // below only reads it in pre.
+    Ref end = a_phi ? rb : ra;   // the traced root of the non-phi operand
+    for (size_t pi = 0; pi < f.blk[h].phi.size(); pi++)
+      if (f.blk[h].phi[pi].to == (a_phi ? ra : rb)) { p_phi = (int)pi; break; }
+    if (p_phi < 0 || end == 0) continue;   // (end may be a negative number ref: a constant bound)
+    // A pointer-end loop needs `end` built in pre (see below) and no Ext crossed on the bound
+    // side; a counter's bound may be any value defined before pre (an argument, a constant, or
+    // an earlier block) -- the guard arithmetic below only reads it in pre.
     auto before_pre = [&](Ref r) { return r <= 0 || f.isnum(r) || f.tmp[r].blk < 0 || f.tmp[r].blk == pre || dom(f.tmp[r].blk, pre); };
-    if (!is_counter && (f.tmp[end].blk != pre || f.tmp[end].ins < 0)) continue;
+    if (!is_counter && (end <= 0 || (a_phi && b_ext) || (!a_phi && a_ext) || f.tmp[end].blk != pre || f.tmp[end].ins < 0)) continue;
     if (is_counter && !before_pre(end)) continue;
 
     // Check the induction step in chain: Add by a constant, or Sub from it, with |sc| <= 64
@@ -3760,13 +3782,14 @@ static bool unroll(Fn &f, const Options &opt) {
     int pre_i = pp.blk[0] == pre ? 0 : 1, lat_i = 1 - pre_i;
     Ref p_init = pp.arg[(size_t)pre_i], p_next = pp.arg[(size_t)lat_i];
     if (p_next <= 0 || !in_chain(f.tmp[p_next].blk) || f.tmp[p_next].ins < 0) continue;
+    const uint8_t phi_cls = pp.cls;   // the phi's class, not the comparison's: they differ via Ext
     const Ins &pinc = f.blk[f.tmp[p_next].blk].ins[(size_t)f.tmp[p_next].ins];
     int64_t step = 0;
-    if (pinc.op == Add && pinc.cls == hc.acls) {
+    if (pinc.op == Add && pinc.cls == phi_cls) {
       if (pinc.a == pp.to && f.isnum(pinc.b)) step = f.num(pinc.b);
       else if (pinc.b == pp.to && f.isnum(pinc.a)) step = f.num(pinc.a);
       else continue;
-    } else if (pinc.op == Sub && pinc.cls == hc.acls && pinc.a == pp.to && f.isnum(pinc.b)) {
+    } else if (pinc.op == Sub && pinc.cls == phi_cls && pinc.a == pp.to && f.isnum(pinc.b)) {
       step = -f.num(pinc.b);
     } else continue;
     // A power of two only for the pointer mask below; a counter's guard divides instead (see below).
@@ -3898,6 +3921,18 @@ static bool unroll(Fn &f, const Options &opt) {
     for (int u = 0; u < U; u++) {
       std::fill(vmap.begin(), vmap.end(), 0);
       for (size_t pi = 0; pi < nphi; pi++) vmap[(size_t)orig_to[pi]] = cur[pi];
+      for (int hpi : hpass) {   // header pass-throughs, remapped onto this copy's phi values
+        Ins ci = f.blk[h].ins[(size_t)hpi];
+        ci.a = mapref(ci.a);
+        if (ci.to > 0) {
+          Ref nt = f.newtmp(f.tmp[ci.to].cls);
+          if ((size_t)ci.to >= vmap.size()) vmap.resize((size_t)ci.to + 1, 0);
+          vmap[(size_t)ci.to] = nt;
+          ci.to = nt;
+          f.tmp[nt].blk = ub;
+        }
+        f.blk[ub].ins.push_back(ci);
+      }
       for (Ins ci : body_ins) {
         ci.a = mapref(ci.a);
         ci.b = mapref(ci.b);
@@ -3918,7 +3953,7 @@ static bool unroll(Fn &f, const Options &opt) {
     // Bottom-tested branch at end of UB: if cur_p != uend -> UB, else H (remainder).
     // uend is a 64-bit value; a W counter is extended to L (signedness of the header test) first.
     Ref bottom_a = cur[(size_t)p_phi];
-    if (is_counter && hc.acls == W) {
+    if (is_counter && phi_cls == W) {
       Ref ex = f.newtmp(L);
       Ins e; e.op = Ext; e.cls = L; e.size = 4; e.sign = signed_test; e.to = ex; e.a = bottom_a;
       f.tmp[ex].blk = ub;
