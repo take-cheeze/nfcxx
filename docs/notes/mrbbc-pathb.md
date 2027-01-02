@@ -1810,6 +1810,12 @@ accessor, Struct member, alias or native of it) and the program must have no `me
 Integer's (or String's `upto`), which keeps no block's value, and any other receiver raises. `each` and the rest keep their
 rule (a receiver of a core class itself): an Enumerator's `each` hands the block to `map`. `--no-int-iter-drop` turns it off.
 
+`ARRAY_NEW`: `Array.new` with up to two arguments, on the constant `Array` that binds the builtin (no class or assignment of
+that name, no `new` of the program's), is exactly an Array, of its own site of `ARRAY_ELEMS`. Its items are the second
+argument; nil with a size alone; unknown with a block (the block's values are lost) or with one argument that may be an Array
+to copy. A block that `break`s gives the send another value, so such a call has no kind. `--no-array-new` turns it off.
+DOOM's Renderer has 28 of 47 variables with a kind (13 before), and with `INIT_FREE_BLOCKS` 8 of them may be nil (28 before).
+
 A method of a followed Struct class may read a constant (`flags & FLAGS[:SOLID]`) and index what it reads: the instruction
 names self as its scope, and hands it nowhere. DOOM's Linedef, Sidedef and Seg are still lost (their Arrays are read with
 `node & ~SUBSECTOR_FLAG`, which may be false or an Integer to the flow), so no member of theirs has a kind yet.

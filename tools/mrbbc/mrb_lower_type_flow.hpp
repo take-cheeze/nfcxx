@@ -307,6 +307,54 @@ bool flow_int_iter_drops(const Shared &sh, const std::string &name) {
          sh.methods_named.count("method_missing") == 0;
 }
 
+// ARRAY_NEW (docs/notes/mrbbc-pathb.md, "Type flow"): whether insns[at] is `Array.new` of up to two arguments on the core's
+// Array: the constant is one no class or assignment of the program's could have replaced (g_core_new_const, what binds the
+// builtin with no lookup), nothing writes its register or jumps in between, and the program has no `new` of its own. A
+// block must be the literal one written at the call and must not `break`, whose value the send would give.
+bool flow_array_new(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at) {
+  if (!g_array_new || !g_new_safe || g_core_new_const.empty()) return false;
+  const mrb::Insn &send = insns[at];
+  if (send.op != mrb::OP_SEND && send.op != mrb::OP_SEND0 && send.op != mrb::OP_SENDB) return false;
+  const unsigned c = send.op == mrb::OP_SEND0 ? 0 : send.args.at(2);
+  const unsigned n = c & 0x0f, k = (c >> 4) & 0x0f;
+  if (n > 2 || k != 0 || sym_at(irep, send.args.at(1), send.pc) != "new") return false;
+  const std::uint32_t a = send.args.at(0);
+  if (send.op == mrb::OP_SENDB) {
+    const std::uint32_t breg = a + n + 1;
+    const mrb::Irep *block = nullptr;
+    for (std::size_t j = at; j-- > 0;) {
+      if (insns[j].args.empty() || insns[j].args[0] != breg) continue;
+      if (insns[j].op == mrb::OP_BLOCK && insns[j].args.at(1) < irep.reps.size()) block = &irep.reps[insns[j].args.at(1)];
+      break;
+    }
+    if (block == nullptr) return false;
+    for (const mrb::Insn &in : decode_lowered(*block)) {
+      if (in.op == mrb::OP_BREAK) return false;
+    }
+  }
+  for (std::size_t j = at; j-- > 0 && at - j <= 6;) {
+    const mrb::Insn &w = insns[j];
+    if (is_jump_op(w.op)) return false;
+    if (w.op == mrb::OP_GETCONST && !w.args.empty() && w.args[0] == a) {
+      const auto it = g_core_new_const.find({&irep, w.pc});
+      if (it == g_core_new_const.end() || it->second != 3) return false;
+      for (const auto &ch : irep.catches) {
+        if (ch.target > w.pc && ch.target <= send.pc) return false;
+      }
+      for (const mrb::Insn &u : insns) {
+        if (!is_jump_op(u.op) || u.args.empty()) continue;
+        const std::size_t to =
+            static_cast<std::size_t>(static_cast<std::ptrdiff_t>(u.pc + u.len) + static_cast<std::int16_t>(u.args.back()));
+        if (to > w.pc && to <= send.pc) return false;
+      }
+      return true;
+    }
+    if (is_send(w.op) && !w.args.empty() && w.args[0] <= a) return false;
+    if (!w.args.empty() && w.args[0] == a) return false;
+  }
+  return false;
+}
+
 // CORE_RESULTS for ==, <, <=, > and >=: two numbers compare to true or false. Of other operands, == of a name only core has
 // is true or false; an ordered comparison may be nil too (Module#< of unrelated classes), and a program with method_missing
 // may answer it for a receiver that has none.
@@ -752,7 +800,10 @@ struct InitWalk {
         const bool core = rk == 7 || rk == 9 ? arrs_core_name(sh, name, rk == 9)
                                              : (rk == 5 || rk == 6) && sh.top.count(name) == 0 && sh.defined.count(name) == 0 &&
                                                    sh.native_names.count(name) == 0;
-        if (n != 15 && k == 0 && block_reg(call.args[0], n, k) == a && core && kFlowRunsNow.count(name) != 0 && block_inert(blk)) {
+        // (ARRAY_NEW: `Array.new(n) { }` runs its block before it returns too)
+        const bool array_new = block_reg(call.args[0], n, k) == a && flow_array_new(body, insns, i + 1);
+        if (n != 15 && k == 0 && block_reg(call.args[0], n, k) == a &&
+            ((core && kFlowRunsNow.count(name) != 0) || array_new) && block_inert(blk)) {
           blocks.insert(&blk);
           for (const mrb::Insn &r : decode_lowered(blk)) {
             if (r.op == mrb::OP_GETIV && s.set.count(sym_at(blk, r.args.at(1), r.pc)) == 0) bad[&blk].insert(r.pc);
@@ -2325,6 +2376,22 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
             recv = kTyNone;  // (a superclass's or a module's, below)
           } else {
             name = sym_at(irep, in.args.at(1), in.pc);
+          }
+          // ARRAY_NEW: a new Array of the site's. Its items are the second argument; nil with a size alone; anything with a block
+          // (whose values the flow does not follow, and loses) or with one argument that may be an Array to copy.
+          if (!sup && !self_send && g_arrs.on && name == "new" && flow_array_new(irep, b.insns, i)) {
+            const int site = arrs_site(irep, in.pc);
+            if (in.op == mrb::OP_SENDB) {
+              arrs_store(site, kTyNone);
+              for (const int v : args) arrs_show(v);
+            } else if (n == 2) {
+              arrs_store(site, args[1]);
+            } else if (n == 1 && args[0] != kTyBot && args[0] != kTyInt && args[0] != kTySmall) {
+              struct_spill_elems(args[0]);
+              arrs_show(args[0]);
+              arrs_store(site, kTyNone);
+            }
+            continue;
           }
           kws.clear();
           kw_splat = k == 15 || sup;  // (a super may pass the method's own keywords on)

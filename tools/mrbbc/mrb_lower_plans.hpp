@@ -2897,6 +2897,7 @@ int flow_ivar(int id, const std::string &iv);
 int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
 int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc);
 int flow_compare_result(const Shared &sh, const std::string &name, int a, int b);
+bool flow_array_new(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at);
 int flow_unpack1_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
                       const std::set<std::size_t> &landing, int recv);
 int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
@@ -3400,6 +3401,8 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           else if (ty_strip_nil(fk) == kTyBot) f[a] = kTyBot;
         }
       }
+      // ARRAY_NEW: `Array.new` of the core's Array gives exactly an Array (of the site, which type flow follows)
+      if (g_flow.on && flow_array_new(irep, insns, i)) f[a] = arrs_site(irep, in.pc);
       // freeze of an Array, a String or a Hash itself gives it back (`TABLE = [...].freeze` is then an Array to its readers)
       if (in.op == mrb::OP_SEND0 && sname == "freeze" && f.count(a) == 0 && g_flow_sh != nullptr &&
           (recv_k == kTyArr || recv_k == kTyStr || recv_k == kTyHsh) && g_flow_sh->native_names.count("freeze") == 0 &&

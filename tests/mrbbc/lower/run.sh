@@ -2417,6 +2417,11 @@ u1_mm|0 0,0|0 0,0|--no-unpack1-kinds|class B; def method_missing(n, *a) = a[0]; 
 iter|1 1,0|0 1,0|--no-int-iter-drop||@y = [1]\nv.times { |i| @y }\n@x = @y[0]
 iter_own|0 1,0|0 1,0|--no-int-iter-drop|class B; def times = yield(0); end|@y = [1]\nv.times { |i| @y }\n@x = @y[0]
 iter_mm|0 1,0|0 1,0|--no-int-iter-drop|class B; def method_missing(n, *a) = 1; end|@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+new|0 1,0|0 0,0|--no-array-new||@x = Array.new(2, 1)
+new_elem|1 1,1|0 0,0|--no-array-new||y = Array.new(2, 1)\n@x = y[0]
+new_own|0 0,0|0 0,0|--no-array-new|class Array; def self.new(*a) = 1; end|@x = Array.new(2, 1)
+new_const|0 0,0|0 0,0|--no-array-new|module M; class Array; end; end|@x = Array.new(2, 1)
+new_break|0 0,0|0 0,0|--no-array-new||@x = Array.new(2) { break 1 }
 struct_const|0 1,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = a + K[0]\nend|@x = S.new(3).a
 struct_self|0 0,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = [K[0], self]\nend|@x = S.new(3).a
 TABLE

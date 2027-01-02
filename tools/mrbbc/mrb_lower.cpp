@@ -1442,6 +1442,7 @@ bool g_flow_core_results = true;  // CORE_RESULTS (flow_core_result)
 bool g_unpack_kinds = true;  // UNPACK_KINDS (flow_unpack_kind)
 bool g_unpack1_kinds = true;  // UNPACK1_KINDS (flow_unpack1_kind)
 bool g_int_iter_drop = true;  // INT_ITER_DROP (flow_int_iter_drops)
+bool g_array_new = true;  // ARRAY_NEW (flow_array_new)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_attr_clear = true;  // ATTR_CLEAR (LowerOptions::no_attr_clear)
@@ -7698,6 +7699,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_unpack_kinds = !options.no_unpack_kinds;
   g_unpack1_kinds = !options.no_unpack1_kinds;
   g_int_iter_drop = !options.no_int_iter_drop;
+  g_array_new = !options.no_array_new;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_kw_rebuild_elide = options.kw_rebuild_elide;
@@ -7858,6 +7860,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_unpack_kinds = !options.no_unpack_kinds;
   g_unpack1_kinds = !options.no_unpack1_kinds;
   g_int_iter_drop = !options.no_int_iter_drop;
+  g_array_new = !options.no_array_new;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -9075,6 +9078,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_unpack_kinds = !options.no_unpack_kinds;
   g_unpack1_kinds = !options.no_unpack1_kinds;
   g_int_iter_drop = !options.no_int_iter_drop;
+  g_array_new = !options.no_array_new;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_kw_rebuild_elide = options.kw_rebuild_elide;
