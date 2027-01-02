@@ -965,7 +965,7 @@ class CompilePlan
     list("files").each do |f|
       next if f.start_with?("-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
 
-      asm = scalar("asm") == "1"
+      asm = @groups.fetch("asm", ["0"]) == ["1"]   # the driver state may predate -S: absent is off
       dst = scalar("outset") == "1" ? scalar("out") : asm ? File.basename(f).sub(/\.[^.]*\z/, ".s") : NfcxxObjname.object_name(f).to_s
       argv = ["#{root}/scripts/pathb-cc.rb", *list("pb_flags"), *(["--asm"] if asm), "-std=#{scalar("std").delete_prefix("--")}",
               *list("cflags"), *list("pb_pre"), *list("cuda_opts"), *module_opts, f, "-o", dst]

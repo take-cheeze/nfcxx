@@ -22,6 +22,7 @@ st() {
   sg srcs ${SRCS:-a/foo.cc}; sg files ${FILES:--I/x a/foo.cc}; sg cflags ${CFLAGS:--I/x}
   sg pb_flags ${PBF:-}; sg pb_pre ${PBPRE:-}; sg cuda_opts ${CUDA:-}
   sg modules "${MOD:-0}"; sg modopts ${MODOPTS:-}; sg nfcxx_argv -c a/foo.cc; sg cache_entry "${CE:-}"
+  [ -n "${ASM:-}" ] && sg asm "$ASM"
 }
 # expect NAME EXPECTED: the text output of the current st state equals EXPECTED
 expect() {
@@ -78,6 +79,11 @@ RUN	/r/scripts/pathb-cc.rb	-std=c++23	-I/x	b/bar.cc	-o	bar.o
 CHECK	exit"
 DB=0 FILES="-I/x a/foo.cc -lm libq.a x.o -Wl,-z,now b/bar.cc" SRCS="a/foo.cc b/bar.cc" expect "several inputs: options and link files skipped" "$exp_multi"
 unset DB FILES SRCS
+
+# -S: --asm after pb_flags and the .s name by default (an absent asm group is off, the cases above)
+exp_asm=$(printf 'RUN\t/r/scripts/pathb-cc.rb\t--asm\t-std=c++23\t-I/x\ta/foo.cc\t-o\tfoo.s\nCHECK\texit')
+DB=0 ASM=1 expect "-S: --asm and the .s name" "$exp_asm"
+unset DB ASM
 
 # the cache: an entry with one source stores the object after the compiles; none without an entry, nor with two sources
 exp_store="RUN	/r/scripts/pathb-cc.rb	-std=c++23	-I/x	a/foo.cc	-o	foo.o

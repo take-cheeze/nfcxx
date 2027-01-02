@@ -612,7 +612,12 @@ struct Opt {
       case Ext: {
         uint64_t x = bits(i.a), m = (1ull << (8 * i.size)) - 1;
         if (i.size == 4 && i.cls == W) return width(i, i.a);
-        if (i.sign ? (x & ~(m >> 1)) == 0 : (x & ~m) == 0) return i.a;
+        // A W value is sign-extended in its register, and bits() caps such a source at
+        // 0xffffffff, so the no-high-bits test below would fold a zero-extension that is
+        // not a no-op: only fold it when the sign bit is known clear (then the two
+        // extensions agree) or the source is not a W value.
+        if (i.sign ? (x & ~(m >> 1)) == 0
+                   : (x & ~m) == 0 && (i.a < 0 || f.tmp[i.a].cls != W || !(x & (1ull << (8 * i.size - 1))))) return i.a;
         // the extension of a load that nothing else reads is the load's own
         return 0;
       }
