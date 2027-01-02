@@ -424,6 +424,7 @@ void StateImpl::free_obj(Obj* o) {
     }
     case K_TASK: delete static_cast<Task*>(o); break;
     case K_VIEW: delete static_cast<View*>(o); break;
+    case K_BIG: delete static_cast<Big*>(o); break;
     case K_WRAP: delete static_cast<Wrap*>(o); break;
     case K_SUPER: delete static_cast<Super*>(o); break;
   }
@@ -476,6 +477,7 @@ std::size_t StateImpl::obj_size(Obj* o) {
     case K_HOST: return sizeof(Host);
     case K_TASK: return sizeof(Task);
     case K_VIEW: return sizeof(View);
+    case K_BIG: return sizeof(Big) + cap_bytes(static_cast<Big*>(o)->limbs);
     case K_WRAP: return sizeof(Wrap);
     case K_SUPER: return sizeof(Super);
   }
@@ -686,6 +688,7 @@ Type* StateImpl::type_of(Value v) {
     case K_HOST: return t_host;
     case K_TASK: return t_object;
     case K_VIEW: return t_view;
+    case K_BIG: return t_int;
     case K_WRAP: {
       WrapKind w = static_cast<Wrap*>(v.o)->wk;
       return w == W_STATIC ? t_staticmethod : w == W_CLASS ? t_classmethod : t_property;
@@ -784,6 +787,7 @@ bool StateImpl::hash(Value v, std::uint32_t& h) {
     case T_OBJ: break;
   }
   switch (v.o->kind) {
+    case K_BIG: h = static_cast<std::uint32_t>(big_hash(v)); return true;
     case K_STR: {
       Str* s = as_str(v);
       if (!s->hashed) {
@@ -825,6 +829,8 @@ static bool num_eq(Value a, Value b) {
 
 // Equality without user code (dict keys, `is`-like containers): instances compare by identity.
 static bool raw_eq(Value a, Value b) {
+  auto int_like = [](Value v) { return v.t == T_BOOL || v.t == T_INT || is_big(v); };
+  if (int_like(a) && int_like(b)) return big_cmp(a, b) == 0;
   bool an = a.t == T_BOOL || a.t == T_INT || a.t == T_FLOAT, bn = b.t == T_BOOL || b.t == T_INT || b.t == T_FLOAT;
   if (an || bn) return an && bn && num_eq(a, b);
   if (a.t != b.t) return false;
@@ -850,6 +856,8 @@ static bool raw_eq(Value a, Value b) {
 
 bool StateImpl::eq(Value a, Value b, bool& ok) {
   ok = true;
+  auto int_like = [](Value v) { return v.t == T_BOOL || v.t == T_INT || is_big(v); };
+  if (int_like(a) && int_like(b)) return big_cmp(a, b) == 0;
   bool an = a.t == T_BOOL || a.t == T_INT || a.t == T_FLOAT, bn = b.t == T_BOOL || b.t == T_INT || b.t == T_FLOAT;
   if (an || bn) return an && bn && num_eq(a, b);
   if (a.t != b.t) return false;
@@ -943,6 +951,7 @@ bool StateImpl::truthy(Value v, bool& ok) {
     case T_OBJ: break;
   }
   switch (v.o->kind) {
+    case K_BIG: return !static_cast<Big*>(v.o)->limbs.empty();
     case K_STR: return !as_str(v)->s.empty();
     case K_LIST: return !static_cast<List*>(v.o)->v.empty();
     case K_TUPLE: return !static_cast<Tuple*>(v.o)->v.empty();
@@ -1251,6 +1260,7 @@ bool StateImpl::repr(Value v, std::string& out) {
   }
   Obj* o = v.o;
   switch (o->kind) {
+    case K_BIG: out += big_repr(v); return true;
     case K_STR: repr_str(as_str(v)->s, out); return true;
     case K_LIST:
     case K_TUPLE: {

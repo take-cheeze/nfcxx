@@ -1,0 +1,1 @@
+nfcast-py: bigints — int64 overflow widens to arbitrary-precision K_BIG (sign + base-2^32 limbs) instead of raising OverflowError: arithmetic, shifts, bitwise, floor div/mod, pow, comparisons, hash, repr, big literals and int() past int64; results that fit shrink back to tagged ints; serialized in bytecode images.

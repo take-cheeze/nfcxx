@@ -28,6 +28,8 @@ struct Tok {
   std::int64_t iv = 0;
   double fv = 0;
   bool raw = false;  // f-string: r prefix
+  std::string big_digits;  // integer literal past int64: digits, in big_base (0 when it fits)
+  int big_base = 0;
 };
 
 struct Err {
@@ -186,14 +188,19 @@ struct Lexer {
         return base == 16 ? isxdigit(static_cast<unsigned char>(c)) != 0 : base == 8 ? (c >= '0' && c <= '7') : (c == '0' || c == '1');
       });
       std::int64_t v;
-      if (digits.empty() || !str_to_int(digits, base, v)) {
-        E.set(line, digits.empty() ? "invalid number literal" : "integer literal too large (bigints are not supported yet)");
-        return false;
-      }
       Tok k;
       k.t = TK_INT;
-      k.iv = v;
       k.line = line;
+      if (digits.empty()) {
+        E.set(line, "invalid number literal");
+        return false;
+      }
+      if (str_to_int(digits, base, v)) {
+        k.iv = v;
+      } else {
+        k.big_digits = digits;
+        k.big_base = base;
+      }
       toks.push_back(k);
       return true;
     }
@@ -242,8 +249,8 @@ struct Lexer {
         return false;
       }
       if (!str_to_int(digits, 10, k.iv)) {
-        E.set(line, "integer literal too large (bigints are not supported yet)");
-        return false;
+        k.big_digits = digits;
+        k.big_base = 10;
       }
     }
     (void)b;
@@ -393,7 +400,7 @@ enum NK {
   S_EXPR, S_ASSIGN, S_AUG, S_ANN, S_IF, S_WHILE, S_FOR, S_BREAK, S_CONTINUE, S_PASS, S_DEF, S_CLASS, S_RETURN, S_GLOBAL,
   S_NONLOCAL, S_TRY, S_HANDLER, S_RAISE, S_WITH, S_WITHITEM, S_DEL, S_ASSERT, S_IMPORT, S_FROM
 };
-enum CT { C_NONE, C_TRUE, C_FALSE, C_INT, C_FLOAT, C_STR, C_ELLIPSIS };
+enum CT { C_NONE, C_TRUE, C_FALSE, C_INT, C_FLOAT, C_STR, C_ELLIPSIS, C_BIGINT };
 
 struct Args;
 struct Node {
@@ -1200,9 +1207,15 @@ struct Parser {
     }
     if (t.t == TK_INT || t.t == TK_FLOAT) {
       Node* c = mk(N_CONST, ln);
-      c->op = t.t == TK_INT ? C_INT : C_FLOAT;
-      c->iv = t.iv;
-      c->fv = t.fv;
+      if (!t.big_digits.empty()) {
+        c->op = C_BIGINT;
+        c->s = t.big_digits;
+        c->iv = t.big_base;
+      } else {
+        c->op = t.t == TK_INT ? C_INT : C_FLOAT;
+        c->iv = t.iv;
+        c->fv = t.fv;
+      }
       i++;
       return c;
     }
@@ -2967,6 +2980,7 @@ struct Compiler {
       case C_TRUE: return Value::boolean(true);
       case C_FALSE: return Value::boolean(false);
       case C_INT: return Value::integer(n->iv);
+      case C_BIGINT: return parse_big_digits(I, n->s, static_cast<int>(n->iv));
       case C_FLOAT: return Value::number(n->fv);
       case C_STR: return vobj(I->intern(n->s));
       case C_ELLIPSIS: return vobj(I->intern("Ellipsis"));  // a marker string; slice 1 has no Ellipsis object

@@ -21,7 +21,11 @@ enum St { ST_OK, ST_ERR, ST_SUSPEND };
 
 inline bool both_int(Value a, Value b) { return (a.t == T_INT || a.t == T_BOOL) && (b.t == T_INT || b.t == T_BOOL); }
 inline bool is_num(Value a) { return a.t == T_INT || a.t == T_BOOL || a.t == T_FLOAT; }
-inline double as_dbl(Value a) { return a.t == T_FLOAT ? a.d : static_cast<double>(a.i); }
+inline double as_dbl(Value a) {
+  if (a.t == T_FLOAT) return a.d;
+  if (is_big(a)) return big_to_double(a);
+  return static_cast<double>(a.i);
+}
 
 const char* binop_sym(int op) {
   static const char* s[] = {"+", "-", "*", "/", "//", "%", "** or pow()", "<<", ">>", "&", "|", "^", "@"};
@@ -35,7 +39,7 @@ const char* cmp_sym(int op) {
 }  // namespace
 
 // ---- arithmetic ------------------------------------------------------------------------------------------------------------
-// 0: done, 1: raised, 2: not a built-in combination (an instance may define the operator)
+// 0: done, 1: raised, 2: overflow (caller widens to a bigint); not a built-in combination (an instance may define the operator)
 static int int_pow(StateImpl* I, std::int64_t b, std::int64_t e, Value& out) {
   if (e < 0) {
     if (b == 0) {
@@ -56,8 +60,7 @@ static int int_pow(StateImpl* I, std::int64_t b, std::int64_t e, Value& out) {
   out = Value::integer(r);
   return 0;
 over:
-  I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
-  return 1;
+  return 2;  // overflow: the caller widens to a bigint instead of raising
 }
 
 static void float_divmod(double vx, double wx, double& floordiv, double& mod) {
@@ -116,19 +119,25 @@ static int seq_repeat(StateImpl* I, Value seq, std::int64_t n, Value& out) {
 }
 
 int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inplace) {
+  if (is_big(a) || is_big(b)) {
+    if (is_big(a) && b.t == T_FLOAT) goto numeric;
+    if (is_big(b) && a.t == T_FLOAT) goto numeric;
+    if (a.t == T_INT || a.t == T_BOOL || is_big(a)) return big_binop(I, op, a, b, out);
+    if (b.t == T_INT || b.t == T_BOOL || is_big(b)) return big_binop(I, op, a, b, out);
+  }
   if (both_int(a, b)) {
     std::int64_t x = a.i, y = b.i, r;
     switch (op) {
       case B_ADD:
-        if (__builtin_add_overflow(x, y, &r)) break;
+        if (__builtin_add_overflow(x, y, &r)) return big_binop(I, op, a, b, out);
         out = Value::integer(r);
         return 0;
       case B_SUB:
-        if (__builtin_sub_overflow(x, y, &r)) break;
+        if (__builtin_sub_overflow(x, y, &r)) return big_binop(I, op, a, b, out);
         out = Value::integer(r);
         return 0;
       case B_MUL:
-        if (__builtin_mul_overflow(x, y, &r)) break;
+        if (__builtin_mul_overflow(x, y, &r)) return big_binop(I, op, a, b, out);
         out = Value::integer(r);
         return 0;
       case B_TRUEDIV:
@@ -149,7 +158,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
             out = Value::integer(0);
             return 0;
           }
-          break;
+          return big_binop(I, op, a, b, out);  // 2^63
         }
         std::int64_t q = x / y, m = x % y;
         if (m != 0 && ((m < 0) != (y < 0))) {
@@ -159,8 +168,12 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
         out = Value::integer(op == B_FLOORDIV ? q : m);
         return 0;
       }
-      case B_POW:
-        return int_pow(I, x, y, out);
+      case B_POW: {
+        int pr = int_pow(I, x, y, out);
+        if (pr == 0) return 0;
+        if (pr == 2) return big_binop(I, op, a, b, out);
+        return 1;
+      }
       case B_LSHIFT:
         if (y < 0) {
           I->raise(I->e_value, "negative shift count");
@@ -170,7 +183,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
           out = Value::integer(0);
           return 0;
         }
-        if (y >= 63 || (x > 0 ? x > (INT64_MAX >> y) : x < (INT64_MIN >> y))) break;
+        if (y >= 63 || (x > 0 ? x > (INT64_MAX >> y) : x < (INT64_MIN >> y))) return big_binop(I, op, a, b, out);
         out = Value::integer(static_cast<std::int64_t>(static_cast<std::uint64_t>(x) << y));
         return 0;
       case B_RSHIFT:
@@ -192,9 +205,8 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
       default:
         goto unsupported;
     }
-    I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
-    return 1;
   }
+ numeric:
   if (is_num(a) && is_num(b)) {
     double x = as_dbl(a), y = as_dbl(b);
     switch (op) {
@@ -1698,6 +1710,16 @@ struct VM {
   }
 
   St compare(int op, Value a, Value b) {
+    if (op >= C_LT && op <= C_GE) {  // bigints against ints: compare in arbitrary precision
+      auto int_like = [](Value v) { return v.t == T_INT || v.t == T_BOOL || is_big(v); };
+      if (int_like(a) && int_like(b) && (is_big(a) || is_big(b))) {
+        int c = big_cmp(a, b);
+        bool r = op == C_LT ? c < 0 : op == C_LE ? c <= 0 : op == C_EQ ? c == 0 :
+                 op == C_NE ? c != 0 : op == C_GT ? c > 0 : c >= 0;
+        push(Value::boolean(r));
+        return ST_OK;
+      }
+    }
     switch (op) {
       case C_IS:
       case C_ISNOT: {
@@ -1956,7 +1978,9 @@ struct VM {
       }
       case B_POW: {
         Value out;
-        return int_pow(I, x, y, out) == 0 ? (push(out), 0) : -1;
+        int pr = int_pow(I, x, y, out);
+        if (pr == 0) { push(out); return 0; }
+        return pr == 2 ? 1 : -1;  // overflow: generic widens to a bigint
       }
       case B_LSHIFT:
         if (y < 0) return 1;  // generic raises ValueError
@@ -2346,10 +2370,13 @@ St VM::run() {
           Value a = pop();
           if (a.t == T_INT || a.t == T_BOOL) {
             if (a.i == INT64_MIN) {
-              I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
-              ERR;
+              push(make_big(I, false, std::vector<std::uint32_t>{0, 0x80000000u}));
+            } else {
+              push(Value::integer(-a.i));
             }
-            push(Value::integer(-a.i));
+          } else if (is_big(a)) {
+            Big* bg = static_cast<Big*>(a.o);
+            push(make_big(I, !bg->neg, bg->limbs));
           } else if (a.t == T_FLOAT) {
             push(Value::number(-a.d));
           } else {

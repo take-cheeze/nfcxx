@@ -412,11 +412,13 @@ static void test_sinks_and_limits() {
   S.err = [&](std::string_view t) { warned += t; };
   Result r = S.exec("print('a', 1, sep='-')\nprint([1.5, None], end='!')\n", "<print>");
   CHECK(r.ok() && printed == "a-1\n[1.5, None]!", "printed: %s", printed.c_str());
-  // 64-bit ints: overflow is an error, not a wrong number (no bigints yet)
+  // 64-bit ints widen to bigints on overflow (never a wrong number)
   r = S.eval("2 ** 63");
-  CHECK(r.status == Result::Error && r.exc_type == "OverflowError", "2**63: %s", err_of(r).c_str());
+  CHECK(r.ok() && S.repr(r.value) == "9223372036854775808", "2**63: %s", S.repr(r.value).c_str());
   r = S.eval("9223372036854775807 + 1");
-  CHECK(r.status == Result::Error && r.exc_type == "OverflowError", "max+1: %s", err_of(r).c_str());
+  CHECK(r.ok() && S.repr(r.value) == "9223372036854775808", "max+1: %s", S.repr(r.value).c_str());
+  r = S.eval("-9223372036854775807 - 1 - 1");
+  CHECK(r.ok() && S.repr(r.value) == "-9223372036854775809", "min-1: %s", S.repr(r.value).c_str());
   r = S.eval("-9223372036854775807 - 1");
   CHECK(r.ok() && S.repr(r.value) == "-9223372036854775808", "min int: %s", S.repr(r.value).c_str());
   // an exception in a finalizer is reported, not raised

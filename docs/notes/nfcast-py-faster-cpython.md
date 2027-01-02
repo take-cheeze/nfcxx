@@ -135,8 +135,7 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   walks the type chain looking for a property on every store. Dict subscripts
   already hit `dict_find` directly; string subscripts go through the quickened
   `BINARY_SUBSCR` form (ASCII interned, UTF-8 via `utf8_offset`).
-- **Bigints.** The int tag's overflow paths raise `OverflowError` instead of
-  widening to an arbitrary-precision integer (see `nfcast-py.md`, Next, item 2).
+- **Bigints: done.** See the checklist entry: `K_BIG` widening behind the int64 overflow paths.
   This is the remainder of the plan's "improved performance for integers".
 - **The interpreter loop itself.** One switch over opcodes, with a safe-point
   check (`interrupt`/`gc_stress`) at the top of every iteration. There is no
@@ -197,7 +196,9 @@ eligible for anything longer than a single call.
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`. `CALL` now has profiled fast paths for plain Native/Host callees and for Native behind a `K_BOUND` (no vector building); `__init__` enters an eligible Func directly. Still generic: type constructors beyond that, `yield from` (already resumes generators directly), and method inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
 - [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string `%`, mixed types, `STORE_GLOBAL`
-- [ ] Bigints behind the int overflow paths
+- [x] Bigints behind the int overflow paths (K_BIG: sign + base-2^32 limbs; arithmetic, shifts,
+      bitwise, floor div/mod, pow, comparisons, hash, repr, big literals and int() past int64; results
+      that fit shrink back to tagged ints; serialized in bytecode images)
 - [ ] Tier 0/1 split
 - [x] Precompiled-tier seed, two parts: (1) compile-time inlining of pure leaf functions (no calls,
       yields, cells or try blocks; names rebound at module level or decorated are excluded) — `nested-call`

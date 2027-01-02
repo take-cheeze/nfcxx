@@ -22,6 +22,18 @@
 namespace nfcast {
 namespace py {
 
+// Bigints (nfcast_py_big.cpp), behind the int64 overflow paths.
+Value parse_big_digits(StateImpl* I, std::string_view digits, int base);
+bool parse_big_str(StateImpl* I, std::string_view s, int base, Value& out);
+Value make_big(StateImpl* I, bool neg, std::vector<std::uint32_t> limbs);  // normalizes; shrinks to int64 when it fits
+bool is_big(Value v);
+int big_binop(StateImpl* I, int op, Value a, Value b, Value& out);  // 0 handled, 1 error raised
+int big_cmp(Value a, Value b);                                      // int/bool/big operands: -1, 0 or 1
+std::uint64_t big_hash(Value v);
+std::string big_repr(Value v);
+double big_to_double(Value v);
+bool big_as_i64(Value v, std::int64_t& out);
+
 enum OKind : std::uint8_t {
   K_STR,
   K_LIST,
@@ -44,7 +56,8 @@ enum OKind : std::uint8_t {
   K_TASK,
   K_VIEW,
   K_WRAP,
-  K_SUPER
+  K_SUPER,
+  K_BIG  // arbitrary-precision int: sign + magnitude, little-endian base 2^32 (nfcast_py_big.cpp)
 };
 
 struct Obj {
@@ -73,6 +86,11 @@ struct List : Obj {
 };
 struct Tuple : Obj {
   std::vector<Value> v;
+};
+
+struct Big : Obj {
+  bool neg = false;
+  std::vector<std::uint32_t> limbs;  // magnitude, little-endian; empty == zero
 };
 
 // An insertion-ordered hash table (also the set): ENTRIES in order, a removed entry's key is null; INDEX maps a probe

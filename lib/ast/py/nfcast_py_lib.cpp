@@ -635,8 +635,12 @@ NATIVE(bi_abs) {
   if (!check_args(I, a, "abs", 1, 1)) return NRes::err();
   Value v = a.pos[0];
   if (v.is_int()) {
-    if (v.i == INT64_MIN) return I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
+    if (v.i == INT64_MIN) return NRes::ret(make_big(I, false, std::vector<std::uint32_t>{0, 0x80000000u}));
     return NRes::ret(Value::integer(v.i < 0 ? -v.i : v.i));
+  }
+  if (is_big(v)) {
+    Big* bg = static_cast<Big*>(v.o);
+    return NRes::ret(make_big(I, false, bg->limbs));
   }
   if (v.t == T_FLOAT) return NRes::ret(Value::number(std::fabs(v.d)));
   if (is_kind(v, K_INST)) {
@@ -1046,12 +1050,16 @@ NATIVE(ctor_int) {
     std::int64_t out;
     int r = str_to_int_code(as_str(v)->s, static_cast<int>(base), out);
     if (r == 0) return NRes::ret(Value::integer(out));
-    if (r == 2) return I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
+    if (r == 2) {  // past int64: parse as a bigint
+      Value big;
+      if (parse_big_str(I, as_str(v)->s, static_cast<int>(base), big)) return NRes::ret(big);
+    }
     std::string rp;
     I->repr(v, rp);
     return I->raise_fmt(I->e_value, "invalid literal for int() with base %d: %s", static_cast<int>(base), rp.c_str());
   }
   if (v.is_int()) return NRes::ret(Value::integer(v.i));
+  if (is_big(v)) return NRes::ret(v);
   if (v.t == T_FLOAT) {
     if (std::isnan(v.d)) return I->raise(I->e_value, "cannot convert float NaN to integer");
     if (std::isinf(v.d)) return I->raise(I->e_overflow, "cannot convert float infinity to integer");
@@ -1062,7 +1070,10 @@ NATIVE(ctor_int) {
     std::int64_t out;
     int r = str_to_int_code(as_str(v)->s, 10, out);
     if (r == 0) return NRes::ret(Value::integer(out));
-    if (r == 2) return I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
+    if (r == 2) {  // past int64: parse as a bigint
+      Value big;
+      if (parse_big_str(I, as_str(v)->s, 10, big)) return NRes::ret(big);
+    }
     std::string rp;
     I->repr(v, rp);
     return I->raise_fmt(I->e_value, "invalid literal for int() with base 10: %s", rp.c_str());
