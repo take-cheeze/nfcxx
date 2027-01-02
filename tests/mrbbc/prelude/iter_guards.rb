@@ -1,5 +1,4 @@
 # loops over core values run in place while nothing defines their iterator, and a method that the program gives a core class later
-# allow-core-redef
 # (def, alias, prepend, a subclass) is still the one that runs
 class Array
   alias old_each each

@@ -1,5 +1,4 @@
 # alias_method :x, :x of a builtin defines nothing, also in a file that never runs (bootsnap's Kernel#require)
-# allow-core-redef
 p require("set") || true
 def patch
   Object.const_get(:Kernel).module_eval do

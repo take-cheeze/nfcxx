@@ -196,9 +196,9 @@ module Bc2cppBackend
     lower_args << '--without-unused-gems' if ENV['BC2CPP_MRBBC_UNUSED_GEMS'] == '1'
     # BC2CPP_MRBBC_NO_CONST_FINAL=1: the program may reassign and remove constants (the lowerer's --no-const-final)
     lower_args << '--no-const-final' if ENV['BC2CPP_MRBBC_NO_CONST_FINAL'] == '1'
-    # BC2CPP_MRBBC_ALLOW_CORE_REDEF=1: a program that defines a core class's method again is lowered, not refused (the
-    # lowerer's --allow-core-redef)
-    lower_args << '--allow-core-redef' if ENV['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] == '1'
+    # BC2CPP_MRBBC_REFUSE_CORE_REDEF=1: a program that defines a core class's method again is refused, not lowered (the
+    # lowerer's --refuse-core-redef)
+    lower_args << '--refuse-core-redef' if ENV['BC2CPP_MRBBC_REFUSE_CORE_REDEF'] == '1'
     # BC2CPP_MRBBC_NO_CONST_NARROW=1: the lowerer's --no-const-narrow (one const_get, const_set or remove_const switches every
     # closed constant off)
     lower_args << '--no-const-narrow' if ENV['BC2CPP_MRBBC_NO_CONST_NARROW'] == '1'

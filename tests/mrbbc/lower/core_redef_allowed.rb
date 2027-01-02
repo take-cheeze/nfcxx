@@ -1,5 +1,5 @@
-# CORE_REDEF: --allow-core-redef (core_redef_allowed.flags) lowers a program that defines a core class's method again, which
-# the closed world otherwise refuses, and the program's own methods are the ones that run: a def (Array#first), an alias to a
+# CORE_REDEF: the build lowers a program that defines a core class's method again, and the program's own methods are the
+# ones that run: a def (Array#first), an alias to a
 # core name (String#upcase) with the old one kept under another name, and an alias_method (Hash#key?).
 class Array
   def first = "own first"
