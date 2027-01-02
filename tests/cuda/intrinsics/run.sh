@@ -18,6 +18,8 @@
 #   pass:    tanh_fast.cu (tanhf with NFCXX_CUDA_FAST_MATH=1: tanh.approx.f32, within 2^-10 relative of the double tanh).
 #   pass:    math_fns.cu (sinf, cosf, tanhf, expm1f within 1 ulp of a double reference up to 1e6; floorf, roundf, trunc
 #            exact; INFINITY and FLT_MAX).
+#   pass:    math_inverse.cu (atan2f, asinf, acosf, tanf, fmodf against the host, also with fast math) and
+#            macro_helpers.cu (helpers behind a qualifier macro, and the host stubs of what they call).
 #   pass:    wide_bits.cu (64-bit bit scans, funnel shifts, ldexp, atomicSub, 64-bit atomicCAS, clock64, ulonglong2,
 #            const tables), against host results.
 #   pass:    portable_fns.cu (the functions that are C++ in the device unit: strings and memory, __brev, __mulhi, __umul64hi,
@@ -109,6 +111,9 @@ pass asm_ptx_widths.cu "ptx widths: no error, 0 mismatches"
 pass math_fns.cu "math_fns: no error, 9175155 checks, 0 mismatches"
 NFCXX_CUDA_FAST_MATH=1 pass tanh_fast.cu "tanh fast: no error, 0 mismatches"
 pass math2.cu "math2: no error, 0 mismatches"
+pass math_inverse.cu "math_inverse: no error, 0 mismatches"
+NFCXX_CUDA_FAST_MATH=1 pass math_inverse.cu "math_inverse: no error, 0 mismatches"
+pass macro_helpers.cu "macro helpers: no error, 0 mismatches"
 pass min_mixed_enum_class.cu "min mixed: no error, 0 mismatches"
 pass atomics.cu "atomics: no error, 0 mismatches"
 pass cf2i_small.cu "cf2i small: no error, 0 mismatches"
