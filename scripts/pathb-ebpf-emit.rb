@@ -223,13 +223,15 @@ class IrModule
   # (an array map's index), value is T. Anything else is not a map (nil).
   def map_global(f)
     return nil unless f.size >= 6 && f[1].is_a?(Str) && f[2].is_a?(Array) && f[2].first == 'array'
-    return nil unless f[2].size == 3 && f.any? { |y| y.is_a?(Array) && y.first == 'section' && y[1].is_a?(Str) && y[1].text == 'maps' }
+    sect = f.find { |y| y.is_a?(Array) && y.first == 'section' && y[1].is_a?(Str) }
+    return nil unless f[2].size == 3 && sect && %w[maps maps.hash].include?(sect[1].text)
+    mtype = sect[1].text == 'maps.hash' ? 1 : 2  # BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_ARRAY
     entries = Integer(f[2][1], exception: false)
     raise Malformed, 'map entries' if entries.nil? || entries < 1
     t = Ty.of(f[2][2])
     raise Refuse, "map #{f[1].text}: value type #{t[:name]} must be 1 to 8 bytes" unless t[:bytes] <= 8 && !t[:ptr]
     raise Refuse, "map name #{f[1].text.inspect} is not a C identifier" unless f[1].text.match?(/\A\w+\z/)
-    { name: f[1].text, entries: entries, value_bytes: t[:bytes] }
+    { name: f[1].text, entries: entries, value_bytes: t[:bytes], mtype: mtype }
   end
 
   def initialize(forms)
@@ -266,6 +268,7 @@ class Emitter
     'bpf_get_smp_processor_id' => [8, 'unsigned_int', 'u32', []],
     'bpf_map_lookup_elem' => [1, :ptr, 'void *', %i[map ptr]],
     'bpf_map_update_elem' => [2, 'int', 'long', %i[map ptr ptr int]],
+    'bpf_map_delete_elem' => [3, 'int', 'long', %i[map ptr]],
   }.freeze
 
   HEADER = <<~C
@@ -310,7 +313,7 @@ class Emitter
     # An array map: BPF_MAP_TYPE_ARRAY (2), u32 keys, the value's size, N entries. The loader reads this definition
     # from the section and creates the map; the program refers to it by a relocation.
     @mod.maps.each_value do |m|
-      out << "__attribute__((section(\"maps\"), used)) struct nfcx_map_def map_#{m[:name]} = { 2, 4, #{m[:value_bytes]}, #{m[:entries]} };"
+      out << "__attribute__((section(\"maps\"), used)) struct nfcx_map_def map_#{m[:name]} = { #{m[:mtype]}, 4, #{m[:value_bytes]}, #{m[:entries]} };"
     end
     @helpers_used.each do |name, (id, c_ret, kinds)|
       params = kinds.empty? ? 'void' : kinds.map { |k| k == :int ? 'u64' : 'void *' }.join(', ')

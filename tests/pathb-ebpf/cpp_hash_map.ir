@@ -1,0 +1,62 @@
+; EXPECT: 1
+; ENTRY: map_prog
+; Front end: tests/pathb-ebpf/cpp_hash_map.cpp. A hash map: update, lookup, delete, then a NULL lookup.
+(ir-module "cpp_hash_map.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "h" (array 8 unsigned_int) 32 4 (section "maps.hash") (used) (init (zero 0 32)))
+
+(function "map_prog"
+  (ret int)
+  (params)
+  (slot "k" unsigned_int 4 4)
+  (slot "v" unsigned_int 4 4)
+  (slot "tmp" (ptr (const void)) 8 8)
+  (slot "tmp.1" (ptr (const void)) 8 8)
+  (slot "p" (ptr unsigned_int) 8 8)
+  (slot "found" int 4 4)
+  (slot "q" (ptr unsigned_int) 8 8)
+  (store unsigned_int $"k" (const unsigned_int 7))
+  (store unsigned_int $"v" (const unsigned_int 99))
+  (let %0 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (store (ptr (const void)) $"tmp" %0)
+  (let %1 (ptr (const void)) (bitcast (ptr (const void)) $"v"))
+  (store (ptr (const void)) $"tmp.1" %1)
+  (let %2 (ptr (const void)) (load (ptr (const void)) $"tmp"))
+  (let %3 (ptr (const void)) (load (ptr (const void)) $"tmp.1"))
+  (let %4 int (call int &"bpf_map_update_elem" @"h" %2 %3 (const unsigned_long_long 0)))
+  (let %5 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (let %6 (ptr void) (call (ptr void) &"bpf_map_lookup_elem" @"h" %5))
+  (let %7 (ptr unsigned_int) (bitcast (ptr unsigned_int) %6))
+  (store (ptr unsigned_int) $"p" %7)
+  (let %8 (ptr unsigned_int) (load (ptr unsigned_int) $"p"))
+  (let %9 bool (ne (ptr unsigned_int) %8 (null (ptr unsigned_int))))
+  (let %10 bool (const bool 0))
+  (if %9
+    (then
+      (let %11 (ptr unsigned_int) (load (ptr unsigned_int) $"p"))
+      (nonnull %11)
+      (let %12 unsigned_int (load unsigned_int %11))
+      (let %13 bool (eq unsigned_int %12 (const unsigned_int 99)))
+      (set %10 %13)))
+  (let %14 int (iconv int %10))
+  (store int $"found" %14)
+  (let %15 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (let %16 int (call int &"bpf_map_delete_elem" @"h" %15))
+  (let %17 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (let %18 (ptr void) (call (ptr void) &"bpf_map_lookup_elem" @"h" %17))
+  (let %19 (ptr unsigned_int) (bitcast (ptr unsigned_int) %18))
+  (store (ptr unsigned_int) $"q" %19)
+  (let %20 int (load int $"found"))
+  (let %21 bool (ne int %20 (const int 0)))
+  (let %22 bool (const bool 0))
+  (if %21
+    (then
+      (let %23 (ptr unsigned_int) (load (ptr unsigned_int) $"q"))
+      (let %24 bool (eq (ptr unsigned_int) %23 (null (ptr unsigned_int))))
+      (set %22 %24)))
+  (let %25 int (const int 0))
+  (if %22
+    (then
+      (set %25 (const int 1)))
+    (else
+      (set %25 (const int 0))))
+  (return %25))

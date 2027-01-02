@@ -47,12 +47,14 @@ accepts and ignores or maps: `abi-type` headers (ignored: no aggregates), `(weak
   refused. A variable packet index is emitted as base + index * size with no check of its own: the program must make the
   check (e.g. `d + i + 1 > e` before `d[i]`), and the verifier proves the access or rejects it (`cpp_pkt_sum`, `cpp_pkt_sum_unchecked`).
 - Helpers: a call to a name in `Emitter::HELPERS` becomes a call to the kernel helper by id. Any other undefined callee is refused.
-- Maps: a global in section `maps` that is an array of N scalars (`(global N (array N T) ... (section "maps"))`) is a
-  BPF array map: u32 keys, values of T, N entries. The emitter writes its definition (`struct nfcx_map_def`) into the
+- Maps: a global that is an array of N scalars, in section `maps` (`(section "maps")`: a BPF array map) or `maps.hash`
+  (a BPF hash map): u32 keys, values of T, N entries. The emitter writes its definition (`struct nfcx_map_def`) into the
   `maps` section; the program refers to it by a relocation. The runner creates the map with `BPF_MAP_CREATE` and patches
   the `ld_imm64` relocations with the map's fd (`BPF_PSEUDO_MAP_FD`). Other globals are refused.
-  `bpf_map_lookup_elem` (id 1) and `bpf_map_update_elem` (id 2) take a map, a pointer (a stack slot or a pointer register)
-  and, for update, an integer flags value.
+  `bpf_map_lookup_elem` (id 1), `bpf_map_update_elem` (id 2) and `bpf_map_delete_elem` (id 3) take a map, a pointer (a
+  stack slot or a pointer register) and, for update, an integer flags value.
+- kprobe: `; PROG-TYPE: kprobe` with `; LOAD-ONLY`. The context is `struct pt_regs` (x86-64 layout in the C++ struct). The
+  kernel's test run does not take kprobe programs, so the suite checks only that the verifier accepts the program.
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
   no trap instruction), indirect or variadic calls, globals, and any other form. A refusal exits 3, and nothing is
   written.

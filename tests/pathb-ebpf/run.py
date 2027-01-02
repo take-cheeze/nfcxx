@@ -9,9 +9,10 @@ For each tests/pathb-ebpf/*.ir:
                        context. The test run passes 64 bytes. On a socket filter the kernel strips the 14-byte Ethernet
                        header (len 50); on sched_cls (tc) nothing is stripped (len 64, the packet starts at byte 0).
   - `; DATA: HEX ...`  the 64 bytes the test run passes, as hex byte pairs from the start (default all zero).
-  - `; PROG-TYPE: socket_filter|sched_cls|xdp`  the program type (default socket_filter). Direct packet access (data,
+  - `; PROG-TYPE: socket_filter|sched_cls|xdp|kprobe`  the program type (default socket_filter). Direct packet access (data,
                        data_end) needs sched_cls or xdp here: the socket filter's context rejects those fields on this kernel.
                        An xdp program's context is struct xdp_md (data at 0, data_end at 4).
+  - `; LOAD-ONLY`  the kernel verifier must accept the program; it is not run (kprobe: the kernel's test run does not take it).
   - `; VERIFIER-REJECT: TEXT`  the emitter and clang accept it, and the kernel verifier rejects the program, with
                        TEXT in its log. A program that loads is a failure.
 
@@ -38,7 +39,11 @@ BPF_PROG_TEST_RUN = 10
 BPF_PROG_TYPE_SOCKET_FILTER = 1
 BPF_PROG_TYPE_SCHED_CLS = 3  # tc: the one that allows direct packet access (data, data_end) on this kernel
 BPF_PROG_TYPE_XDP = 6  # the context is struct xdp_md: data at 0, data_end at 4 (u32 each)
-PROG_TYPES = {'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS, 'xdp': BPF_PROG_TYPE_XDP}
+BPF_PROG_TYPE_KPROBE = 2  # the context is struct pt_regs; this kernel's test run does not take kprobe programs
+PROG_TYPES = {
+    'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS,
+    'xdp': BPF_PROG_TYPE_XDP, 'kprobe': BPF_PROG_TYPE_KPROBE,
+}
 LOG_SIZE = 1 << 24  # the verifier returns ENOSPC when its log overflows, even for an accepted program
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -137,6 +142,7 @@ def run_case(path, tmp):
     with open(path) as f:
         text = f.read()
     expect = refuse = reject = None
+    load_only = False
     entry = 'main'
     payload = bytes(64)
     prog_type = 'socket_filter'
@@ -146,6 +152,8 @@ def run_case(path, tmp):
             expect = int(s.split(':', 1)[1])
         elif s.startswith('; REFUSE:'):
             refuse = s.split(':', 1)[1].strip()
+        elif s.startswith('; LOAD-ONLY'):
+            load_only = True
         elif s.startswith('; VERIFIER-REJECT:'):
             reject = s.split(':', 1)[1].strip()
         elif s.startswith('; ENTRY:'):
@@ -196,6 +204,11 @@ def run_case(path, tmp):
         return 'FAIL', f'expected verifier rejection {reject!r}, got errno {err}:\n{log[0].strip()}'
     if fd < 0:
         return 'FAIL', f'verifier rejected (errno {err}):\n{log[0].strip()}'
+    if load_only:
+        os.close(fd)
+        for mfd in map_fds:
+            os.close(mfd)
+        return 'ok', f'accepted by the verifier ({len(insns) // 8} instructions); not run (no test run for {prog_type})'
     got, err = test_run(fd, payload)
     os.close(fd)
     for mfd in map_fds:
