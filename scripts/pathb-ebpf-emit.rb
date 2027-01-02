@@ -21,6 +21,8 @@
 # Pointers: the entry's context, and packet pointers from it: offset (constant), index (constant), i2p of an integer
 # read through a pointer (a context field such as tc's data and data_end), pointer eq ne lt.u le.u and nonnull.
 
+require 'set'
+
 class Refuse < StandardError; end
 class Malformed < StandardError; end
 
@@ -159,8 +161,8 @@ class Func
         @ret = s[1] == 'void' ? :void : Ty.of(s[1])
       when 'params'
         s[1..].each { |p| @params << parse_param(p) }
-      when 'static'
-        nil
+      when 'static', 'weak'
+        nil  # linkage: the program is closed, so every function is local
       else
         @body << s
       end
@@ -222,8 +224,8 @@ class IrModule
     forms.each do |f|
       raise Malformed, "top-level form #{f.inspect[0, 40]}" unless f.is_a?(Array) && f.first.is_a?(String)
       case f.first
-      when 'ir-module'
-        nil
+      when 'ir-module', 'abi-type'
+        # abi-type describes the ABI of an aggregate; the subset has none, so it is not needed
       when 'function'
         fn = Func.new(f)
         raise Malformed, "function #{fn.name} defined twice" if @funcs.key?(fn.name)
@@ -321,6 +323,8 @@ class Emitter
   end
 
   def function_c(fn)
+    @goto_targets = Set.new
+    walk(fn.body) { |a| @goto_targets << a[1].text if a.first == 'goto' && a[1].is_a?(Str) }
     params = fn.params.map { |n, t| "#{t[:c]} r#{n}" }
     params = ['void'] if params.empty?
     rtype = fn.ret == :void ? 'void' : fn.ret[:c]
@@ -364,6 +368,9 @@ class Emitter
     when 'eval'
       raise Malformed, 'eval form' unless x.size == 2
       ["#{ind}(void)(#{rvalue(fn, x[1])});"]
+    when 'unreachable'
+      raise Malformed, 'unreachable form' unless x.size == 1
+      ["#{ind}__builtin_unreachable();"]
     when 'nonnull'
       raise Malformed, 'nonnull form' unless x.size == 2
       pointer(fn, x[1])
@@ -385,6 +392,8 @@ class Emitter
       ["#{ind}goto #{label(fn, x[1].text)};"]
     when 'label'
       raise Malformed, 'label form' unless x.size == 2 && x[1].is_a?(Str)
+      # a label no goto reaches is dropped (clang's -Wunused-label is an error under -Werror)
+      return [] unless @goto_targets.include?(x[1].text)
       ["#{label(fn, x[1].text)}: ;"]
     when 'return'
       if fn.ret == :void

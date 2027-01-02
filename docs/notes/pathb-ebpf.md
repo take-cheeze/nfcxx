@@ -18,7 +18,10 @@ The IR is the contract, so the emitter does not depend on the producer. C and C+
 (`tools/mrbbc`, `mrbbc_lower`) writes the same form. Any of these can feed this emitter, for the forms it covers.
 Checked producers: the C++ front end (`cpfe` from `scripts/setup-pathb.sh`, IR from `scripts/pathb-dump.rb --ir`) and
 hand-written IR. The C++ cases are `tests/pathb-ebpf/cpp_*.cpp` with their IR goldens `cpp_*.ir`. The Rust route (mrustc)
-has not been run through the emitter.
+is checked too: `tests/pathb-ebpf/rust_triangle.rs` is built with `mrustc --crate-type rlib -C codegen-type=monomir`, lowered with
+`scripts/monomir-to-pathb.rb --lib`, and the golden `rust_triangle.ir` is kept. The monomir IR has three forms the emitter
+accepts and ignores or maps: `abi-type` headers (ignored: no aggregates), `(weak)` linkage (ignored: a closed program), and
+`(unreachable)` (`__builtin_unreachable()`). Labels no `goto` reaches are dropped.
 
 ## Subset
 
