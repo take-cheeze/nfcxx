@@ -1796,6 +1796,14 @@ or writes, or (2) a constant that is one frozen literal: its name is assigned on
 it; an element that is itself an Array or a Hash has none either. `--no-unpack-kinds` turns it off. It changes nothing in
 optcarrot (`DUMMY_FRAME` and `BOOT_FRAME` are not frozen, and its computed `const_get` can reach them) or in DOOM.
 
+`UNPACK1_KINDS`: `x.unpack1(format)` gives a number or nil where the format is a literal of one number directive (`c C s S
+v n` a small Integer; `l L q Q j J i I V N U` an Integer; `e E f F d D g G` a Float), with any of `_ ! < >` and a count or
+`*`. Only String has the builtin (`mrbbc_unpack1` raises NoMethodError on any other receiver) and it answers nil when the
+String is too short, so the receiver's kind does not matter; no method of the program or of a native may have the name, and
+no method_missing may take the send. Any other format, a computed one and `a2`, `vv` or `x2v` give nothing.
+`--no-unpack1-kinds` turns it off. DOOM's map lumps are read this way: with it and `INT_ITER_DROP`, 12 of MapData's 14
+variables have a kind (8 before) and the Vertex, Seg, Sidedef, Subsector and Node Arrays are followed.
+
 A method of a followed Struct class may read a constant (`flags & FLAGS[:SOLID]`) and index what it reads: the instruction
 names self as its scope, and hands it nowhere. DOOM's Linedef, Sidedef and Seg are still lost (their Arrays are read with
 `node & ~SUBSECTOR_FLAG`, which may be false or an Integer to the flow), so no member of theirs has a kind yet.

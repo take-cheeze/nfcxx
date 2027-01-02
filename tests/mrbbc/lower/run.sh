@@ -2407,6 +2407,13 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_doom_rules == $MRBBC_LOWER_ONL
       fi
     done
   done <<'TABLE'
+u1_small|0 1,1|0 0,0|--no-unpack1-kinds||@x = s.unpack1("v")
+u1_v|0 1,1|0 0,0|--no-unpack1-kinds||@x = s.unpack1("V")
+u1_str|0 0,0|0 0,0|--no-unpack1-kinds||@x = s.unpack1("a2")
+u1_fmt|0 0,0|0 0,0|--no-unpack1-kinds||f = v == 2 ? "v" : "a2"\n@x = s.unpack1(f)
+u1_two|0 0,0|0 0,0|--no-unpack1-kinds||@x = s.unpack1("vv")
+u1_own|0 0,0|0 0,0|--no-unpack1-kinds|class B; def unpack1(f) = f; end|@x = s.unpack1("v")
+u1_mm|0 0,0|0 0,0|--no-unpack1-kinds|class B; def method_missing(n, *a) = a[0]; end|@x = s.unpack1("v")
 struct_const|0 1,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = a + K[0]\nend|@x = S.new(3).a
 struct_self|0 0,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = [K[0], self]\nend|@x = S.new(3).a
 TABLE

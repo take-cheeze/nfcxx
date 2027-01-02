@@ -251,6 +251,53 @@ int flow_core_result(const Shared &sh, int recv, const std::string &name, long a
   return recv == kTyBot ? static_cast<int>(kTyBot) : at->second.second;
 }
 
+// UNPACK1_KINDS (docs/notes/mrbbc-pathb.md, "Type flow"): what `x.unpack1(format)` of a literal format of one number
+// directive gives: the directive's number, or nil where the String is too short (mrbrt_gem_pack.c: unpack_into). Only
+// String has the builtin (any other receiver raises), where no method of the program or of a native has the name; the caller
+// has proved that no method_missing takes the send. The format is the literal that fills the argument's register in the
+// same straight line. kTyNone: anything.
+int flow_unpack1_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
+                      const std::set<std::size_t> &landing, int recv) {
+  if (!g_unpack1_kinds) return kTyNone;
+  const mrb::Insn &send = insns[at];
+  if (send.op != mrb::OP_SEND || send.args.at(2) != 1 || sym_at(irep, send.args.at(1), send.pc) != "unpack1" ||
+      !core_alone(sh, "unpack1") || landing.count(send.pc) != 0)
+    return kTyNone;
+  const std::uint32_t reg = send.args.at(0) + 1;
+  std::string format;
+  for (std::size_t j = at;;) {
+    if (j == 0) return kTyNone;
+    const mrb::Insn &w = insns[--j];
+    if (is_jump_op(w.op)) return kTyNone;
+    if (ext_prefix(w)) continue;
+    const RegUse u = reg_use(w);
+    if (!u.all && std::count(u.def.begin(), u.def.end(), reg) != 0) {
+      if ((w.op != mrb::OP_STRING && w.op != mrb::OP_FSTRING) || w.args.at(0) != reg || w.args.at(1) >= irep.pool.size() ||
+          irep.pool[w.args[1]].kind != mrb::Pool::Kind::Str)
+        return kTyNone;
+      format = irep.pool[w.args[1]].s;
+      break;
+    }
+    // (a call's frame starts at its register, so one at or below reg may write it)
+    if (u.all || ((is_send(w.op) || w.op == mrb::OP_SUPER) && w.args.at(0) <= reg) || landing.count(w.pc) != 0) return kTyNone;
+  }
+  if (format.empty()) return kTyNone;
+  const char d = format[0];
+  int kind = kTyNone;
+  if (d != '\0' && std::strchr("cCsSvn", d) != nullptr) kind = kTySmall;
+  else if (d != '\0' && std::strchr("lLiIqQjJVNU", d) != nullptr) kind = kTyInt;
+  else if (d != '\0' && std::strchr("eEfFdDgG", d) != nullptr) kind = kTyFlt;
+  else return kTyNone;
+  // (nothing but modifiers and one count may follow: the first value is this directive's, or nil)
+  std::size_t i = 1;
+  while (i < format.size() && format[i] != '\0' && std::strchr("_!<>", format[i]) != nullptr) ++i;
+  if (i < format.size() && format[i] == '*') ++i;
+  else
+    while (i < format.size() && format[i] >= '0' && format[i] <= '9') ++i;
+  if (i != format.size()) return kTyNone;
+  return recv == kTyBot ? static_cast<int>(kTyBot) : ty_maybe(kind);
+}
+
 // CORE_RESULTS for ==, <, <=, > and >=: two numbers compare to true or false. Of other operands, == of a name only core has
 // is true or false; an ordered comparison may be nil too (Module#< of unrelated classes), and a program with method_missing
 // may answer it for a receiver that has none.

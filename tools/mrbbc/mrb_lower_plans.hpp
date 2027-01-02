@@ -2897,6 +2897,8 @@ int flow_ivar(int id, const std::string &iv);
 int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
 int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc);
 int flow_compare_result(const Shared &sh, const std::string &name, int a, int b);
+int flow_unpack1_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
+                      const std::set<std::size_t> &landing, int recv);
 int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
                      const std::set<std::size_t> &landing, const std::set<std::uint32_t> &captured, const std::vector<RegFacts> &facts);
 bool flow_mm_reach(const Shared &sh, int recv, const std::string &name);
@@ -3390,6 +3392,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           const int k = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (k != kTyNone) f[a] = k;
           else if (const int c = flow_core_result(*g_flow_sh, recv_k, sname, flow_argc); c != kTyNone) f[a] = c;
+          else if (const int u = flow_unpack1_kind(*g_flow_sh, irep, insns, i, landing, recv_k); u != kTyNone) f[a] = u;
         } else if (g_flow.on && g_arrs.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh)) {
           // (ARRAY_ELEMS: a pool proves an Array or a Hash and never nil; the flow has its site)
           const int fk = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
