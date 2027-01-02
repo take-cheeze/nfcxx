@@ -518,9 +518,10 @@ int row_param_send(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, s
 
 // Whether parameter register r keeps the caller's value through the whole body, so that a row's entry (called only with the
 // verified Symbol in it) may send it with no test: no instruction names r as its first operand, no block is made (it could
-// assign it), no APOST (it writes the registers after its first). (Conservative: any other write has r first.)
+// assign it), no rescue (whose RESCUE writes its second operand), no APOST (it writes the registers after its first).
+// (Conservative: any other write has r first.)
 bool row_param_kept(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, unsigned r) {
-  if (!irep.reps.empty()) return false;
+  if (!irep.reps.empty() || !irep.catches.empty()) return false;
   for (const mrb::Insn &in : insns) {
     if (in.op == mrb::OP_ENTER) continue;
     if (in.op == mrb::OP_APOST || (!in.args.empty() && in.args.at(0) == r)) return false;

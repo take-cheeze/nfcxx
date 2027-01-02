@@ -1910,6 +1910,32 @@ lowers the send as the kind alone would (the class's method, the variable's slot
 takes the builtin with no lookup, also for a name classes of the program define. Not for a name a module defines while the
 program calls `include`, a top-level method's, or a native's without `--no-core-natives`.
 
+#### Splat sends of a constant table's rows
+
+`ROW_DISPATCH` (`mrb_lower_rows.hpp`, `row_dispatch` in `mrb_lower_send.hpp`; `--no-row-dispatch`,
+`BC2CPP_MRBBC_NO_ROW_DISPATCH=1`) takes `send(*TABLE[i])` (or `__send__`), a computed send of a row of a constant
+table, such as an interpreter's opcode table.
+
+The rows are predicted, not proved. A small evaluator runs the program's top level and class bodies when the first such site
+is lowered: literal Arrays, Hashes, Symbols, Integers and Strings, `each`, `each_with_index`, `map`, the program's own
+class methods and a few operations of those values. It goes on past what it does not know (an unknown condition falls
+through), so it may predict wrong rows or none. Soundness rests on the code at the send alone: it compares the index with
+the table's size, then the Array found at run time with the predicted row, element by element (a Symbol's word, a small
+Integer's), and only when all are equal stores the arguments and lowers `send(:name, ...)` of those literals. Any other
+index or value takes the send as it was, so rows changed at run time, a program's own `[]`, and wrong predictions cost
+speed only. Taken for a table of at most 1024 elements, rows of at most 8 (a program method's name, then Symbols and small
+Integers), at most 256 distinct rows and one table of the constant's name. Off in module mode, in layouts without word
+values (16), under `--no-ic`, and in a program that names `ruby2_keywords` or defines `send` or `__send__`. A predicted
+call that the lowering refuses leaves its row to the send.
+
+`ROW_ENTRY`: a method a row's arm calls that sends one of its parameters as a name (`send(mode, true, false)`,
+`send(instr)`) is lowered again for the row's Symbols, as `mrb_m<n>_t<1000+k>`, within a budget of 20000 instructions
+for all of them. Only a row's arm, which verified the Symbols, calls such an entry: where the body never writes the
+parameter (no block, no rescue, no instruction with the register as its first operand) the send is the literal one,
+otherwise it is tested for the predicted Symbol first.
+
+optcarrot (`send(*DISPATCH[@opcode])`, 256 rows): 31.46M to 29.87M instructions a frame, binary 6.34 MB to 6.96 MB.
+
 #### Struct members
 
 `STRUCT_FLOW` (`mrb_lower_struct_flow.hpp`, `mrb_lower_struct_prepare.hpp`; `--no-struct-flow`,

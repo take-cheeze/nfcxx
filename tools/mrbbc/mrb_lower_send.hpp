@@ -2984,6 +2984,8 @@ std::string row_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ire
       c.line("(if " + eq + " (then");
       ++open;
     }
+    // (a guessed row whose call the lowering refuses, one no run may ever make, leaves the send to the code below)
+    const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
     // the literal send: its arguments in R[a+1] on, in place of the Array (every element is read before any is written)
     for (std::size_t j = 1; j < row.size(); ++j) {
       const std::string p = c.fresh();
@@ -2997,13 +2999,17 @@ std::string row_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ire
     std::vector<std::string> syms;
     for (std::size_t j = 1; j < row.size(); ++j) syms.push_back(row[j].sym ? row[j].s : "");
     std::swap(c.row_syms, syms);
-    lower_send(c, sh, in, row[0].s, a, static_cast<unsigned>(row.size() - 1), 0, false, mode, "r" + std::to_string(r));
+    try {
+      lower_send(c, sh, in, row[0].s, a, static_cast<unsigned>(row.size() - 1), 0, false, mode, "r" + std::to_string(r));
+      c.line("(goto " + done + ")");
+    } catch (const Refused &) {
+      c.body.cut(static_cast<std::size_t>(mark), false);
+    }
     std::swap(c.row_syms, syms);
     c.row_name = was_name;
     c.site_facts = facts;
     c.send_maybe = maybe;
     c.send_fact = fact;
-    c.line("(goto " + done + ")");
     for (std::size_t i = 0; i < open; ++i) c.line("))");
     c.line("(goto " + other + ")");
   }
@@ -3024,6 +3030,7 @@ std::string row_param_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mr
   if (name.empty() || sh.defined.count(name) == 0) return "";
   // (an entry is called only by a row's arm, with the verified Symbol in the parameter: one the body never writes needs no test)
   const bool kept = row_param_kept(insns, irep, static_cast<unsigned>(p + 1));
+  const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
   std::string done = "-";
   if (!kept) {
     done = done_label(c);
@@ -3035,12 +3042,21 @@ std::string row_param_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mr
   }
   const RegFacts *const facts = std::exchange(c.site_facts, nullptr);
   const int maybe = std::exchange(c.send_maybe, kTyNone), fact = std::exchange(c.send_fact, kTyNone);
-  emit_gem_guard(c, c.reg(a), name);
-  drop_name(c, a, n, false);
-  lower_send(c, sh, in, name, a, n - 1, 0, false, mode, "q" + std::to_string(idx));
+  bool refused = false;
+  try {
+    emit_gem_guard(c, c.reg(a), name);
+    drop_name(c, a, n, false);
+    lower_send(c, sh, in, name, a, n - 1, 0, false, mode, "q" + std::to_string(idx));
+  } catch (const Refused &) {
+    refused = true;
+  }
   c.site_facts = facts;
   c.send_maybe = maybe;
   c.send_fact = fact;
+  if (refused) {  // (a predicted call the lowering refuses: the send stays as it was)
+    c.body.cut(static_cast<std::size_t>(mark), false);
+    return "";
+  }
   if (!kept) {
     c.line("(goto " + done + ")");
     c.line("))");
