@@ -1356,6 +1356,9 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
 /* A call to a builtin of one class (String or Array) at a count outside its arity: ArgumentError for that class, NoMethodError for
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
+/* CORE_RESULTS_CHECK (mrbbc_lower --check-core-results, a test build): see mrbrt.c */
+int mrbbc_check_class(const MV *v);
+void mrbbc_check_result(const MV *res, int cls, int arg, const char *name, int argc, int mask);
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
 /* The same where the call's count of arguments is known: a count that the builtin's method in the pinned mruby does not take is
  * its ArgumentError (CORE_ARITY, mrbbc_core_arity.inc) in place of the NotImplementedError. */

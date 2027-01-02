@@ -196,3 +196,6 @@ attr_site_rest is CRuby's run (kept beside attr_site's).
 attr_self_site is CRuby's run (the pinned mruby has no Struct).
 
 flonum is CRuby's run: the pinned mruby prints 15 digits and answers 0.0 and -0.0 as Hash keys differently.
+- `core_results.want`: the pinned mruby differs on Bignum `~` and on a large Float's `floor`; the output matches CRuby but for
+  `frozen?` of a Bignum (false here).
+- `core_results_math.want`: the pinned mruby has no Math.

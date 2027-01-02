@@ -1140,6 +1140,7 @@ struct Ctx {
   // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
   // is set: the record's address, and the member's accessor (lower_send's prologue)
   std::size_t elem_pc = SIZE_MAX;
+  std::size_t checked_pc = SIZE_MAX;  // CORE_RESULTS_CHECK: the send whose check lower_send is inside
   std::string elem_flag, elem_rec;
   int elem_m = -1;
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
@@ -1439,6 +1440,7 @@ bool g_send_ic_inline = true;
 bool g_iter_range_temp = true;  // ITER_RANGE_TEMP (iter_range_temp)
 bool g_flt_round = true;  // FLT_ROUND (fround_kind)
 bool g_flow_core_results = true;  // CORE_RESULTS (flow_core_result)
+bool g_check_core_results = false;  // CORE_RESULTS_CHECK (--check-core-results)
 bool g_unpack_kinds = true;  // UNPACK_KINDS (flow_unpack_kind)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
@@ -7693,6 +7695,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
+  g_check_core_results = options.check_core_results;
   g_unpack_kinds = !options.no_unpack_kinds;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
@@ -7850,6 +7853,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_flow_core_results = !options.no_flow_core_results;
+  g_check_core_results = options.check_core_results;
   g_struct_flow = options.struct_flow;
   g_unpack_kinds = !options.no_unpack_kinds;
   g_fast_entry = options.fast_entry;
@@ -9066,6 +9070,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
+  g_check_core_results = options.check_core_results;
   g_unpack_kinds = !options.no_unpack_kinds;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;

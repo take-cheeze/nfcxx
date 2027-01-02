@@ -1777,9 +1777,26 @@ names, another receiver: "an alias of a computed name"), which may be one and na
 computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
 `instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
 
-`CORE_RESULTS`: a send of a name only core has (no method, accessor, Struct member or alias of the program's, and no native
-spells it) has a kind whatever its receiver is: `!` and `!=` give true or false, `to_f` a Float, `to_i` an Integer, `sin`,
-`cos` and `atan2` a Float. `==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
+`CORE_RESULTS`: the kinds of what builtins give are the lines of `tests/mrbbc/runtime/mrbbc_core_results.inc`, which the
+lowering's table and the runtime's check both include. An `ANY` line holds whatever the receiver is, and is taken for a send
+of a name only core has (no method, accessor, Struct member or alias of the program's, and no native spells it): `!` and
+`!=`, the predicates (`nil?`, `empty?`, `is_a?`, `include?`, `key?`, `respond_to?`, ...) true or false, `to_f` and Math's
+functions a Float, `to_i` and `ord` an Integer, `gsub` and `tr` a String, `split`, `keys`, `chars` and `bytes` an Array. A line
+of a class (`INTEGER`, `FLOAT`, `STRING`, `ARRAY`, `HASH`) is taken for a receiver the flow proves of exactly that class,
+whatever the other classes' methods of the name give, when no method of the program answers it there (`core_program_free`,
+as `ARRAY_ELEMS`'s builtins): an Integer's bit operators and `%` with an Integer or Float argument, `-@`, `abs`, `floor`,
+`ceil`, `round`, `truncate`, a Float's the same, and `size` and `length`. Unknown receivers get no kind from these. Names
+left out because the builtins do not agree: `===` (`Proc#===` is the call; Kernel's `===` of an object calls its `==` and
+hands on whatever that gives), `&`, `|`, `<<`, `+` and the other operators, `to_s` and `inspect` (`Exception`'s message),
+`floor` and friends of an unknown receiver.
+
+A test build checks the lines: `--check-core-results` (`BC2CPP_MRBBC_CHECK_CORE_RESULTS=1`) puts a call after every send
+that a line covers, which a runtime built `-DMRBBC_CHECK_RESULTS` asserts (`mrbbc_check_result`, which aborts with the name
+and the classes); without the macro the calls do nothing, and without the switch there are none. Run the lowering suite
+with both (`MRBBC_LOWER_FLAGS=--check-core-results RT_CFLAGS=-DMRBBC_CHECK_RESULTS`) after adding a line, and add the
+line's edge cases to `tests/mrbbc/lower/core_results.rb`.
+
+`==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
 `>=` may also be nil (`Module#<`), and have no kind in a program with `method_missing`; two numbers compare to true or
 false. A receiver that may have readers made at run time is not covered, nor is one that may reach `method_missing`.
 An Array (exactly one: a literal's, or a variable the flow has as one) times an Integer is a new Array (`[0] * 16`), where

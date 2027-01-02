@@ -2895,7 +2895,7 @@ struct VerFacts {
 // that ENTER's next instruction is then reached from it alone.
 int flow_ivar(int id, const std::string &iv);
 int flow_result(const Shared &sh, int recv, const std::string &name, long argc = -1);
-int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc);
+int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc, int arg);
 int flow_compare_result(const Shared &sh, const std::string &name, int a, int b);
 int flow_unpack_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t at,
                      const std::set<std::size_t> &landing, const std::set<std::uint32_t> &captured, const std::vector<RegFacts> &facts);
@@ -3389,7 +3389,7 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
         if (g_flow.on && f.count(a) == 0) {
           const int k = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
           if (k != kTyNone) f[a] = k;
-          else if (const int c = flow_core_result(*g_flow_sh, recv_k, sname, flow_argc); c != kTyNone) f[a] = c;
+          else if (const int c = flow_core_result(*g_flow_sh, recv_k, sname, flow_argc, index_k); c != kTyNone) f[a] = c;
         } else if (g_flow.on && g_arrs.on && (kind_of(f, a) == kTyArr || kind_of(f, a) == kTyHsh)) {
           // (ARRAY_ELEMS: a pool proves an Array or a Hash and never nil; the flow has its site)
           const int fk = flow_result(*g_flow_sh, recv_k, sname, flow_argc);
@@ -3427,6 +3427,9 @@ TypeFacts type_facts_raw(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
           case kArrPush: case kArrInsert: case kArrConcat: f[a] = g_sflow.classes.empty() ? plain : recv_k; break;
           default: break;
         }
+        // CORE_RESULTS: a builtin the flow keeps no view of still has its line's kind (size, length of an Array of a site)
+        if (f.count(a) == 0 && !has_blk && !sname.empty() && (no_mm || (g_flow.on && !flow_mm_reach(*g_flow_sh, recv_k, sname))))
+          if (const int cr = flow_core_result(*g_flow_sh, recv_k, sname, flow_argc, index_k); cr != kTyNone) f[a] = cr;
         if (in.op == mrb::OP_SETIDX) f.erase(a);
       }
     } else if (in.op == mrb::OP_GETCONST) {

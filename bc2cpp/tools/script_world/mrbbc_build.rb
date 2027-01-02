@@ -110,6 +110,7 @@ module ScriptWorldMrbbcBuild
                          'BC2CPP_MRBBC_NO_FLT_ROUND',
                          'BC2CPP_MRBBC_NO_CONST_NARROW',
                          'BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS',
+                         'BC2CPP_MRBBC_CHECK_CORE_RESULTS',
                          'BC2CPP_MRBBC_NO_STRUCT_FLOW',
                          'BC2CPP_MRBBC_NO_UNPACK_KINDS', 'BC2CPP_MRBBC_NO_FE_LAST_WRITE'))
     env['BC2CPP_MRBBC_NO_CONST_FINAL'] = '1' unless const_final

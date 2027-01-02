@@ -27738,6 +27738,65 @@ static void send_fail(const MV *recv, const char *key, int pub, const char *list
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub, CORE_LISTS_CUT, -1); }
 void mrbbc_send_fail_n(const MV *recv, const char *name, int pub, long given) { send_fail(recv, name, pub, CORE_LISTS_CUT, given); }
 
+/* CORE_RESULTS_CHECK (mrbbc_lower --check-core-results, a test build): the calls the lowering puts around a send that has
+ * a line in mrbbc_core_results.inc. Built -DMRBBC_CHECK_RESULTS they assert the line's kind, else they do nothing.
+ * mrbbc_check_class names a value's class as the table does (the receiver and the argument are read before the send, which
+ * writes the receiver's register): 1 Integer, 2 Float, 3 String, 4 Array, 5 Hash (3 to 5 the class itself, not a
+ * subclass's instance), 6 a program's object, 0 anything else. mask: bit 0 the ANY lines hold at the site, bit 1 + r - 1
+ * those of class r, bit 6 an object may answer the name itself (method_missing, readers made at run time). */
+int mrbbc_check_class(const MV *v) {
+#ifdef MRBBC_CHECK_RESULTS
+  int tag = tag_of(v);
+  if (tag == MRBBC_INT || tag == MRBBC_BIG) return 1;
+  if (tag == MRBBC_FLT) return 2;
+  if (is_str(v)) return str_of(v)->sub ? 0 : 3;
+  if (tag == MRBBC_ARY) return ary_cls(v) != NULL ? 0 : 4;
+  if (tag == MRBBC_HASH) return hash_of(v)->cls != NULL ? 0 : 5;
+  if (tag == MRBBC_OBJ) return 6;
+#else
+  (void)v;
+#endif
+  return 0;
+}
+void mrbbc_check_result(const MV *res, int cls, int arg, const char *name, int argc, int mask) {
+#ifdef MRBBC_CHECK_RESULTS
+  enum { R_ANY, R_INTEGER, R_FLOAT, R_STRING, R_ARRAY, R_HASH };
+  enum { A_NOARG, A_ANYARG, A_INTARG, A_FLTARG };
+  enum { K_INT, K_FLT, K_BOOL, K_STR, K_ARR };
+  static const struct { int recv; const char *name; int argc, arg, kind; } lines[] = {
+#define CORE_RESULT(recv, name, argc, arg, result) {R_##recv, name, argc, A_##arg, K_##result},
+#include "mrbbc_core_results.inc"
+#undef CORE_RESULT
+  };
+  size_t i;
+  if (mrbbc_unwinding()) return;
+  for (i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+    int got = tag_of(res), ok;
+    if (lines[i].argc != argc || strcmp(lines[i].name, name) != 0) continue;
+    if (lines[i].recv == R_ANY) {
+      if (!(mask & 1) || (cls == 6 && (mask & 64))) continue;
+    } else {
+      if (lines[i].recv != cls || !(mask & (1 << cls))) continue;
+      if ((lines[i].arg == A_INTARG && arg != 1) || (lines[i].arg == A_FLTARG && arg != 2)) continue;
+    }
+    switch (lines[i].kind) {
+      case K_INT: ok = got == MRBBC_INT || got == MRBBC_BIG; break;
+      case K_FLT: ok = got == MRBBC_FLT; break;
+      case K_BOOL: ok = got == MRBBC_TRUE || got == MRBBC_FALSE; break;
+      case K_STR: ok = is_str(res) && !str_of(res)->sub; break;
+      default: ok = got == MRBBC_ARY && ary_cls(res) == NULL; break;
+    }
+    if (!ok) {
+      fprintf(stderr, "mrbbc: CORE_RESULT broken: %s/%d (receiver class %d, argument class %d) gave a value of tag %d\n", name, argc, cls,
+              arg, got);
+      abort();
+    }
+  }
+#else
+  (void)res, (void)cls, (void)arg, (void)name, (void)argc, (void)mask;
+#endif
+}
+
 /* The arities of the builtins that exist on one class only (the lowering sends a count outside them here, see lower_send). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
   static const struct {

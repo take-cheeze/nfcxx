@@ -252,6 +252,8 @@ struct LowerOptions {
   bool no_flt_round = false;
   // CORE_RESULTS off (--no-flow-core-results): a send only core answers, and a comparison, have no kind in type flow
   bool no_flow_core_results = false;
+  // CORE_RESULTS_CHECK on (--check-core-results): a test build asserts the lines of mrbbc_core_results.inc after each send
+  bool check_core_results = false;
   // UNPACK_KINDS off (--no-unpack-kinds): what a multiple assignment reads from an Array (AREF) has no kind in type flow
   bool no_unpack_kinds = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)

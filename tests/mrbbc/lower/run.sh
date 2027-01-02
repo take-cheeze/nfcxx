@@ -2337,6 +2337,22 @@ own_not|none|!v|class B; def ! = 1; end
 member|none|v.to_f|S = Struct.new(:to_f)
 alias|none|v.to_f|class B; def z = 1; alias to_f z; end
 reader|none|v.to_f|class B; attr_reader :to_f; end
+int_and|int|v.to_i & 255|
+int_shift|int|v.to_i << 2|
+int_mod_flt|flt|v.to_i % 2.5|
+int_neg|int|-v.to_i|
+flt_floor|int|v.to_f.floor|
+array_size|int|[v, v].size|
+unknown_and|none|v & 255|
+int_and_unknown|none|v.to_i & v|
+own_class_and|int|v.to_i & 1|class B; def &(o) = 1; end
+prepended_abs|none|v.to_i.abs|module M; def abs = "s"; end; Integer.prepend(M)
+split|exact:Array|v.split(",")|
+own_split|none|v.split(",")|class B; def split(a) = 1; end
+gsub|exact:String|v.gsub("a", "b")|
+include|bool|v.include?(1)|
+own_include|none|v.include?(1)|class B; def include?(a) = 1; end
+respond|bool|v.respond_to?(:x)|
 TABLE
 fi
 

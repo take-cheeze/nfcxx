@@ -168,6 +168,9 @@ module Bc2cppBackend
     lower_args << '--no-flt-round' if ENV['BC2CPP_MRBBC_NO_FLT_ROUND'] == '1'
     # BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS=1: the lowerer's --no-flow-core-results (no kinds for comparisons and core-only sends)
     lower_args << '--no-flow-core-results' if ENV['BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS'] == '1'
+    # BC2CPP_MRBBC_CHECK_CORE_RESULTS=1: the lowerer's --check-core-results (a test build: assert the builtins' result kinds,
+    # with a runtime built -DMRBBC_CHECK_RESULTS)
+    lower_args << '--check-core-results' if ENV['BC2CPP_MRBBC_CHECK_CORE_RESULTS'] == '1'
     # BC2CPP_MRBBC_NO_STRUCT_FLOW=1: the lowerer's --no-struct-flow (the members of Struct classes have no kinds)
     lower_args << '--no-struct-flow' if ENV['BC2CPP_MRBBC_NO_STRUCT_FLOW'] == '1'
     # BC2CPP_MRBBC_NO_UNPACK_KINDS=1: the lowerer's --no-unpack-kinds (no kinds for what a multiple assignment reads)
