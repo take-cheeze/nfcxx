@@ -133,7 +133,8 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   direct subclasses of `object` with no property for the name in either dict,
   guarded by both dict versions; other instances go through `setattr`, which
   walks the type chain looking for a property on every store. Dict subscripts
-  already hit `dict_find` directly; string subscripts are generic.
+  already hit `dict_find` directly; string subscripts go through the quickened
+  `BINARY_SUBSCR` form (ASCII interned, UTF-8 via `utf8_offset`).
 - **Bigints.** The int tag's overflow paths raise `OverflowError` instead of
   widening to an arbitrary-precision integer (see `nfcast-py.md`, Next, item 2).
   This is the remainder of the plan's "improved performance for integers".
@@ -195,7 +196,7 @@ eligible for anything longer than a single call.
 - [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`, so a hot load does not allocate a `Bound` per hit. Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
-- [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string `%`, mixed types, `STORE_GLOBAL`, string subscripts
+- [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string `%`, mixed types, `STORE_GLOBAL`
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
 - [x] First precompiled-tier seed: compile-time inlining of pure leaf functions (no calls, yields,
