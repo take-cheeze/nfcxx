@@ -1804,6 +1804,12 @@ no method_missing may take the send. Any other format, a computed one and `a2`, 
 `--no-unpack1-kinds` turns it off. DOOM's map lumps are read this way: with it and `INT_ITER_DROP`, 12 of MapData's 14
 variables have a kind (8 before) and the Vertex, Seg, Sidedef, Subsector and Node Arrays are followed.
 
+`INT_ITER_DROP`: the value of a block given to `times`, `upto` or `downto` on a receiver of no known kind is dropped, so an
+Array the block ends with (`n.times { @list << x }`) stays followed. The name must be the builtins' alone (no method,
+accessor, Struct member, alias or native of it) and the program must have no `method_missing`: then the method that runs is
+Integer's (or String's `upto`), which keeps no block's value, and any other receiver raises. `each` and the rest keep their
+rule (a receiver of a core class itself): an Enumerator's `each` hands the block to `map`. `--no-int-iter-drop` turns it off.
+
 A method of a followed Struct class may read a constant (`flags & FLAGS[:SOLID]`) and index what it reads: the instruction
 names self as its scope, and hands it nowhere. DOOM's Linedef, Sidedef and Seg are still lost (their Arrays are read with
 `node & ~SUBSECTOR_FLAG`, which may be false or an Integer to the flow), so no member of theirs has a kind yet.

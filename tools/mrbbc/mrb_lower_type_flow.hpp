@@ -298,6 +298,15 @@ int flow_unpack1_kind(const Shared &sh, const mrb::Irep &irep, const std::vector
   return recv == kTyBot ? static_cast<int>(kTyBot) : ty_maybe(kind);
 }
 
+// INT_ITER_DROP (docs/notes/mrbbc-pathb.md, "Type flow"): a block given to `times`, `upto` or `downto` on a receiver of no
+// known kind has its value dropped, where no method of the program or of a native has the name and no method_missing is
+// defined: then the builtin that runs is Integer's (String's upto), which keeps none, and any other receiver raises.
+bool flow_int_iter_drops(const Shared &sh, const std::string &name) {
+  return g_int_iter_drop && (name == "times" || name == "upto" || name == "downto") && core_alone(sh, name) &&
+         sh.defined.count("method_missing") == 0 && sh.native_names.count("method_missing") == 0 &&
+         sh.methods_named.count("method_missing") == 0;
+}
+
 // CORE_RESULTS for ==, <, <=, > and >=: two numbers compare to true or false. Of other operands, == of a name only core has
 // is true or false; an ordered comparison may be nil too (Module#< of unrelated classes), and a program with method_missing
 // may answer it for a receiver that has none.
@@ -2418,9 +2427,10 @@ void type_flow_prepare(Shared &sh, const mrb::Irep &root, const LowerOptions &op
               }
             };
             if (has_blk && !sup && !self_send && k == 0 && n < 15 && drops_value.count(name) != 0 &&
-                ty_exact_core(ty_strip_nil(recv)) &&
-                (arrs_class(recv) >= 0 ? arrs_core_name(sh, name, arrs_is_hash(recv))
-                                       : sh.defined.count(name) == 0 && sh.native_names.count(name) == 0)) {
+                ((ty_exact_core(ty_strip_nil(recv)) &&
+                  (arrs_class(recv) >= 0 ? arrs_core_name(sh, name, arrs_is_hash(recv))
+                                         : sh.defined.count(name) == 0 && sh.native_names.count(name) == 0)) ||
+                 (recv == kTyNone && flow_int_iter_drops(sh, name)))) {
               // the block of the call: the BLOCK that fills its register
               const std::uint32_t breg = a + n + 1;
               for (std::size_t j = i; j-- > 0;) {
