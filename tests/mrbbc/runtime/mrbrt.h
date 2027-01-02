@@ -525,6 +525,10 @@ long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name);
 /* a call of one of Enumerable's methods, in a program that names Enumerable: an object of a class that includes it, with no
  * method of its own by the name, becomes the Enumerator of its each (1); 0 and nothing changed for any other receiver */
 long mrbbc_enum_wrap(MV *recv, const char *name);
+/* CORE_REDEF_LOWER (a program that defines a method of the core again; the lowering says which first) */
+void mrbbc_redef_enum(const char *list);
+void mrbbc_redef_each(int mask);
+long mrbbc_each_wrap(MV *recv, const char *name);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */

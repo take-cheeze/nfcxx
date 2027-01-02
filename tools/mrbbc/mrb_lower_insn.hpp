@@ -2377,10 +2377,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             if (on) c.line("))");
           }
         } self_wrap{c};
-        if (enumerable_call(sh, name) && (kind == Kind::Method || kind == Kind::Block)) {
+        if ((enumerable_call(sh, name) || redef_each_call(irep, name)) && (kind == Kind::Method || kind == Kind::Block)) {
           const std::string wrapped = c.fresh(), is = c.fresh();
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          c.line("(let " + wrapped + " long (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+          c.line("(let " + wrapped + " long (call long &\"" + enum_wrap_name(irep, name) + "\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
           c.line("(let " + is + " bool (ne long " + wrapped + " (const long 0)))");
           c.line("(if " + is + " (then");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
@@ -3960,18 +3960,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (opnd_done.empty()) opnd_done = done_label(c);
           c.line("(goto " + opnd_done + ")))");
         }
-        if (enumerable_call(sh, name)) {
+        if (enumerable_call(sh, name) || redef_each_call(irep, name)) {
           const auto rf = tyf[idx].find(x[0]);
           const bool core_recv = rf != tyf[idx].end() &&
               (rf->second == kTyArr || rf->second == kTyHsh || rf->second == kTyStr || rf->second == kTyRng ||
                ty_is_arrs(rf->second));
-          if (!core_recv) {
-            c.line("(eval (call long &\"mrbbc_enum_wrap\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
+          if (!core_recv || redef_each_call(irep, name)) {
+            c.line("(eval (call long &\"" + std::string(enum_wrap_name(irep, name)) + "\" " + c.reg(x[0]) + " " + sym_cstr(sh, name) + "))");
             emit_unwind_check(c);
           }
         }
         SendMode by_name = SendMode::kDirect;
-        if (g_enumerable_mixin && (sh.enumerable || sh.structs) && sh.defined.count(name) == 0 && send_family(name, by_name) && n >= 1 &&
+        if (g_enumerable_mixin && (sh.enumerable || sh.structs || (g_redef.each_mask != 0 && g_redef_runtime.count(&irep) == 0)) &&
+            (sh.defined.count(name) == 0 || g_redef.each_mask != 0) && send_family(name, by_name) && n >= 1 &&
             n != 15) {
           c.line("(eval (call long &\"mrbbc_enum_wrap_dyn\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           emit_unwind_check(c);

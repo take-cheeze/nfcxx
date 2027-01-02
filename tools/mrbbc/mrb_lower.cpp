@@ -3615,6 +3615,8 @@ void thread_jumps(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
   }
 }
 
+#include "mrb_lower_redef.hpp"  // CORE_REDEF_LOWER
+
 // The instructions of an irep (mrb::decode_iseq), with `Kernel.name(...)` / `::Kernel.name(...)` of a module function that
 // ignores self (raise, format, puts, Integer, ...) made a self call: a SEND of it whose receiver is the Kernel constant
 // (the nearest write of R[a] is a GETCONST or GETMCNST of :Kernel, no jump landing between it and the call) becomes the
@@ -3707,6 +3709,7 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.name = mrb::op_name(in.op);
     in.kernel = true;
   }
+  redef_expand(irep, insns);  // CORE_REDEF_LOWER
   if (g_kw_rebuild_elide) elide_kw_rebuild(irep, insns);
   if (g_jump_thread) thread_jumps(irep, insns);
   BodyNotes notes;
@@ -6426,6 +6429,8 @@ void after_collect(Shared &sh) {
   // (an extension's method_missing answers calls as the program's does: google-protobuf's messages)
   if (sh.native_names.count("method_missing") != 0) sh.defined.insert("method_missing");
   own_attr_prepare(sh);
+  // CORE_REDEF_LOWER: with an each of the program's own, Enumerable's names run on it: no rule takes them for the core's
+  if (g_redef.each_mask != 0) sh.defined.insert(redef_enumerable_names().begin(), redef_enumerable_names().end());
 }
 bool dyn_attr_site(const Shared &, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
@@ -7286,7 +7291,7 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 }
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
-// CORE_REDEF (LowerOptions::allow_core_redef; --allow-core-redef lowers such a program): the closed world refuses a program
+// CORE_REDEF (LowerOptions::refuse_core_redef, --refuse-core-redef): the build refuses a program
 // that defines again a method the core already has. The redefinitions seen, as "Class#name":
 //   - a `def` (or a define_method of a literal name, static_dm_body) directly in the body of a reopened core class or module, of a
 //     name that class answers in CRuby: the classes of mrbbc_core_shapes.inc (their public methods and initialize, the inherited
@@ -7340,6 +7345,9 @@ bool core_redef_name(const std::string &scope, const std::string &name) {
   if (scope == "Object" || scope == "Kernel" || scope == "BasicObject") return mruby_object_method_name(name);
   const std::set<std::string> *names = core_redef_names(scope);
   return names != nullptr && names->count(name) != 0;
+}
+bool redef_core_scope(const std::string &scope) {
+  return scope == "Object" || scope == "Kernel" || scope == "BasicObject" || core_redef_names(scope) != nullptr;
 }
 // the file of a body by the DBG table ("" without one)
 std::string body_file(const Shared &sh, const mrb::Irep &irep) {
@@ -7396,6 +7404,10 @@ std::vector<std::string> core_redefinitions(const Shared &sh) {
   }
   return found;
 }
+// A redefinition the runtime would not honor (the scan's unsupported) is refused, never lowered to something else.
+void redef_unsupported_refuse() {
+  if (!g_redef.unsupported.empty()) throw Refused("refused: " + g_redef.unsupported);
+}
 void core_redef_refuse(const Shared &sh) {
   const std::vector<std::string> found = core_redefinitions(sh);
   if (found.empty()) return;
@@ -7404,7 +7416,7 @@ void core_redef_refuse(const Shared &sh) {
   if (found.size() > 8) list += " and " + std::to_string(found.size() - 8) + " more";
   throw Refused("refused: the closed world refuses the redefinition of a core method: " + list +
                 " (the core already has " + (found.size() == 1 ? "it" : "them") +
-                "; --allow-core-redef lowers the program)");
+                "; --refuse-core-redef refuses it)");
 }
 
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
@@ -7728,6 +7740,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
     ~Reset() { g_report = nullptr; }
   } reset;
   DecodeCacheGuard decode_cache_guard;
+  redef_scan(module, g_module_mode);  // CORE_REDEF_LOWER
   const bool timing = std::getenv("MRBBC_TIMING") != nullptr;
   auto t_prev = std::chrono::steady_clock::now();
   auto mark = [&](const char *phase) {
@@ -7754,12 +7767,17 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root(), Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
-  if (!g_module_mode && !options.allow_core_redef) {  // CORE_REDEF
+  if (!g_module_mode && options.refuse_core_redef) {  // CORE_REDEF
     try {
       core_redef_refuse(sh);
     } catch (const Refused &r) {
       refuse_or_record("mrb_irep_0", "", r.what());
     }
+  }
+  try {
+    redef_unsupported_refuse();
+  } catch (const Refused &r) {
+    refuse_or_record("mrb_irep_0", "", r.what());
   }
   core_super_aliases(sh);
   collect_define_methods(sh);
@@ -7904,6 +7922,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
+  redef_scan(module, g_module_mode);  // CORE_REDEF_LOWER
   Shared sh;
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
@@ -8044,6 +8063,24 @@ void list_all_objects(Shared &sh) {
   body = text.find('\n', body) + 1;
   while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
+}
+
+// CORE_REDEF_LOWER: what the runtime has to know of the program's redefinitions of the core, first in mrb_irep_0.
+void core_redef_runtime(Shared &sh) {
+  if (g_redef.each_mask == 0 && g_redef.enum_names.empty()) return;
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  std::string calls;
+  if (g_redef.each_mask != 0) calls += "  (eval (call void &\"mrbbc_redef_each\" (const int " + std::to_string(g_redef.each_mask) + ")))\n";
+  if (!g_redef.enum_names.empty()) {
+    std::string list = " ";
+    for (const std::string &n : g_redef.enum_names) list += n + " ";
+    calls += "  (eval (call void &\"mrbbc_redef_enum\" @\"" + symbol_data(sh, list) + "\"))\n";
+  }
+  text.insert(body, calls);
 }
 
 // A program that computes the name of an attr_* call (attr_send_site): the runtime gets the numbers of the run-time accessor bodies.
@@ -9105,6 +9142,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
+  redef_scan(module, g_module_mode);  // CORE_REDEF_LOWER
   const mrb::Irep &root = module.root();
   Shared sh;
   sh.root = &root;
@@ -9123,7 +9161,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect(sh, root, Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
-  if (!g_module_mode && !options.allow_core_redef) core_redef_refuse(sh);  // CORE_REDEF
+  if (!g_module_mode && options.refuse_core_redef) core_redef_refuse(sh);  // CORE_REDEF
+  redef_unsupported_refuse();
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
@@ -9516,6 +9555,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);
+  core_redef_runtime(sh);
   if (!g_binding.native_cells.empty()) init_native_class_words(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);

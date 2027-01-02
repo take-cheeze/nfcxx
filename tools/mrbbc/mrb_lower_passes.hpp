@@ -7585,8 +7585,18 @@ int sole_self_target(const Shared &sh, const Ctx &c, const std::string &name) {
   return m;
 }
 
+// CORE_REDEF_LOWER: a body of Enumerable's, when a collection may run the program's method of it: self is then not one of
+// the program's objects, and no self call there binds to a method of theirs
+bool redef_core_self(const Shared &sh, const Ctx &c) {
+  if (g_redef.enum_names.empty()) return false;
+  const mrb::Irep *body = &c.irep;
+  if (const auto f = sh.frame_owner.find(body); f != sh.frame_owner.end()) body = f->second;
+  const auto lex = sh.lexical.find(body);
+  return lex != sh.lexical.end() && lex->second == "Enumerable";
+}
+
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
-  if (!g_direct_static_sends) return -1;
+  if (!g_direct_static_sends || redef_core_self(sh, c)) return -1;
   if (sh.direct_mixin_only) return sole_self_target(sh, c, name);
   return direct_target_under(sh, c, name, sh.direct_disabled, sh.direct_no_subclass, sh.direct_no_bind);
 }
@@ -7610,7 +7620,7 @@ void shape_proof_prepare(const mrb::Irep &root) {
 // The count is checked here, as mrbbc_find's check_arity does for the lookup this form skips: a count the callee does not
 // take (or any keyword) stays on dispatch, which raises the ArgumentError.
 int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
-  if (n == 15 || k != 0) return -1;
+  if (n == 15 || k != 0 || redef_core_self(sh, c)) return -1;
   const DirectProof &p = g_shape_proof;
   const int m = g_direct_static_sends ? direct_static_target(sh, c, name)
                                       : direct_target_under(sh, c, name, p.disabled, p.no_subclass, p.no_bind);

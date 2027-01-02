@@ -1,5 +1,4 @@
 # The answers that call sites keep for one another, by the receiver's class, the name and the count of arguments: sites that see
-# allow-core-redef
 # many classes, asked again after the program defines, redefines, includes, extends, hides or removes what they answered with.
 class Integer
   def tagged = "int #{self}"

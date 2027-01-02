@@ -4033,6 +4033,27 @@ static RT_TLS int gc_sweeping; /* set over the walking pool's sweep */
 #endif
 static int builtin_name(const char *name);
 /* a builtin of a Struct (its own methods), a Set or an Enumerator comes before the method that the program's Enumerable has of the name */
+/* CORE_REDEF_LOWER: the program's redefinitions that change what a builtin collection runs (the lowering says them first).
+ * redef_enum_list: Enumerable's names the program defines in Enumerable, which a Hash and a Range (and an Array) get for a
+ * name they have no method of their own in CRuby. redef_each_mask: 1 Array, 2 Hash, 4 Range, whose each may be the
+ * program's. */
+static const char *redef_enum_list;
+static int redef_each_mask;
+static void redef_enum_mixins(void);
+void mrbbc_redef_enum(const char *list) {
+  redef_enum_list = list;
+  redef_enum_mixins();
+}
+void mrbbc_redef_each(int mask) { redef_each_mask = mask; }
+/* Enumerable's names that CRuby's Array (1), Hash (2) and Range (4) have as methods of their own */
+static int collection_own_name(int which, const char *name) {
+  if (which == 1)
+    return in_name_list(" all? any? collect compact count cycle detect drop drop_while filter find find_index first include? map "
+                        "max min minmax none? one? reject reverse_each select sort sum take take_while to_a to_h uniq zip ", name);
+  if (which == 2) return in_name_list(" any? compact filter include? member? reject select to_a to_h ", name);
+  return in_name_list(" include? member? min max minmax first reverse_each ", name);
+}
+
 static int enumerable_builtin(const MClass *c, const char *name) {
   static const char *const own[] = {"==", "[]", "[]=", "deconstruct", "deconstruct_keys", "dig", "each", "each_pair", "eql?", "hash",
                                     "inspect", "length", "members", "size", "to_a", "to_h", "to_s", "values", "values_at"};
@@ -4044,6 +4065,8 @@ static int enumerable_builtin(const MClass *c, const char *name) {
     return 0;
   if (c == bcls[BC_SET] || c == bcls[BC_ENUMERATOR]) return builtin_name(name);
   if (c == bcls[BC_ARRAY] || c == bcls[BC_HASH] || c == bcls[BC_RANGE]) {
+    if (redef_enum_list != NULL && in_name_list(redef_enum_list, name)) /* the program's method of Enumerable */
+      return collection_own_name(c == bcls[BC_ARRAY] ? 1 : c == bcls[BC_HASH] ? 2 : 4, name);
     /* the class's core method (its __super__ one in closed_world_prelude.rb): what an alias or a super of a subclass is */
     char text[80];
     const char *key = super_key(name, text, sizeof text);
@@ -5319,6 +5342,14 @@ static void include_native(MClass *target, MClass *m) {
   cls_list_add(&cls_x(target)->incs, &cls_x(target)->ninc, m);
   if (core_first_n > 0) core_first_check(target);
 }
+
+/* (the program's `module Enumerable` may find the module already made, by an earlier read of the constant, which includes it
+ * into no class) */
+static void redef_enum_mixins(void) {
+  static const int collections[] = {BC_ARRAY, BC_HASH, BC_RANGE};
+  size_t i;
+  for (i = 0; i < sizeof collections / sizeof collections[0]; i++) include_native(builtin_cls(collections[i]), enumerable_module());
+}
 /* Module#extend_object of an Array that has room for a class of its own (ARGV: optparse's ARGV.extend(OptionParser::Arguable)): it
  * becomes an instance of a class of its own (ext_only, a subclass of its class) that includes the module. 0 for another Array */
 static MClass *own_class_slot(MClass **slot, MClass *core) {
@@ -6010,6 +6041,11 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
   if ((tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG || tag_of(recv) == MRBBC_FLT) &&
       (d = find_chain(c, name, NULL, buf)) != NULL && core_shape(c, name) == NULL && !object_method_name(name))
     return d;
+  /* CORE_REDEF_LOWER: the program's method of Enumerable, which a collection without one of its own gets */
+  if (redef_enum_list != NULL) {
+    const int which = tag_of(recv) == MRBBC_ARY ? 1 : tag_of(recv) == MRBBC_HASH ? 2 : tag_of(recv) == MRBBC_RANGE ? 4 : 0;
+    if (which != 0 && in_name_list(redef_enum_list, name) && !collection_own_name(which, name)) return find_chain(c, name, NULL, buf);
+  }
   return NULL;
 }
 
@@ -14137,7 +14173,16 @@ void mrbbc_splat(MV *dst, const MV *v) {
     out = new_ary_value(0);
   } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src) || (is_set(&src) && id < 0)) {
     /* a Range's or a Hash's (a Set's too: `except(*SET)`) (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
-    mrbbc_send0(&out, &src, MRBBC_M_TO_A);
+    if (redef_each_mask != 0 && (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH)) {
+      MV root = nil_value();  /* CORE_REDEF_LOWER: over the program's each */
+      MrbbcGCFrame rf;
+      mrbbc_gc_enter(&rf, &root, 1);
+      rc_fput(&root, src);
+      mrbbc_each_wrap(&root, "to_a");
+      mrbbc_send0(&out, &root, MRBBC_M_TO_A);
+      mrbbc_gc_leave(&rf);
+    } else
+      mrbbc_send0(&out, &src, MRBBC_M_TO_A);
   } else if (id < 0 && tag_of(&src) == MRBBC_OBJ && obj_of(&src)->cls->is_struct) {
     out = member_values(&src);
   } else if (id < 0 && pk_arr(v)) {
@@ -31295,10 +31340,35 @@ static long enum_wrap_obj(MV *recv, const char *name) {
   return 1;
 }
 
+/* CORE_REDEF_LOWER: mrbbc_enum_wrap of a program that may redefine a collection's each: a call of one of Enumerable's names
+ * that the receiver's class does not have of its own, and the program does not define for it, runs on an Enumerator of the
+ * receiver's each, as CRuby's Enumerable does. */
+long mrbbc_each_wrap(MV *recv, const char *name) {
+  const int tag = tag_of(recv);
+  const int which = tag == MRBBC_ARY ? 1 : tag == MRBBC_HASH ? 2 : tag == MRBBC_RANGE ? 4 : 0;
+  MV root = nil_value();
+  MV argv[2], on = bool_value(1);
+  MrbbcGCFrame frame;
+  MClass *where = NULL;
+  MDef buf;
+  if (which == 0 || (redef_each_mask & which) == 0) return mrbbc_enum_wrap(recv, name);
+  /* (a Range's sum is Enumerable's, which takes the ends of an Integer Range whatever its each is) */
+  if (collection_own_name(which, name) || (which == 4 && strcmp(name, "sum") == 0)) return 0;
+  if (find_chain(class_of_value(recv), name, &where, &buf) != NULL && where != enumerable_mod) return 0;
+  mrbbc_gc_enter(&frame, &root, 1);
+  argv[0] = *recv;
+  argv[1] = sym_value(intern("each"));
+  enumobj_new(&root, argv, 1);
+  mrbbc_setiv(&root, "mixin", &on);
+  rc_fput(recv, root);
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 /* a send of a name known at run time (or a literal one, given as a Symbol) */
 long mrbbc_enum_wrap_dyn(MV *recv, const MV *name) {
   char buf[256];
-  return tag_of(name) == MRBBC_SYM || tag_of(name) == MRBBC_STR ? mrbbc_enum_wrap(recv, name_cstr(name, buf, sizeof buf)) : 0;
+  return tag_of(name) == MRBBC_SYM || tag_of(name) == MRBBC_STR ? mrbbc_each_wrap(recv, name_cstr(name, buf, sizeof buf)) : 0;
 }
 
 /* the elements of an object that has to_a from Enumerable: 0 for any other value */
@@ -32109,6 +32179,10 @@ static int enumobj_send0(MV *dst, const MV *recv, int m) {
 /* the program's method of an Enumerator's receiver: an object's, or the one a core class was reopened with (-1: none) */
 static int enum_method(const MV *recv, const char *key, long n) {
   int id = user_method(recv, key, n);
+  /* CORE_REDEF_LOWER: the program's each of a collection, before the builtin one */
+  if (id < 0 && redef_each_mask != 0 && strcmp(key, "each") == 0 && tag_of(recv) != MRBBC_OBJ &&
+      (redef_each_mask & (tag_of(recv) == MRBBC_ARY ? 1 : tag_of(recv) == MRBBC_HASH ? 2 : tag_of(recv) == MRBBC_RANGE ? 4 : 0)) != 0)
+    id = mrbbc_find_send(recv, key, n, 0);
   return id < 0 && tag_of(recv) != MRBBC_OBJ && !enumbi_known(recv, key, n) ? mrbbc_find_send(recv, key, n, 0) : id;
 }
 

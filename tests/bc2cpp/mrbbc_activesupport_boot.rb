@@ -24,9 +24,6 @@ require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
 root = File.expand_path('../..', __dir__)
-# Active Support defines core methods again (Time#+, among others), which the closed world otherwise refuses: every lowering
-# of this test (the boot's discovery and the build) takes --allow-core-redef
-ENV['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] = '1'
 gems = ENV.fetch('ACTIVESUPPORT_GEMS', '')
 if gems.empty?
   puts 'SKIP ACTIVESUPPORT_GEMS is not set (the directory of `gem install --install-dir DIR activesupport`)'

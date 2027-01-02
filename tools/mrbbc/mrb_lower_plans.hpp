@@ -1702,6 +1702,7 @@ bool iter_block_creator_ok(const Shared &sh, const mrb::Irep &irep) {
 
 // Whether any program body could override `name` on Array, Hash, Range or Integer (so iter_inline must not bypass dispatch).
 bool iter_core_overridden(const Shared &sh, const std::string &name) {
+  if (g_redef.names.count(name) != 0) return true;  // CORE_REDEF_LOWER (a mixin's or a class_eval's too)
   if (sh.native_names.count(name) != 0) {
     if (sh.native_owners.empty()) return true;
     for (const char *core : {"Array", "Hash", "Range", "Integer", "Numeric", "Object", "BasicObject", "Kernel",
@@ -1821,6 +1822,8 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     if (ik < 0 || prev.args[0] != block_reg(a, n, 0) || prev.args[0] < irep.nlocals) continue;
     const bool guard = iter_core_overridden(sh, name);
     if (guard && !iter_core_guarded()) continue;
+    // CORE_REDEF_LOWER: with an each of the program's own on a collection, the builtin loops are not Enumerable's
+    if (g_redef.each_mask != 0 && ik != kItTimes && ik != kItUpto) continue;
     if (landing.count(in.pc) != 0 || enum_sites.count(in.pc) != 0) continue;
     // each_with_index of a blockless map, each, select ... is that call's with_index (mrbbc_with_index, lower_irep's fusion)
     if (ik == kItEachWithIndex) {
@@ -11956,8 +11959,13 @@ std::string spec_farg_take(Ctx &c, std::map<std::uint32_t, Unboxed> &flt_local, 
     out += "  (let " + dp + " (ptr double) (offset %2 " + num(8 * static_cast<long long>(i)) + "))\n";
     out += "  (let " + d + " double (load double " + dp + "))\n";
     out += "  (set " + u.d + " " + d + ")\n";
-    c.spec_leave[i] = "  (let " + p + " (ptr unsigned_char) (offset %1 " + num(static_cast<long long>(kV() * i)) + ")) " +
-                      spec_word_copy(c, p, c.reg(i)) + "\n";
+    // (a slot that was moved out of at its last read holds nil: the caller is given 0, as when it had no box)
+    const std::string w = wty(), lp = c.fresh(), lv = c.fresh(), gone = c.fresh(), zp = c.fresh();
+    c.spec_leave[i] = "  (let " + p + " (ptr unsigned_char) (offset %1 " + num(static_cast<long long>(kV() * i)) + ")) (let " +
+                      lp + " (ptr " + w + ") (offset " + c.reg(i) + " 0)) (let " + lv + " " + w + " (load " + w + " " + lp +
+                      ")) (let " + gone + " bool (eq " + w + " " + lv + " " + wconst(word_of_tag(kTagNil)) + ")) (if " + gone +
+                      " (then (let " + zp + " (ptr " + w + ") (offset " + p + " 0)) (store " + w + " " + zp + " " + wconst(0) +
+                      ")) (else " + spec_word_copy(c, p, c.reg(i)) + "))\n";
   }
   return out;
 }
