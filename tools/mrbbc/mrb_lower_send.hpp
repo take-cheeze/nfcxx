@@ -2993,7 +2993,13 @@ std::string row_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ire
     const RegFacts *const facts = std::exchange(c.site_facts, nullptr);
     const int maybe = std::exchange(c.send_maybe, kTyNone), fact = std::exchange(c.send_fact, kTyNone);
     emit_gem_guard(c, c.reg(a), row[0].s);
+    const std::string was_name = std::exchange(c.row_name, row[0].s);
+    std::vector<std::string> syms;
+    for (std::size_t j = 1; j < row.size(); ++j) syms.push_back(row[j].sym ? row[j].s : "");
+    std::swap(c.row_syms, syms);
     lower_send(c, sh, in, row[0].s, a, static_cast<unsigned>(row.size() - 1), 0, false, mode, "r" + std::to_string(r));
+    std::swap(c.row_syms, syms);
+    c.row_name = was_name;
     c.site_facts = facts;
     c.send_maybe = maybe;
     c.send_fact = fact;
@@ -3002,6 +3008,43 @@ std::string row_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ire
     c.line("(goto " + other + ")");
   }
   c.line("(label " + other + ")");
+  return done;
+}
+
+// ROW_ENTRY: in an entry of predicted arguments, a send of a parameter as the name, tested for the predicted Symbol: then
+// the literal send, else the send as it was (label returned, "" for no such site).
+std::string row_param_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                               std::size_t idx, SendMode mode, unsigned a, unsigned n) {
+  if (sh.rows.seed_irep != &irep || c.kind != Kind::Method || mode != SendMode::kSend || sh.defined.count("send") != 0 ||
+      sh.defined.count("__send__") != 0)
+    return "";
+  const int p = row_param_send(insns, irep, idx);
+  if (p < 0 || static_cast<std::size_t>(p) >= sh.rows.seed.size()) return "";
+  const std::string name = sh.rows.seed[static_cast<std::size_t>(p)];
+  if (name.empty() || sh.defined.count(name) == 0) return "";
+  // (an entry is called only by a row's arm, with the verified Symbol in the parameter: one the body never writes needs no test)
+  const bool kept = row_param_kept(insns, irep, static_cast<unsigned>(p + 1));
+  std::string done = "-";
+  if (!kept) {
+    done = done_label(c);
+    const std::string tmp = c.uniq(), w = wty();
+    c.add_slot(tmp, kV());
+    const std::string got = load_word(c, c.reg(a + 1)), want = sym_word(c, sh, name, "$\"" + tmp + "\""), eq = c.fresh();
+    c.line("(let " + eq + " bool (eq " + w + " " + got + " " + want + "))");
+    c.line("(if " + eq + " (then");
+  }
+  const RegFacts *const facts = std::exchange(c.site_facts, nullptr);
+  const int maybe = std::exchange(c.send_maybe, kTyNone), fact = std::exchange(c.send_fact, kTyNone);
+  emit_gem_guard(c, c.reg(a), name);
+  drop_name(c, a, n, false);
+  lower_send(c, sh, in, name, a, n - 1, 0, false, mode, "q" + std::to_string(idx));
+  c.site_facts = facts;
+  c.send_maybe = maybe;
+  c.send_fact = fact;
+  if (!kept) {
+    c.line("(goto " + done + ")");
+    c.line("))");
+  }
   return done;
 }
 
@@ -3045,6 +3088,12 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     return;
   }
   std::string row_done;
+  if (n != 15 && n != 0 && k == 0 && !has_blk && !rows_done && (row_done = row_param_dispatch(c, sh, in, irep, insns, idx, mode, a, n)) != "") {
+    if (row_done == "-") return;  // (no test: the send is the literal one)
+    lower_send_family(c, sh, in, irep, insns, idx, mode, name, a, n, k, has_blk, true);
+    c.line("(label " + row_done + ")");
+    return;
+  }
   if (n == 15 && !has_blk && !rows_done && (row_done = row_dispatch(c, sh, in, irep, insns, idx, mode, a)) != "") {
     lower_send_family(c, sh, in, irep, insns, idx, mode, name, a, n, k, has_blk, true);
     c.line("(label " + row_done + ")");

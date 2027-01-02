@@ -326,7 +326,10 @@ class RowPredictor {
           break;
         case mrb::OP_ARYCAT: {
           PV &to = reg(x[0]);
-          const PV from = reg(x[0] + 1);
+          PV from = reg(x[0] + 1);
+          // (a splat of a value with no to_a: itself; of nil: nothing)
+          if (from.k == PV::Nil) from = PV::array();
+          else if (from.k == PV::Sym || from.k == PV::Int || from.k == PV::Str) from = PV::array({from});
           if (from.k != PV::Arr || (to.k != PV::Nil && to.k != PV::Arr)) {
             to = PV();
           } else if (to.k == PV::Nil) {
@@ -495,3 +498,32 @@ class RowPredictor {
     return PV();
   }
 };
+
+// ROW_ENTRY: whether the body sends a parameter as a name (`send(p, ...)`) whose predicted Symbol syms has; the parameter's
+// index, or -1. The send at insns[i] whose name register a MOVE from a parameter filled.
+int row_param_send(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SEND) return -1;
+  const unsigned a = in.args.at(0), n = in.args.at(2) & 0x0f;
+  if (n == 0 || n == 15 || in.args.at(2) >> 4 != 0) return -1;
+  const std::string &name = sym_at(irep, in.args.at(1), in.pc);
+  if (name != "send" && name != "__send__") return -1;
+  for (std::size_t j = i; j-- > 0 && j + 8 > i;) {
+    const mrb::Insn &p = insns[j];
+    if (p.args.empty() || p.args.at(0) != a + 1) continue;
+    return p.op == mrb::OP_MOVE && p.args.at(1) > 0 ? static_cast<int>(p.args.at(1)) - 1 : -1;
+  }
+  return -1;
+}
+
+// Whether parameter register r keeps the caller's value through the whole body, so that a row's entry (called only with the
+// verified Symbol in it) may send it with no test: no instruction names r as its first operand, no block is made (it could
+// assign it), no APOST (it writes the registers after its first). (Conservative: any other write has r first.)
+bool row_param_kept(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, unsigned r) {
+  if (!irep.reps.empty()) return false;
+  for (const mrb::Insn &in : insns) {
+    if (in.op == mrb::OP_ENTER) continue;
+    if (in.op == mrb::OP_APOST || (!in.args.empty() && in.args.at(0) == r)) return false;
+  }
+  return true;
+}

@@ -11666,12 +11666,17 @@ void spec_site(Ctx &c, const mrb::Insn &in, const RegFacts &facts) {
 }
 
 int spec_pick(Ctx &c, int m, const std::vector<int> &t, std::size_t pc);
+std::string row_entry_call(Ctx &c, int m, const std::string &argc, const std::string &args);
 std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::string call);
 // The call of method m in its branch of the site being lowered (spec_site): an entry of m whose facts the arguments have
 // (one of the same facts, made on first use while m has fewer than kSpecMaxVariants and the facts prove more in its body,
 // else one whose facts are weaker: none, or an Integer for a small integer), or call. args are the call's IR arguments.
 std::string spec_call(Ctx &c, int m, const std::string &name, const std::string &argc, const std::string &args,
                       std::string call) {
+  if (c.row_name == name) {
+    const std::string entry = row_entry_call(c, m, argc, args);
+    if (!entry.empty()) return entry;
+  }
   if (c.spec_name != name || c.spec_tys.empty()) return call;
   const long req = spec_body(c.sh, m);
   if (req != static_cast<long>(c.spec_tys.size()) || argc != "(const long " + num(req) + ")") return call;
@@ -11680,6 +11685,29 @@ std::string spec_call(Ctx &c, int m, const std::string &name, const std::string 
   if (pick < 0) return call;
   call = "(eval (call void &\"mrb_m" + std::to_string(m) + "_t" + std::to_string(pick) + "\" " + args + "))";
   return spec_farg_call(c, m, pick, args, call);  // (Float arguments passed unboxed)
+}
+
+// The call of m's entry for the predicted Symbol arguments of the row's arm (c.row_syms), made on first use; "" for none.
+std::string row_entry_call(Ctx &c, int m, const std::string &argc, const std::string &args) {
+  Shared &sh = c.sh;
+  const long req = spec_body(sh, m);
+  if (req != static_cast<long>(c.row_syms.size()) || argc != "(const long " + num(req) + ")") return "";
+  if (args.size() < 15 || args.compare(args.size() - 15, 15, " (const long 0)") != 0) return "";
+  std::size_t e = 0;
+  while (e < sh.rows.entries.size() && (sh.rows.entries[e].m != m || sh.rows.entries[e].syms != c.row_syms)) ++e;
+  if (e == sh.rows.entries.size()) {
+    const mrb::Irep &body = *method_body(sh, m);
+    const std::vector<mrb::Insn> &insns = decode_lowered(body);
+    bool useful = false;
+    for (std::size_t i = 0; !useful && i < insns.size(); ++i) {
+      const int p = row_param_send(insns, body, i);
+      useful = p >= 0 && static_cast<std::size_t>(p) < c.row_syms.size() && sh.defined.count(c.row_syms[p]) != 0;
+    }
+    if (!useful || sh.rows.insns + insns.size() > kRowBudget) return "";
+    sh.rows.insns += insns.size();
+    sh.rows.entries.push_back(RowEntry{m, c.row_syms});
+  }
+  return "(eval (call void &\"mrb_m" + std::to_string(m) + "_t" + std::to_string(kRowEntryBase + e) + "\" " + args + "))";
 }
 
 // The entry of method m (spec_body's count of parameters, that of tys) for the facts t of a call at pc of the function being

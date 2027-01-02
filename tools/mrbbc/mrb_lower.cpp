@@ -404,11 +404,22 @@ struct RowTable {
   std::vector<int> arm_of;                 // an index's row in arms, -1 for an index with none
   std::vector<std::vector<RowElem>> arms;  // the distinct rows
 };
+// ROW_ENTRY: a method a row's arm calls, lowered again with its row's Symbol arguments predicted (mrb_m<n>_t<kRowEntryBase + e>)
+struct RowEntry {
+  int m = 0;
+  std::vector<std::string> syms;  // a parameter's predicted Symbol, "" for one with none
+};
 struct RowState {
   const mrb::Irep *root = nullptr;
   bool made = false;
   std::map<std::string, RowTable> tables;
+  std::vector<RowEntry> entries;
+  std::size_t insns = 0;                                // the instructions of the entries made so far
+  const mrb::Irep *seed_irep = nullptr;                 // the body being lowered as an entry, and its predicted arguments
+  std::vector<std::string> seed;
 };
+constexpr int kRowEntryBase = 1000;
+constexpr std::size_t kRowBudget = 20000;   // the instructions of all the entries
 constexpr std::size_t kRowIndexMax = 1024;  // the elements of a table
 constexpr std::size_t kRowArmMax = 256;     // its distinct rows
 constexpr std::size_t kRowLenMax = 8;       // a row's elements
@@ -1256,6 +1267,8 @@ struct Ctx {
   // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
   std::string spec_name;
   std::vector<int> spec_tys;
+  std::string row_name;                // ROW_ENTRY: the method a row's arm is calling, and its predicted arguments
+  std::vector<std::string> row_syms;
   // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
   // the parameter types
   std::size_t typed_pc = SIZE_MAX;
@@ -8832,7 +8845,17 @@ void pblk_lower_entries(Shared &sh) {
 // The entries of methods specialized by argument types that call sites asked for (spec_call), each its body lowered again as
 // mrb_m<n>_t<k> with its parameters' facts seeded (type_facts); an entry's own calls may ask for more.
 void spec_lower_entries(Shared &sh) {
-  for (std::size_t i = 0; i < sh.spec.pending.size(); ++i) {
+  for (std::size_t i = 0, e = 0; i < sh.spec.pending.size() || e < sh.rows.entries.size();) {
+    if (i >= sh.spec.pending.size()) {
+      // (a row's entry: the body again, its sends of a predicted parameter guarded; no type facts)
+      const RowEntry entry = sh.rows.entries[e];
+      sh.rows.seed = entry.syms;
+      sh.rows.seed_irep = method_body(sh, entry.m);
+      lower_irep(sh, *method_body(sh, entry.m), "mrb_m" + std::to_string(entry.m) + "_t" + std::to_string(kRowEntryBase + e), Kind::Method);
+      sh.rows.seed_irep = nullptr;
+      ++e;
+      continue;
+    }
     const auto [m, k] = sh.spec.pending[i];
     const std::vector<int> t = sh.spec.variants[m][static_cast<std::size_t>(k)];
     sh.spec.seed.clear();
@@ -8842,6 +8865,7 @@ void spec_lower_entries(Shared &sh) {
     sh.spec.seed_irep = method_body(sh, m);
     lower_irep(sh, *method_body(sh, m), "mrb_m" + std::to_string(m) + "_t" + std::to_string(k), Kind::Method);
     sh.spec.seed_irep = nullptr;
+    ++i;
   }
 }
 
