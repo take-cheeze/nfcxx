@@ -366,6 +366,21 @@ static void test_roots() {
     CHECK(r.ok() && N.stats.feedback_generic >= 1, "native call site gives up: feedback_generic=%llu",
           static_cast<unsigned long long>(N.stats.feedback_generic));
   }
+  // Tier -1 profiling: per-instruction counts, sized to the code, hot loop body above the entry
+  {
+    State A;
+    A.profile_counts = true;
+    r = A.exec("def run():\n    s = 0\n    for i in range(10):\n        s += i\n    return s\nprint(run())\n", "<profile>");
+    CHECK(r.ok(), "profile program: %s", err_of(r).c_str());
+    auto counts = A.instruction_counts(A.get_global("run"));
+    std::uint64_t mx = 0;
+    for (std::uint64_t v : counts) mx = std::max(mx, v);
+    CHECK(!counts.empty() && counts[0] == 1 && mx >= 10, "profile counts sized and hot: max=%llu",
+          static_cast<unsigned long long>(mx));
+    State B;
+    r = B.exec("print(1)\n", "<profile-off>");
+    CHECK(r.ok() && B.instruction_counts(Value()).empty(), "non-Func gives empty counts");
+  }
   // attribute feedback: a cacheable str method profiles before quickening; a property-only site gives up
   {
     State A;

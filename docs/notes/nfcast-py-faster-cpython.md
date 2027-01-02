@@ -201,6 +201,7 @@ eligible for anything longer than a single call.
 - [x] First precompiled-tier seed: compile-time inlining of pure leaf functions (no calls, yields,
 cells or try blocks; names rebound at module level or decorated are excluded). `nested-call` went
       from ~5M to ~16M ops/s against PyPy's 532M; the full nfcxx lowering of hot code objects is still open
-- [ ] Tier -1 profiling hook in quickening
+- [x] Tier -1 profiling hook: `State::profile_counts` counts executions per instruction (`Code::counts`),
+      read back with `State::instruction_counts(fn)`; off by default, one flag check per dispatch
 - [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp`, plus `bench.py` running the same
       bodies under CPython/PyPy when present (not in `run.sh`, so CI timing cannot flake)

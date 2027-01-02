@@ -2121,6 +2121,10 @@ St VM::run() {
     {
       Code* code = f->code;
       Instr in = code->code[f->pc++];
+      if (I->S->profile_counts) {
+        if (code->counts.size() < code->code.size()) code->counts.assign(code->code.size(), 0);
+        code->counts[f->pc - 1]++;
+      }
       switch (in.op) {
         case NOP:
           break;
@@ -3573,6 +3577,13 @@ Result State::eval(std::string_view src, std::string_view filename) {
   Code* c = I->compile(src, filename, M_EVAL, err, line);
   if (!c) return syntax_error(err, line, filename);
   return I->run_code(c);
+}
+
+std::vector<std::uint64_t> State::instruction_counts(Value fn) {
+  if (!is_kind(fn, K_FUNC)) return {};
+  Code* c = static_cast<Func*>(fn.o)->code;
+  if (c->counts.size() < c->code.size()) c->counts.assign(c->code.size(), 0);
+  return c->counts;
 }
 
 Result State::call(Value fn, const std::vector<Value>& args) {

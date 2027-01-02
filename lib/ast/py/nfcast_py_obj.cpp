@@ -463,7 +463,8 @@ std::size_t StateImpl::obj_size(Obj* o) {
     }
     case K_CODE: {
       Code* c = static_cast<Code*>(o);
-      return sizeof(Code) + cap_bytes(c->code) + cap_bytes(c->lines) + cap_bytes(c->consts) + cap_bytes(c->names) +
+      return sizeof(Code) + cap_bytes(c->code) + cap_bytes(c->lines) + cap_bytes(c->consts) + cap_bytes(c->counts) +
+             cap_bytes(c->names) +
              cap_bytes(c->varnames) + cap_bytes(c->cellvars) + cap_bytes(c->freevars) + cap_bytes(c->cell2arg) + cap_bytes(c->excs);
     }
     case K_CELL: return sizeof(Cell);

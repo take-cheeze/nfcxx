@@ -161,6 +161,9 @@ struct Code : Obj {
   int argcount = 0, kwonlycount = 0;
   std::uint32_t flags = 0;
   int stacksize = 0;
+  // Tier -1: per-instruction execution counts, empty unless State::profile_counts is on (then sized on
+  // first counted execution). Plain counters, not roots: the collector neither marks nor clears them.
+  std::vector<std::uint64_t> counts;
   Str* name = nullptr;
   Str* qualname = nullptr;
   Str* filename = nullptr;

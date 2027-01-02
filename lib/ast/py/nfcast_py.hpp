@@ -157,6 +157,9 @@ struct State {
   Result eval(std::string_view src, std::string_view filename = "<string>");
   // Calls a callable.
   Result call(Value fn, const std::vector<Value>& args);
+  // Tier -1: execution counts per instruction of a Func's code (empty when fn is not a Func). The vector
+  // is sized to the code even when profile_counts was off, so hot and cold instructions compare directly.
+  std::vector<std::uint64_t> instruction_counts(Value fn);
   // Compiles a block of statements to a bytecode image: the same bytes on every target, loadable by any State of this
   // version. Empty, with ERROR (when given) set to the SyntaxError, when SRC does not compile.
   std::vector<std::uint8_t> compile_to_bytes(std::string_view src, std::string_view filename = "<string>", Result* error = nullptr);
@@ -238,6 +241,9 @@ struct State {
   int feedback_warm = 2;
   int reprofile_max = 2;
   bool gc_stress = false;                      // collect at every safe point
+  // Tier -1: count executions per instruction (Code::counts), read back with instruction_counts().
+  // Off by default: the dispatch loop checks the flag once per instruction.
+  bool profile_counts = false;
   // Heap limit in bytes (0: none). The heap is estimated (objects and their payloads); past the limit after a collection,
   // the running Python gets a MemoryError, and so does an operation asking for more than is left (a repetition, a join...).
   std::size_t heap_limit = 0;
