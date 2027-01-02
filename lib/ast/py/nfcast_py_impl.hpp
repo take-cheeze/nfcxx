@@ -369,7 +369,8 @@ enum CmpOp : std::uint8_t { C_LT, C_LE, C_EQ, C_NE, C_GT, C_GE, C_IN, C_NOTIN, C
 // CALL, and FOR_ITER inlined over a range or a list.
 enum Quick : std::uint8_t { Q_NONE = 0, Q_INT, Q_FLOAT, Q_GENERIC, Q_GLOBAL, Q_ATTR, Q_CALL, Q_ITER_LIST, Q_ITER_RANGE,
                              Q_PROFILE, Q_CALL_BOUND, Q_SUBSCR_SEQ, Q_CALL_KW, Q_ATTR_GENERIC, Q_CALL_EX, Q_STR,
-                             Q_STORE_INST, Q_REPEAT };  // sequence * int (str/list/tuple repetition)
+                             Q_STORE_INST, Q_REPEAT, Q_NATIVE, Q_BOUND_NATIVE };  // Q_REPEAT: sequence * int;
+                             // Q_NATIVE: a cached Native/Host; Q_BOUND_NATIVE: a cached Native behind a K_BOUND
 
 // ---- the state --------------------------------------------------------------------------------------------------------
 struct NamedType {

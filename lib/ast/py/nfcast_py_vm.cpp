@@ -1332,6 +1332,7 @@ struct VM {
         a2.reserve(n + 1);
         a2.push_back(b->self);
         a2.insert(a2.end(), args, args + n);
+        if (nkw == 0) return call(b->fn, a2.data(), n + 1, nullptr, nullptr, 0, rk, aux);
         std::vector<Value> kn(kwn, kwn + nkw), kv(kwv, kwv + nkw);
         return call(b->fn, a2.data(), n + 1, kn.data(), kv.data(), nkw, rk, aux);
       }
@@ -1410,6 +1411,20 @@ struct VM {
         return ST_ERR;
       }
       return deliver(rk, aux, self);
+    }
+    if (rk == R_NORMAL && nkw == 0 && is_kind(init, K_FUNC) && call_eligible(static_cast<Func*>(init.o), n + 1)) {
+      // __init__ fast path: enter the frame directly, as the CALL fast paths do, instead of building
+      // argument vectors and re-entering through call().
+      Func* fu = static_cast<Func*>(init.o);
+      Frame* nf = new_frame(fu->code, fu, fu->globals);
+      nf->r[0] = self;
+      for (int k = 0; k < n; k++) nf->r[static_cast<std::size_t>(1 + k)] = args[k];
+      for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+        if (fu->code->cell2arg[k] >= 0) {
+          nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+          nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+        }
+      return enter(nf, R_INIT, self);
     }
     std::vector<Value> a2;
     a2.push_back(self);
@@ -2916,6 +2931,43 @@ St VM::run() {
           if (!I->fin_gens.empty())
             for (int k = 1; k <= n; k++) drop(f->r[base + k]);
           Instr& q = code->code[f->pc - 1];
+          // Native/Host fast path: the same callee object, invoked directly from the frame stack.
+          if (q.aux == Q_NATIVE && q.cache_ok && fn.t == T_OBJ && fn.o == q.cached.o) {
+            CallArgs ca;
+            ca.pos = f->r.data() + base + 1;
+            ca.npos = n;
+            ca.kwnames = nullptr;
+            ca.kwvals = nullptr;
+            ca.nkw = 0;
+            I->native_depth++;
+            NRes r = fn.o->kind == K_NATIVE
+                         ? static_cast<Native*>(fn.o)->fn(*I->S, ca, static_cast<Native*>(fn.o)->data)
+                         : static_cast<Host*>(fn.o)->cls->call(*I->S, fn, ca);
+            I->native_depth--;
+            CHECK(native_result(r, R_NORMAL, Value()));
+            break;
+          }
+          // Bound-native fast path: the same Native behind a K_BOUND on the same self (e.g. str.upper),
+          // with the receiver prepended onto a small stack buffer.
+          if (q.aux == Q_BOUND_NATIVE && q.cache_ok && is_kind(fn, K_BOUND) &&
+              static_cast<Bound*>(fn.o)->fn.o == q.cached.o && static_cast<Bound*>(fn.o)->self.t == T_OBJ &&
+              static_cast<Bound*>(fn.o)->self.o == q.cache_key && n <= 8) {
+            Value buf[9];
+            buf[0] = static_cast<Bound*>(fn.o)->self;
+            for (int k = 0; k < n; k++) buf[1 + k] = f->r[static_cast<std::size_t>(base + 1 + k)];
+            Native* nat = static_cast<Native*>(q.cached.o);
+            CallArgs ca;
+            ca.pos = buf;
+            ca.npos = n + 1;
+            ca.kwnames = nullptr;
+            ca.kwvals = nullptr;
+            ca.nkw = 0;
+            I->native_depth++;
+            NRes r = nat->fn(*I->S, ca, nat->data);
+            I->native_depth--;
+            CHECK(native_result(r, R_NORMAL, Value()));
+            break;
+          }
           // Fast path: the same Func, exact arity, no defaults or *args/**kwargs/keyword-only. A Func's binding
           // shape is fixed at MAKE_FUNCTION, so a cache taken once stays sound; the generic call below re-checks
           // everything the first time.
@@ -2955,11 +3007,20 @@ St VM::run() {
             if (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) kind = 0;
             else if (is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC) &&
                      call_eligible(static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o), n + 1)) kind = 1;
+            else if (is_kind(fn, K_NATIVE) || is_kind(fn, K_HOST)) kind = 2;
+            else if (is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_NATIVE) &&
+                     static_cast<Bound*>(fn.o)->self.t == T_OBJ) kind = 3;
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (call_profile(q, kind, q.aux == Q_CALL || q.aux == Q_CALL_BOUND)) {
+            if (call_profile(q, kind, q.aux == Q_CALL || q.aux == Q_CALL_BOUND || q.aux == Q_NATIVE || q.aux == Q_BOUND_NATIVE)) {
               if (was_profile) I->S->stats.quickened++;
               if (kind == 0) { q.aux = Q_CALL; q.cached = fn; }
-              else { q.aux = Q_CALL_BOUND; q.cached = static_cast<Bound*>(fn.o)->fn; }
+              else if (kind == 1) { q.aux = Q_CALL_BOUND; q.cached = static_cast<Bound*>(fn.o)->fn; }
+              else if (kind == 2) { q.aux = Q_NATIVE; q.cached = fn; }
+              else if (kind == 3) {
+                q.aux = Q_BOUND_NATIVE;
+                q.cached = static_cast<Bound*>(fn.o)->fn;
+                q.cache_key = static_cast<Bound*>(fn.o)->self.o;
+              }
               q.cache_ok = true;
             }
           }

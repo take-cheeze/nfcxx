@@ -194,14 +194,16 @@ eligible for anything longer than a single call.
 - [x] Adaptive specializing interpreter: quickening, feedback, inline caches
 - [x] Small ints as tagged immediates; exception tables; heap frames
 - [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
-- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`, so a hot load does not allocate a `Bound` per hit. Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
+- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`. `CALL` now has profiled fast paths for plain Native/Host callees and for Native behind a `K_BOUND` (no vector building); `__init__` enters an eligible Func directly. Still generic: type constructors beyond that, `yield from` (already resumes generators directly), and method inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
 - [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string `%`, mixed types, `STORE_GLOBAL`
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
-- [x] First precompiled-tier seed: compile-time inlining of pure leaf functions (no calls, yields,
-cells or try blocks; names rebound at module level or decorated are excluded). `nested-call` went
-      from ~5M to ~16M ops/s against PyPy's 532M; the full nfcxx lowering of hot code objects is still open
+- [x] Precompiled-tier seed, two parts: (1) compile-time inlining of pure leaf functions (no calls,
+      yields, cells or try blocks; names rebound at module level or decorated are excluded) — `nested-call`
+      went from ~5M to ~16M ops/s; (2) a build-time compiler, `tools/nfcast-py-compile`, writing checksummed
+      bytecode images for `State::exec_bytes`, so runtimes need not ship the parser/compiler. The full nfcxx
+      lowering of hot code objects to native C++ is still open
 - [x] Tier -1 profiling hook: `State::profile_counts` counts executions per instruction (`Code::counts`),
       read back with `State::instruction_counts(fn)`; off by default, one flag check per dispatch
 - [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp`, plus `bench.py` running the same
