@@ -178,6 +178,8 @@ module Bc2cppBackend
     lower_args << '--no-int-iter-drop' if ENV['BC2CPP_MRBBC_NO_INT_ITER_DROP'] == '1'
     # BC2CPP_MRBBC_NO_ARRAY_NEW=1: the lowerer's --no-array-new (no kind for what Array.new gives)
     lower_args << '--no-array-new' if ENV['BC2CPP_MRBBC_NO_ARRAY_NEW'] == '1'
+    # BC2CPP_MRBBC_NO_INIT_FREE_BLOCKS=1: the lowerer's --no-init-free-blocks (a block or warn in initialize hands self on)
+    lower_args << '--no-init-free-blocks' if ENV['BC2CPP_MRBBC_NO_INIT_FREE_BLOCKS'] == '1'
     # BC2CPP_MRBBC_NO_FE_LAST_WRITE=1: the lowerer's --no-fe-last-write (fast code logs an undo entry for every write)
     lower_args << '--no-fe-last-write' if ENV['BC2CPP_MRBBC_NO_FE_LAST_WRITE'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))

@@ -2422,6 +2422,10 @@ new_elem|1 1,1|0 0,0|--no-array-new||y = Array.new(2, 1)\n@x = y[0]
 new_own|0 0,0|0 0,0|--no-array-new|class Array; def self.new(*a) = 1; end|@x = Array.new(2, 1)
 new_const|0 0,0|0 0,0|--no-array-new|module M; class Array; end; end|@x = Array.new(2, 1)
 new_break|0 0,0|0 0,0|--no-array-new||@x = Array.new(2) { break 1 }
+free_block|0 1,0|0 1,1|--no-init-free-blocks||s.take { |k| k }\n@x = 1
+reads_block|0 1,1|0 1,1|--no-init-free-blocks||s.take { |k| @x }\n@x = 1
+warn|0 1,0|0 1,1|--no-init-free-blocks||warn "w" if v == 3\n@x = 1
+warn_own|0 1,1|0 1,1|--no-init-free-blocks|class B; def warn(*a) = 1; end|warn "w" if v == 3\n@x = 1
 struct_const|0 1,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = a + K[0]\nend|@x = S.new(3).a
 struct_self|0 0,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = [K[0], self]\nend|@x = S.new(3).a
 TABLE

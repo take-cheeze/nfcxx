@@ -580,6 +580,27 @@ struct InitWalk {
       default: return loadi_value(in, v);
     }
   }
+  // INIT_FREE_BLOCKS: whether a block never sees self: no instance variable, no call on self, no self as a value, no closure
+  // and no return of its method. Whoever is given it, and whenever it runs, the object is not handed on through it.
+  static bool block_self_free(const mrb::Irep &blk) {
+    if (!blk.catches.empty() || !blk.reps.empty()) return false;
+    for (const mrb::Insn &in : decode_lowered(blk)) {
+      if (in.op == mrb::OP_RETURN || in.op == mrb::OP_BREAK) {
+        if (in.args.at(0) == 0) return false;
+      } else if ((in.op == mrb::OP_GETIDX0 || in.op == mrb::OP_GETUPVAR) && in.args.at(1) == 0) {
+        return false;  // (register 0 is self)
+      } else if (!plain_op(in) && in.op != mrb::OP_GETUPVAR && in.op != mrb::OP_SETUPVAR && in.op != mrb::OP_ENTER &&
+                 !is_jump_op(in.op) && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETTRUE && in.op != mrb::OP_RETFALSE) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // INIT_FREE_BLOCKS: a self call of Kernel's that is given no self and calls nothing on the caller
+  bool self_free_call(const std::string &name) const {
+    return g_init_free_blocks && (name == "warn" || name == "puts" || name == "print" || name == "p") && core_alone(sh, name) &&
+           sh.defined.count("method_missing") == 0 && sh.native_names.count("method_missing") == 0;
+  }
   // Whether a body with optional parameters starts with their jump table: a JMP for each, and one more past the last default
   static bool opt_table(const mrb::Irep &body, const Params &p) {
     const std::vector<mrb::Insn> &insns = decode_lowered(body);
@@ -784,6 +805,8 @@ struct InitWalk {
             s.sure = std::move(done.sure);
             if (done.esc) escape("in the method it calls");
           }
+        } else if (callee == nullptr && n != 15 && k != 15 && self_free_call(name)) {
+          // (INIT_FREE_BLOCKS: Kernel's own, which the arguments' to_s alone calls back)
         } else {
           escape("a call on self");
         }
@@ -808,6 +831,8 @@ struct InitWalk {
           for (const mrb::Insn &r : decode_lowered(blk)) {
             if (r.op == mrb::OP_GETIV && s.set.count(sym_at(blk, r.args.at(1), r.pc)) == 0) bad[&blk].insert(r.pc);
           }
+        } else if (g_init_free_blocks && block_self_free(blk)) {
+          // (INIT_FREE_BLOCKS: nothing to hand on, whatever the send does with the block)
         } else {
           blocks_out.insert(&blk);
           escape("a block");

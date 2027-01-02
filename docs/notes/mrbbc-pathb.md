@@ -1816,6 +1816,12 @@ argument; nil with a size alone; unknown with a block (the block's values are lo
 to copy. A block that `break`s gives the send another value, so such a call has no kind. `--no-array-new` turns it off.
 DOOM's Renderer has 28 of 47 variables with a kind (13 before), and with `INIT_FREE_BLOCKS` 8 of them may be nil (28 before).
 
+`INIT_FREE_BLOCKS` (`INIT_HELPERS`): a block of `initialize` with no instance variable, no call on self, no self as a value,
+no closure and no `return` can hand nothing of the object on, whoever is given it; and `warn`, `puts`, `print` and `p` as
+self calls are Kernel's where the program has no method of the name and no `method_missing`. Neither ends the walk. An
+`Array.new(n) { }` block runs before the call returns, as a builtin's block on a literal does. `--no-init-free-blocks` turns
+it off.
+
 A method of a followed Struct class may read a constant (`flags & FLAGS[:SOLID]`) and index what it reads: the instruction
 names self as its scope, and hands it nowhere. DOOM's Linedef, Sidedef and Seg are still lost (their Arrays are read with
 `node & ~SUBSECTOR_FLAG`, which may be false or an Integer to the flow), so no member of theirs has a kind yet.

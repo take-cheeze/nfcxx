@@ -260,6 +260,8 @@ struct LowerOptions {
   bool no_int_iter_drop = false;
   // ARRAY_NEW off (--no-array-new): what Array.new gives has no kind in type flow
   bool no_array_new = false;
+  // INIT_FREE_BLOCKS off (--no-init-free-blocks): any block or self call of Kernel's in initialize hands self on
+  bool no_init_free_blocks = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while
