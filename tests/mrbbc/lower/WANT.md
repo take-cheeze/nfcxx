@@ -200,3 +200,6 @@ flonum is CRuby's run: the pinned mruby prints 15 digits and answers 0.0 and -0.
 CORE_REDEF_LOWER: chr_local_own, float_across_calls, flow_append_own, own_sum_own, reopen_ary_index_call and the
 core_redef_ops, core_redef_each, core_redef_enum and core_redef_enum_self programs are CRuby's runs. They redefine an operator or a collection's
 each, and CRuby runs the program's method where the pinned mruby's operator instructions and builtins run their own.
+- `core_results.want`: the pinned mruby differs on Bignum `~` and on a large Float's `floor`; the output matches CRuby but for
+  `frozen?` of a Bignum (false here).
+- `core_results_math.want`: the pinned mruby has no Math.

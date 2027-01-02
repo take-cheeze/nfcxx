@@ -770,8 +770,23 @@ std::string attr_site_learn_ir(Ctx &c, const std::string &args) {
          " (const long 1))) (store long " + np + " " + less + ")))";
 }
 
+int core_result_mask(const Shared &sh, const std::string &name, long argc);
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // CORE_RESULTS_CHECK (--check-core-results, a test build): the result of a send with a line in
+  // mrbbc_core_results.inc is asserted after it (a runtime built -DMRBBC_CHECK_RESULTS; without, the calls do nothing)
+  if (g_check_core_results && c.checked_pc != in.pc && !has_blk && k == 0 && n != 15 && core_result_mask(sh, name, n) != 0) {
+    const std::size_t was = std::exchange(c.checked_pc, in.pc);
+    const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
+    const std::string cls = c.fresh(), arg = c.fresh();
+    c.line("(let " + cls + " int (call int &\"mrbbc_check_class\" " + c.reg(self_send ? 0 : a) + "))");
+    c.line("(let " + arg + " int (call int &\"mrbbc_check_class\" " + c.reg(n == 0 ? 0 : a + 1) + "))");
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx, closed_blk);
+    c.line("(eval (call void &\"mrbbc_check_result\" " + c.reg(a) + " " + cls + " " + arg + " " + sym_cstr(sh, name) +
+           " (const int " + num(n) + ") (const int " + num(core_result_mask(sh, name, n)) + ")))");
+    c.checked_pc = was;
+    return;
+  }
   // ATTR_SITE: this send's code ends at a label the slot's read jumps to (written where the code has the lookup, below)
   if (c.attr_insn != &in && attr_site_wanted(sh, name, n, k, has_blk, mode)) {
     const mrb::Insn *const was_insn = std::exchange(c.attr_insn, &in);

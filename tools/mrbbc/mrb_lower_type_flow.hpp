@@ -233,22 +233,90 @@ int flow_result(const Shared &sh, int recv, const std::string &name, long argc) 
   return any ? k : static_cast<int>(kTyNone);
 }
 
-// CORE_RESULTS (docs/notes/mrbbc-pathb.md, "Type flow"): the kind a send gives whatever its receiver is, when only core has a
+// CORE_RESULTS (docs/notes/mrbbc-pathb.md, "Type flow"): the kind a builtin's send gives, by the lines of
+// tests/mrbbc/runtime/mrbbc_core_results.inc. A line of ANY receiver holds whatever the receiver is, when only core has a
 // method of the name: the program defines none (a method, an accessor, a Struct member, an alias) and no native of the
-// program's spells it. `!` and `!=` give true or false, to_f a Float and to_i an Integer (String, Integer, Float and nil),
-// sin, cos and atan2 (Math's) a Float. A receiver that may have readers made at run time, which may have any name, is not one;
-// the caller keeps method_missing out (flow_mm_reach).
+// program's spells it. A line of a core class holds for a receiver the flow proves of that class itself, when no method of
+// the program answers the name there (core_class_name). A receiver that may have readers made at run time, which may have
+// any name, is not one; the caller keeps method_missing out (flow_mm_reach).
+enum CoreRecv { kCoreANY, kCoreINTEGER, kCoreFLOAT, kCoreSTRING, kCoreARRAY, kCoreHASH };
+enum CoreArg { kCoreNOARG, kCoreANYARG, kCoreINTARG, kCoreFLTARG };
+struct CoreResult {
+  CoreRecv recv;
+  const char *name;
+  long argc;
+  CoreArg arg;
+  int kind;
+};
+constexpr int kCoreKindINT = kTyInt, kCoreKindFLT = kTyFlt, kCoreKindBOOL = kTyBool, kCoreKindSTR = kTyStr, kCoreKindARR = kTyArr;
+const CoreResult kCoreResults[] = {
+#define CORE_RESULT(recv, name, argc, arg, result) {kCore##recv, name, argc, kCore##arg, kCoreKind##result},
+#include "../../tests/mrbbc/runtime/mrbbc_core_results.inc"
+#undef CORE_RESULT
+};
+
 bool core_alone(const Shared &sh, const std::string &name) {
   return sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && sh.methods_named.count(name) == 0;
 }
-int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc) {
+// Whether the builtin of a core class is what a value of the class itself runs for name (arrs_core_name for any of them)
+bool core_class_name(const Shared &sh, const std::string &name, CoreRecv recv) {
+  static const char *const classes[] = {nullptr, "Integer", "Float", "String", "Array", "Hash"};
+  if (sh.top.count(name) != 0) return false;
+  const bool native = sh.native_names.count(name) != 0;
+  if (!native && sh.defined.count(name) == 0 && sh.methods_named.count(name) == 0) return true;
+  if (native && (!g_no_core_natives || g_no_sym_names)) return false;
+  return core_program_free(sh, name, native, true, classes[recv], false, false, true);
+}
+// The line's receiver of a kind: kCoreANY for one of no class a line names (an unknown one, nil or it, a program's object)
+CoreRecv core_recv_of(int recv) {
+  if (recv == kTyInt || recv == kTySmall) return kCoreINTEGER;
+  if (recv == kTyFlt) return kCoreFLOAT;
+  if (recv == kTyStr) return kCoreSTRING;
+  if (recv == kTyArr) return kCoreARRAY;
+  if (recv == kTyHsh) return kCoreHASH;
+  if (arrs_class(recv) >= 0 && !ty_has_nil(recv)) return arrs_is_hash(recv) ? kCoreHASH : kCoreARRAY;
+  return kCoreANY;
+}
+// arg: the kind of the first argument's register (read only when argc is 1 or more)
+int flow_core_result(const Shared &sh, int recv, const std::string &name, long argc, int arg) {
   if (!g_flow_core_results) return kTyNone;
-  static const std::map<std::string, std::pair<long, int>> kinds = {
-      {"!", {0, kTyBool}}, {"!=", {1, kTyBool}}, {"to_f", {0, kTyFlt}}, {"to_i", {0, kTyInt}},
-      {"sin", {1, kTyFlt}}, {"cos", {1, kTyFlt}}, {"atan2", {2, kTyFlt}}};
-  const auto at = kinds.find(name);
-  if (at == kinds.end() || at->second.first != argc || !core_alone(sh, name) || (argc == 0 && flow_dyn_reach(recv))) return kTyNone;
-  return recv == kTyBot ? static_cast<int>(kTyBot) : at->second.second;
+  static const std::multimap<std::string, const CoreResult *> lines = [] {
+    std::multimap<std::string, const CoreResult *> m;
+    for (const CoreResult &r : kCoreResults) m.emplace(r.name, &r);
+    return m;
+  }();
+  const auto [from, to] = lines.equal_range(name);
+  for (auto it = from; it != to; ++it) {
+    const CoreResult &r = *it->second;
+    if (r.argc != argc) continue;
+    if (r.recv == kCoreANY) {
+      if (!core_alone(sh, name) || (argc == 0 && flow_dyn_reach(recv))) continue;
+      return recv == kTyBot ? static_cast<int>(kTyBot) : r.kind;
+    }
+    // (a receiver or an argument not known yet: neither is what the result is)
+    if (recv != kTyBot && core_recv_of(recv) != r.recv) continue;
+    const bool arg_bot = (r.arg == kCoreINTARG || r.arg == kCoreFLTARG) && arg == kTyBot;
+    if (r.arg == kCoreINTARG && !arg_bot && arg != kTyInt && arg != kTySmall) continue;
+    if (r.arg == kCoreFLTARG && !arg_bot && arg != kTyFlt) continue;
+    if (!core_class_name(sh, name, r.recv)) continue;
+    return recv == kTyBot || arg_bot ? static_cast<int>(kTyBot) : r.kind;
+  }
+  return kTyNone;
+}
+
+// CORE_RESULTS_CHECK: which of the lines of name and argc hold at a send (mrbbc_check_result's mask; 0: no check)
+int core_result_mask(const Shared &sh, const std::string &name, long argc) {
+  int mask = 0;
+  for (const CoreResult &r : kCoreResults) {
+    if (r.argc != argc || name != r.name) continue;
+    if (r.recv == kCoreANY ? core_alone(sh, name) : core_class_name(sh, name, r.recv))
+      mask |= r.recv == kCoreANY ? 1 : 1 << r.recv;
+  }
+  // (an object of the program may answer the name by method_missing or by a reader made at run time)
+  if (mask != 0 && (sh.defined.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0 ||
+                    (argc == 0 && !g_flow.dyn_classes.empty())))
+    mask |= 64;
+  return mask;
 }
 
 // UNPACK1_KINDS (docs/notes/mrbbc-pathb.md, "Type flow"): what `x.unpack1(format)` of a literal format of one number
