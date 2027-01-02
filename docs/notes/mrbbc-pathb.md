@@ -1823,8 +1823,9 @@ self calls are Kernel's where the program has no method of the name and no `meth
 it off.
 
 A method of a followed Struct class may read a constant (`flags & FLAGS[:SOLID]`) and index what it reads: the instruction
-names self as its scope, and hands it nowhere. DOOM's Linedef, Sidedef and Seg are still lost (their Arrays are read with
-`node & ~SUBSECTOR_FLAG`, which may be false or an Integer to the flow), so no member of theirs has a kind yet.
+names self as its scope, and hands it nowhere. No member of DOOM's map structs has a kind yet: a struct read from
+`@subsectors[node_idx & ~SUBSECTOR_FLAG]` is not followed (the index may be false or an Integer to the flow), a Sector's
+Array is lost at a `<<` of a value of no known kind, and a Linedef's at a `yield`.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
