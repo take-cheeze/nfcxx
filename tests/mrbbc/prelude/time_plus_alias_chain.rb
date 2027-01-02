@@ -1,5 +1,4 @@
 # Time#+ kept under another name and called by a proxy's own + (Active Support's TimeWithZone)
-# allow-core-redef
 class Dur
   attr_reader :v
   def initialize(v) = @v = v

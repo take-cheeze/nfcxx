@@ -1,5 +1,4 @@
 # A program that defines the names the prelude answers for core values: its own methods run for its own objects, and for the core
-# allow-core-redef
 # values whose class it reopens, and the core values keep CRuby's answers for the rest
 class Track
   attr_reader :log

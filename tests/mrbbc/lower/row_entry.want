@@ -1,0 +1,30 @@
+[0, 2]
+[1, 4]
+[2, 6]
+[3, "boom"]
+[4, "ArgumentError: wrong number of arguments (given 0, expected 1)"]
+[5, "ArgumentError: wrong number of arguments (given 1, expected 2)"]
+[6, 9]
+[7, "NoMethodError"]
+[:one, :two, :two, :one, :one, :one, :one, :one, :one]
+[0, 2]
+[1, 4]
+[2, 6]
+[3, "boom"]
+[4, "ArgumentError: wrong number of arguments (given 0, expected 1)"]
+[5, "ArgumentError: wrong number of arguments (given 1, expected 2)"]
+[6, 9]
+[7, "NoMethodError"]
+[:n_one, :two, :two, :n_one, :n_one, :n_one, :n_one, :n_one, :n_one]
+11
+[:two, :one]
+13
+[:one, :single]
+15
+11
+[:again, :single]
+[:n_one, :two]
+17
+18
+[:single, :single, :single, :again]
+0

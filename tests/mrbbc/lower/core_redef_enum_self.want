@@ -1,0 +1,1 @@
+[[:mine, 0, "base", false, Array, true, false, 1, 1, "base"], [:mine, 0, "bag", false, Bag, false, false, 1, 2, "bag"], [:mine, 0, "base", false, Range, false, true, 2, 3, "base", 4, "base"], [:mine, 0, "base", false, Hash, false, false, 1, [:a, 1], "base"], 2, [5, [5], nil], [7, nil, nil]]

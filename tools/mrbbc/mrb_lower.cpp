@@ -392,6 +392,38 @@ struct SpecState {
   std::size_t insns = 0;                                  // the instructions of the entries made so far
 };
 
+// ROW_DISPATCH (mrb_lower_rows.hpp): a predicted row of a constant table (a method's name and its literal arguments), the
+// tables by constant path, and the program they are predicted from (evaluated at the first site that asks).
+struct RowElem {
+  bool sym = false;
+  long long i = 0;
+  std::string s;
+  bool operator<(const RowElem &o) const { return std::tie(sym, i, s) < std::tie(o.sym, o.i, o.s); }
+};
+struct RowTable {
+  std::vector<int> arm_of;                 // an index's row in arms, -1 for an index with none
+  std::vector<std::vector<RowElem>> arms;  // the distinct rows
+};
+// ROW_ENTRY: a method a row's arm calls, lowered again with its row's Symbol arguments predicted (mrb_m<n>_t<kRowEntryBase + e>)
+struct RowEntry {
+  int m = 0;
+  std::vector<std::string> syms;  // a parameter's predicted Symbol, "" for one with none
+};
+struct RowState {
+  const mrb::Irep *root = nullptr;
+  bool made = false;
+  std::map<std::string, RowTable> tables;
+  std::vector<RowEntry> entries;
+  std::size_t insns = 0;                                // the instructions of the entries made so far
+  const mrb::Irep *seed_irep = nullptr;                 // the body being lowered as an entry, and its predicted arguments
+  std::vector<std::string> seed;
+};
+constexpr int kRowEntryBase = 1000;
+constexpr std::size_t kRowBudget = 20000;   // the instructions of all the entries
+constexpr std::size_t kRowIndexMax = 1024;  // the elements of a table
+constexpr std::size_t kRowArmMax = 256;     // its distinct rows
+constexpr std::size_t kRowLenMax = 8;       // a row's elements
+
 // Every FROM in the text as TO, in one pass: a replace in place moves the rest of the text, the whole program's functions, each time.
 void replace_all(std::string &text, const std::string &from, const std::string &to) {
   std::size_t at = text.find(from);
@@ -533,6 +565,7 @@ struct Shared {
   std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
   PblkState pb;                                  // blocks given to program methods (pblk_prepare)
   SpecState spec;                                // methods specialized by argument types (spec_call)
+  RowState rows;                                 // the predicted rows of constant tables (ROW_DISPATCH)
   std::set<const mrb::Irep *> instance_defs;     // instance methods declared directly in a class body
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
@@ -1140,6 +1173,7 @@ struct Ctx {
   // PACKED_ELEM: the send (its pc) whose receiver the GETIDX before it left as the packed array and the index, when the flag
   // is set: the record's address, and the member's accessor (lower_send's prologue)
   std::size_t elem_pc = SIZE_MAX;
+  std::size_t checked_pc = SIZE_MAX;  // CORE_RESULTS_CHECK: the send whose check lower_send is inside
   std::string elem_flag, elem_rec;
   int elem_m = -1;
   bool packed_tested = false;  // PACKED_DIRECT: this send's code has tried the packed member's bytes already
@@ -1233,6 +1267,8 @@ struct Ctx {
   // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
   std::string spec_name;
   std::vector<int> spec_tys;
+  std::string row_name;                // ROW_ENTRY: the method a row's arm is calling, and its predicted arguments
+  std::vector<std::string> row_syms;
   // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
   // the parameter types
   std::size_t typed_pc = SIZE_MAX;
@@ -1408,6 +1444,7 @@ bool g_shared_dispatch = false;
 // the program names ruby2_keywords (or Hash.ruby2_keywords_hash): a method's rest parameter may end in a flagged Hash, which
 // a splat call passes as its keywords (r2k_program)
 bool g_r2k = false;
+bool g_row_dispatch = true;  // ROW_DISPATCH (--no-row-dispatch)
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
 // the program loads code it does not compile in (a call of require, require_relative, load or autoload): a name it defines
@@ -1439,7 +1476,16 @@ bool g_send_ic_inline = true;
 bool g_iter_range_temp = true;  // ITER_RANGE_TEMP (iter_range_temp)
 bool g_flt_round = true;  // FLT_ROUND (fround_kind)
 bool g_flow_core_results = true;  // CORE_RESULTS (flow_core_result)
+bool g_check_core_results = false;  // CORE_RESULTS_CHECK (--check-core-results)
 bool g_unpack_kinds = true;  // UNPACK_KINDS (flow_unpack_kind)
+bool g_unpack1_kinds = true;  // UNPACK1_KINDS (flow_unpack1_kind)
+bool g_int_iter_drop = true;  // INT_ITER_DROP (flow_int_iter_drops)
+bool g_array_new = true;  // ARRAY_NEW (flow_array_new)
+bool g_init_free_blocks = true;  // INIT_FREE_BLOCKS (InitWalk)
+bool g_flow_map_sites = true;    // MAP_SITES (flow_map_site)
+bool g_flow_iter_params = true;  // ITER_PARAMS (flow_yielded_int)
+bool g_flow_int_ops = true;      // INT_OPS (flow_int_op)
+bool g_flow_nil_arith = true;    // NIL_ARITH (flow_nil_lacks)
 bool g_num_short = true;  // NUM_SHORT (LowerOptions::no_num_short)
 bool g_attr_site = true;  // ATTR_SITE (LowerOptions::no_attr_site)
 bool g_attr_clear = true;  // ATTR_CLEAR (LowerOptions::no_attr_clear)
@@ -3611,6 +3657,8 @@ void thread_jumps(const mrb::Irep &irep, std::vector<mrb::Insn> &insns) {
   }
 }
 
+#include "mrb_lower_redef.hpp"  // CORE_REDEF_LOWER
+
 // The instructions of an irep (mrb::decode_iseq), with `Kernel.name(...)` / `::Kernel.name(...)` of a module function that
 // ignores self (raise, format, puts, Integer, ...) made a self call: a SEND of it whose receiver is the Kernel constant
 // (the nearest write of R[a] is a GETCONST or GETMCNST of :Kernel, no jump landing between it and the call) becomes the
@@ -3703,6 +3751,7 @@ const std::vector<mrb::Insn> &decode_lowered(const mrb::Irep &irep) {
     in.name = mrb::op_name(in.op);
     in.kernel = true;
   }
+  redef_expand(irep, insns);  // CORE_REDEF_LOWER
   if (g_kw_rebuild_elide) elide_kw_rebuild(irep, insns);
   if (g_jump_thread) thread_jumps(irep, insns);
   BodyNotes notes;
@@ -6422,6 +6471,8 @@ void after_collect(Shared &sh) {
   // (an extension's method_missing answers calls as the program's does: google-protobuf's messages)
   if (sh.native_names.count("method_missing") != 0) sh.defined.insert("method_missing");
   own_attr_prepare(sh);
+  // CORE_REDEF_LOWER: with an each of the program's own, Enumerable's names run on it: no rule takes them for the core's
+  if (g_redef.each_mask != 0) sh.defined.insert(redef_enumerable_names().begin(), redef_enumerable_names().end());
 }
 bool dyn_attr_site(const Shared &, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
@@ -6910,6 +6961,7 @@ std::string kw_direct_table(const Shared &sh);
 bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names = nullptr, std::size_t *nreq = nullptr);
 #include "mrb_lower_passes.hpp"
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
+#include "mrb_lower_rows.hpp"
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_struct_flow.hpp"
 #include "mrb_lower_plans.hpp"
@@ -7282,7 +7334,7 @@ bool attr_value_dead(const mrb::Irep *root, const mrb::Irep &irep, const std::ve
 }
 
 // The method bodies --prune-uncalled leaves out (PRUNE_UNCALLED), or none, with the reason on stderr, when that is unsound.
-// CORE_REDEF (LowerOptions::allow_core_redef; --allow-core-redef lowers such a program): the closed world refuses a program
+// CORE_REDEF (LowerOptions::refuse_core_redef, --refuse-core-redef): the build refuses a program
 // that defines again a method the core already has. The redefinitions seen, as "Class#name":
 //   - a `def` (or a define_method of a literal name, static_dm_body) directly in the body of a reopened core class or module, of a
 //     name that class answers in CRuby: the classes of mrbbc_core_shapes.inc (their public methods and initialize, the inherited
@@ -7336,6 +7388,9 @@ bool core_redef_name(const std::string &scope, const std::string &name) {
   if (scope == "Object" || scope == "Kernel" || scope == "BasicObject") return mruby_object_method_name(name);
   const std::set<std::string> *names = core_redef_names(scope);
   return names != nullptr && names->count(name) != 0;
+}
+bool redef_core_scope(const std::string &scope) {
+  return scope == "Object" || scope == "Kernel" || scope == "BasicObject" || core_redef_names(scope) != nullptr;
 }
 // the file of a body by the DBG table ("" without one)
 std::string body_file(const Shared &sh, const mrb::Irep &irep) {
@@ -7392,6 +7447,10 @@ std::vector<std::string> core_redefinitions(const Shared &sh) {
   }
   return found;
 }
+// A redefinition the runtime would not honor (the scan's unsupported) is refused, never lowered to something else.
+void redef_unsupported_refuse() {
+  if (!g_redef.unsupported.empty()) throw Refused("refused: " + g_redef.unsupported);
+}
 void core_redef_refuse(const Shared &sh) {
   const std::vector<std::string> found = core_redefinitions(sh);
   if (found.empty()) return;
@@ -7400,7 +7459,7 @@ void core_redef_refuse(const Shared &sh) {
   if (found.size() > 8) list += " and " + std::to_string(found.size() - 8) + " more";
   throw Refused("refused: the closed world refuses the redefinition of a core method: " + list +
                 " (the core already has " + (found.size() == 1 ? "it" : "them") +
-                "; --allow-core-redef lowers the program)");
+                "; --refuse-core-redef refuses it)");
 }
 
 std::set<const mrb::Irep *> prune_uncalled_bodies(const mrb::Module &module, const LowerOptions &options) {
@@ -7654,6 +7713,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_struct_flow = options.struct_flow;
+  g_row_dispatch = options.row_dispatch;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -7693,7 +7753,16 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
+  g_check_core_results = options.check_core_results;
   g_unpack_kinds = !options.no_unpack_kinds;
+  g_unpack1_kinds = !options.no_unpack1_kinds;
+  g_int_iter_drop = !options.no_int_iter_drop;
+  g_array_new = !options.no_array_new;
+  g_init_free_blocks = !options.no_init_free_blocks;
+  g_flow_map_sites = !options.no_flow_map_sites;
+  g_flow_iter_params = !options.no_flow_iter_params;
+  g_flow_int_ops = !options.no_flow_int_ops;
+  g_flow_nil_arith = !options.no_flow_nil_arith;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_kw_rebuild_elide = options.kw_rebuild_elide;
@@ -7720,6 +7789,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
     ~Reset() { g_report = nullptr; }
   } reset;
   DecodeCacheGuard decode_cache_guard;
+  redef_scan(module, g_module_mode);  // CORE_REDEF_LOWER
   const bool timing = std::getenv("MRBBC_TIMING") != nullptr;
   auto t_prev = std::chrono::steady_clock::now();
   auto mark = [&](const char *phase) {
@@ -7746,12 +7816,17 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root(), Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
-  if (!g_module_mode && !options.allow_core_redef) {  // CORE_REDEF
+  if (!g_module_mode && options.refuse_core_redef) {  // CORE_REDEF
     try {
       core_redef_refuse(sh);
     } catch (const Refused &r) {
       refuse_or_record("mrb_irep_0", "", r.what());
     }
+  }
+  try {
+    redef_unsupported_refuse();
+  } catch (const Refused &r) {
+    refuse_or_record("mrb_irep_0", "", r.what());
   }
   core_super_aliases(sh);
   collect_define_methods(sh);
@@ -7850,8 +7925,18 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_flow_core_results = !options.no_flow_core_results;
+  g_check_core_results = options.check_core_results;
   g_struct_flow = options.struct_flow;
+  g_row_dispatch = options.row_dispatch;
   g_unpack_kinds = !options.no_unpack_kinds;
+  g_unpack1_kinds = !options.no_unpack1_kinds;
+  g_int_iter_drop = !options.no_int_iter_drop;
+  g_array_new = !options.no_array_new;
+  g_init_free_blocks = !options.no_init_free_blocks;
+  g_flow_map_sites = !options.no_flow_map_sites;
+  g_flow_iter_params = !options.no_flow_iter_params;
+  g_flow_int_ops = !options.no_flow_int_ops;
+  g_flow_nil_arith = !options.no_flow_nil_arith;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -7892,6 +7977,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
+  redef_scan(module, g_module_mode);  // CORE_REDEF_LOWER
   Shared sh;
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
@@ -8032,6 +8118,24 @@ void list_all_objects(Shared &sh) {
   body = text.find('\n', body) + 1;
   while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
   text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
+}
+
+// CORE_REDEF_LOWER: what the runtime has to know of the program's redefinitions of the core, first in mrb_irep_0.
+void core_redef_runtime(Shared &sh) {
+  if (g_redef.each_mask == 0 && g_redef.enum_names.empty()) return;
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) return;
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  std::string calls;
+  if (g_redef.each_mask != 0) calls += "  (eval (call void &\"mrbbc_redef_each\" (const int " + std::to_string(g_redef.each_mask) + ")))\n";
+  if (!g_redef.enum_names.empty()) {
+    std::string list = " ";
+    for (const std::string &n : g_redef.enum_names) list += n + " ";
+    calls += "  (eval (call void &\"mrbbc_redef_enum\" @\"" + symbol_data(sh, list) + "\"))\n";
+  }
+  text.insert(body, calls);
 }
 
 // A program that computes the name of an attr_* call (attr_send_site): the runtime gets the numbers of the run-time accessor bodies.
@@ -8741,7 +8845,17 @@ void pblk_lower_entries(Shared &sh) {
 // The entries of methods specialized by argument types that call sites asked for (spec_call), each its body lowered again as
 // mrb_m<n>_t<k> with its parameters' facts seeded (type_facts); an entry's own calls may ask for more.
 void spec_lower_entries(Shared &sh) {
-  for (std::size_t i = 0; i < sh.spec.pending.size(); ++i) {
+  for (std::size_t i = 0, e = 0; i < sh.spec.pending.size() || e < sh.rows.entries.size();) {
+    if (i >= sh.spec.pending.size()) {
+      // (a row's entry: the body again, its sends of a predicted parameter guarded; no type facts)
+      const RowEntry entry = sh.rows.entries[e];
+      sh.rows.seed = entry.syms;
+      sh.rows.seed_irep = method_body(sh, entry.m);
+      lower_irep(sh, *method_body(sh, entry.m), "mrb_m" + std::to_string(entry.m) + "_t" + std::to_string(kRowEntryBase + e), Kind::Method);
+      sh.rows.seed_irep = nullptr;
+      ++e;
+      continue;
+    }
     const auto [m, k] = sh.spec.pending[i];
     const std::vector<int> t = sh.spec.variants[m][static_cast<std::size_t>(k)];
     sh.spec.seed.clear();
@@ -8751,6 +8865,7 @@ void spec_lower_entries(Shared &sh) {
     sh.spec.seed_irep = method_body(sh, m);
     lower_irep(sh, *method_body(sh, m), "mrb_m" + std::to_string(m) + "_t" + std::to_string(k), Kind::Method);
     sh.spec.seed_irep = nullptr;
+    ++i;
   }
 }
 
@@ -9027,6 +9142,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_struct_flow = options.struct_flow;
+  g_row_dispatch = options.row_dispatch;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -9066,7 +9182,16 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_num_short = !options.no_num_short;
   g_flt_round = !options.no_flt_round;
   g_flow_core_results = !options.no_flow_core_results;
+  g_check_core_results = options.check_core_results;
   g_unpack_kinds = !options.no_unpack_kinds;
+  g_unpack1_kinds = !options.no_unpack1_kinds;
+  g_int_iter_drop = !options.no_int_iter_drop;
+  g_array_new = !options.no_array_new;
+  g_init_free_blocks = !options.no_init_free_blocks;
+  g_flow_map_sites = !options.no_flow_map_sites;
+  g_flow_iter_params = !options.no_flow_iter_params;
+  g_flow_int_ops = !options.no_flow_int_ops;
+  g_flow_nil_arith = !options.no_flow_nil_arith;
   g_inline_calls = !options.no_inline_calls;
   g_jump_thread = options.jump_thread;
   g_kw_rebuild_elide = options.kw_rebuild_elide;
@@ -9089,6 +9214,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
   DecodeCacheGuard decode_cache_guard;
+  redef_scan(module, g_module_mode);  // CORE_REDEF_LOWER
   const mrb::Irep &root = module.root();
   Shared sh;
   sh.root = &root;
@@ -9107,7 +9233,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect(sh, root, Kind::Main, true, true, nullptr);
   populate_block_ireps(sh);
   after_collect(sh);
-  if (!g_module_mode && !options.allow_core_redef) core_redef_refuse(sh);  // CORE_REDEF
+  if (!g_module_mode && options.refuse_core_redef) core_redef_refuse(sh);  // CORE_REDEF
+  redef_unsupported_refuse();
   core_super_aliases(sh);
   collect_define_methods(sh);
   prune_singleton_pairs(sh);
@@ -9139,6 +9266,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   esc_prepare(sh);
   stk_prepare(sh, root);
   pblk_prepare(sh, root);
+  sh.rows.root = &root;
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
@@ -9500,6 +9628,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   definition_hooks(sh);
   if (!g_core_first_natives.empty()) check_core_natives(sh);
+  core_redef_runtime(sh);
   if (!g_binding.native_cells.empty()) init_native_class_words(sh);
   // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
   if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);

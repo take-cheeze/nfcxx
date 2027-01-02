@@ -1,5 +1,4 @@
 # Kernel#require wrapped as zeitwerk wraps it
-# allow-core-redef
 module Kernel
   module_function
 

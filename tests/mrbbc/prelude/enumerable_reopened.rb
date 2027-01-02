@@ -1,5 +1,4 @@
 # frozen_string_literal: true
-# allow-core-redef
 
 # A method that a program adds to Enumerable is one of the core collections too (ActiveSupport index_with), and a builtin comes first
 module Enumerable

@@ -42,8 +42,6 @@
 # that mruby cannot run or answers differently. WANT.md, next to this script, says why each one has it.
 # NAME.flags next to a program holds more mrbbc_lower options for it (prune_uncalled*: --prune-uncalled; @dir@ is its directory);
 # err/NAME.flags is the same for a refused program;
-# --allow-core-redef (there, or given to an IR check's lowering below) lowers a program that defines a core method again,
-# which the closed world otherwise refuses (CORE_REDEF);
 # MRBBC_LOWER_FLAGS=--prune-uncalled checks that pruning changes no program's result.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
@@ -412,10 +410,9 @@ run_value() {
   base=$(basename "$rb" .rb)
   if ! msg=$(build "$rb" "$base"); then printf 'FAIL %s: %s\n' "$base" "$msg" > "$res"; return 0; fi
   value_ref "$rb" "$work/$base.ref.rb"
-  local redef=
-  grep -qs -- --allow-core-redef "${rb%.rb}.flags" && redef=--allow-core-redef
-  # shellcheck disable=SC2086
-  if ! report=$("$work/lower" $redef --report-all "$work/$base.rite" 2> /dev/null) || [ -n "$report" ]; then
+  local flags=
+  [ -f "${rb%.rb}.flags" ] && flags=$(grep -- --refuse-core-redef "${rb%.rb}.flags")
+  if ! report=$("$work/lower" $flags --report-all "$work/$base.rite" 2> /dev/null) || [ -n "$report" ]; then
     printf 'FAIL %s: --report-all lists [%s]\n' "$base" "$(echo "$report" | head -n 1)" > "$res"; return 0
   fi
   got=$($RUN "$work/$base") || { printf 'FAIL %s: the program exited with status %s\n' "$base" "$?" > "$res"; return 0; }
@@ -727,7 +724,7 @@ RUBY
   for own in 'class Array; def pack(f) = "mine"; end' 'class String; alias bytesplice insert; end' 'String.define_method(:bytesplice) { |*a| a }'; do
     { echo "$own"; cat "$work/word.rb"; } > "$work/word2.rb"
     mrbc -o "$work/word.rite" "$work/word2.rb" > /dev/null 2>&1
-    got="$got $(word_uses --allow-core-redef)"
+    got="$got $(word_uses)"
   done
   if [ "$got" != "3 0 0 0 0" ]; then
     echo "FAIL word store: [$got], expected 3 0 0 0 0"
@@ -764,7 +761,7 @@ RUBY
     'module Kernel; def unpack1(f) = 1; end' '[:unpack1].each { |n| String.define_method(n) { |f| 1 } }'; do
     { echo "$own"; cat "$work/wload.rb"; } > "$work/wload2.rb"
     mrbc -o "$work/wload.rite" "$work/wload2.rb" > /dev/null 2>&1
-    got="$got $(load_uses --allow-core-redef)"
+    got="$got $(load_uses)"
   done
   if [ "$got" != "3 0 0 0 0 0 0 0" ]; then
     echo "FAIL word load: [$got], expected 3 0 0 0 0 0 0 0"
@@ -1035,7 +1032,7 @@ if [ "$VALUE" != 16 ]; then
     echo "FAIL case literal: a String literal is not tested in place"
     fail=1
   fi
-  for form in "caselit_sym --allow-core-redef" "caselit_mod --allow-core-redef" caselit_top "caselit --no-ic" "caselit --module=100,100"; do
+  for form in "caselit_sym" "caselit_mod" caselit_top "caselit --no-ic" "caselit --module=100,100"; do
     # shellcheck disable=SC2086
     if ! caselit_ir $form | grep -q '&"mrbbc_regex_send'; then
       echo "FAIL case literal: $form does not call ==="
@@ -1043,15 +1040,15 @@ if [ "$VALUE" != 16 ]; then
     fi
   done
   # CASE_GUARD: where only the runtime can tell (a def in a module), the test in place is there too, behind its flag
-  for form in caselit "caselit_sym --allow-core-redef" "caselit_mod --allow-core-redef --no-case-guard" "caselit_mod --module=100,100" \
-    "caselit_mod --allow-core-redef --no-ic"; do
+  for form in caselit "caselit_sym" "caselit_mod --no-case-guard" "caselit_mod --module=100,100" \
+    "caselit_mod --no-ic"; do
     # shellcheck disable=SC2086
     if caselit_ir $form | grep -q 'mrbbc_rt_case_eq'; then
       echo "FAIL case literal: $form tests the flag of ==="
       fail=1
     fi
   done
-  if ! caselit_ir caselit_mod --allow-core-redef | grep -q 'mrbbc_rt_case_eq'; then
+  if ! caselit_ir caselit_mod | grep -q 'mrbbc_rt_case_eq'; then
     echo "FAIL case literal: a program with a module's == has no test in place"
     fail=1
   fi
@@ -1083,8 +1080,8 @@ for name in aryinc aryinc_other; do
     fail=1
   fi
 done
-for form in "aryinc_own --allow-core-redef" "aryinc_mod --allow-core-redef" aryinc_top aryinc_single "aryinc_alias --allow-core-redef" \
-  "aryinc_dm --allow-core-redef" "aryinc --module=100,100"; do
+for form in "aryinc_own" "aryinc_mod" aryinc_top aryinc_single "aryinc_alias" \
+  "aryinc_dm" "aryinc --module=100,100"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir $form > "$work/aryinc.ir" || grep -q '&"mrbbc_\(strs\|vals\)_include" ' "$work/aryinc.ir" ||
     [ "$(grep -c '&"mrbbc_ary_lit" .* (const long 2)' "$work/aryinc.ir")" != 2 ]; then
@@ -1223,7 +1220,7 @@ VEC
 # Not one worked out across a jump.
 printf 'K = 1\nclass P\n  def initialize = @v = 1\n  def iv(a) = [a, 2].include?(@v)\nend\ndef k(a) = [a, 2].include?(K)\ndef l(a) = [a, 2].include?("x")\ndef s(x) = %%w[a bb].include?("b" + x)\ndef b(a, x) = [a, 2].include?(x.find { |y| y })\ndef j(a, x) = [a, 2].include?(x ? 1 : a)\nP.new.iv(1) && k(1) && l(1) && s("b") && b(1, [1]) && j(1, 1)\n' > "$work/aryincfar.rb"
 { printf 'class Array\n  def include?(x) = true\nend\n'; cat "$work/aryincfar.rb"; } > "$work/aryincfar_own.rb"
-for form in "aryincfar:4 1" "aryincfar_own --allow-core-redef:0 0" "aryincfar --module=100,100:0 0"; do
+for form in "aryincfar:4 1" "aryincfar_own:0 0" "aryincfar --module=100,100:0 0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/aryinc.ir" ||
     got="$(grep -c '&"mrbbc_vals_include" ' "$work/aryinc.ir") $(grep -c '&"mrbbc_strs_include" ' "$work/aryinc.ir")" &&
@@ -1278,8 +1275,8 @@ aryopnd_counts() {  # the tries of ==/!= of values, == of Strings, [], key?/incl
   local f
   for f in mrbbc_vals_eq mrbbc_strs_eq mrbbc_vals_key_aref mrbbc_vals_key_p; do grep -c "&\"$f\" " "$work/aryopnd.ir"; done | tr '\n' ' '
 }
-for form in "aryopnd:2 1 1 2 " "aryopnd_other:2 1 1 2 " "aryopnd_eq --allow-core-redef:0 0 1 2 " "aryopnd_aref --allow-core-redef:2 1 0 2 " "aryopnd_dm --allow-core-redef:2 1 1 1 " \
-  "aryopnd_alias --allow-core-redef:2 1 1 1 " "aryopnd_mod:2 1 1 1 " "aryopnd_single:2 1 1 1 " "aryopnd --module=100,100:0 0 0 0 "; do
+for form in "aryopnd:2 1 1 2 " "aryopnd_other:2 1 1 2 " "aryopnd_eq:0 0 1 2 " "aryopnd_aref:2 1 0 2 " "aryopnd_dm:2 1 1 1 " \
+  "aryopnd_alias:2 1 1 1 " "aryopnd_mod:2 1 1 1 " "aryopnd_single:2 1 1 1 " "aryopnd --module=100,100:0 0 0 0 "; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/aryopnd.ir" || [ "$(aryopnd_counts)" != "${form#*:}" ]; then
     echo "FAIL array operand: ${form%%:*} tries [$(aryopnd_counts)], expected [${form#*:}]"
@@ -1293,7 +1290,7 @@ printf 'def a(x)\n  x += [1, 2]\n  x\nend\ndef c(x) = x.concat([1, 2])\na([]) &&
 { printf 'class Bag\n  def +(o) = o\n  def concat(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_other.rb"
 { printf 'class Array\n  def +(o) = o\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_plus.rb"
 { printf 'class Array\n  alias concat push\nend\n'; cat "$work/aryapp.rb"; } > "$work/aryapp_alias.rb"
-for form in "aryapp:1 1" "aryapp_other:1 1" "aryapp_plus --allow-core-redef:0 1" "aryapp_alias --allow-core-redef:1 0" "aryapp --module=100,100:0 0"; do
+for form in "aryapp:1 1" "aryapp_other:1 1" "aryapp_plus:0 1" "aryapp_alias:1 0" "aryapp --module=100,100:0 0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/aryapp.ir" ||
     got="$(grep -c '&"mrbbc_vals_add" ' "$work/aryapp.ir") $(grep -c '&"mrbbc_vals_concat" ' "$work/aryapp.ir")" &&
@@ -1317,7 +1314,7 @@ printf 'def e(s, i) = s[i] == "a"\ndef n(s, i) = s[i] != "a"\ndef c(l, s, i) = l
 { printf 'class String\n  def ==(o) = o\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_eq.rb"
 { printf 'class Object\n  define_method(:!=) { |o| o }\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_dm.rb"
 { printf 'class String\n  alias include? start_with?\nend\n'; cat "$work/chreq.rb"; } > "$work/chreq_alias.rb"
-for form in "chreq:3" "chreq_other:3" "chreq_aref --allow-core-redef:0" "chreq_eq --allow-core-redef:1" "chreq_dm:2" "chreq_alias --allow-core-redef:2" "chreq --module=100,100:0"; do
+for form in "chreq:3" "chreq_other:3" "chreq_aref:0" "chreq_eq:1" "chreq_dm:2" "chreq_alias:2" "chreq --module=100,100:0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} --compact > "$work/chreq.ir" || [ "$(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir")" != "${form#*:}" ]; then
     echo "FAIL character compare: ${form%%:*} tries $(grep -c '&"mrbbc_chr_at" ' "$work/chreq.ir"), expected ${form#*:}"
@@ -1335,7 +1332,7 @@ printf 'def o(s, i, l)\n  c = s[i]\n  l << c if c == "a"\n  l\nend\ndef w(s, i)\
 { printf 'class Bag\n  def ==(o) = o\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_other.rb"
 { printf 'class String\n  def [](i) = i\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_aref.rb"
 { printf 'class String\n  def ==(o) = o\n  def ===(o) = o\nend\n'; cat "$work/chrl.rb"; } > "$work/chrl_eq.rb"
-for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref --allow-core-redef:0" "chrl_eq --allow-core-redef:0" "chrl --module=100,100:0"; do
+for form in "chrl:$chrl_on" "chrl_other:$chrl_on" "chrl_aref:0" "chrl_eq:0" "chrl --module=100,100:0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/chrl.ir" || [ "$(grep -c ' (const int 256)))$' "$work/chrl.ir")" != "${form#*:}" ]; then
     echo "FAIL character local: ${form%%:*} tries $(grep -c ' (const int 256)))$' "$work/chrl.ir"), expected ${form#*:}"
@@ -1458,7 +1455,7 @@ sed 's/^WS = .*/WS = "abc".size > 2 ? "a" : "b"/' "$work/chrset.rb" > "$work/chr
 # (with no character locals, chrl_on, the c of lc is made: one site less, and with no byte loads in place that site calls)
 chrset_on="0 0" chrset_off="2 0"
 [ "$VALUE" != 16 ] && [ "$VALUE" != "$POINTER" ] && chrset_on="0 1" chrset_off="1 1"
-for form in "chrset:$chrset_on" "chrset_two:$chrset_off" "chrset_thawed:$chrset_off" "chrset_pick:$chrset_off" "chrset_set:$chrset_off" "chrset_own --allow-core-redef:0 0" "chrset --module=100,100:0 0"; do
+for form in "chrset:$chrset_on" "chrset_two:$chrset_off" "chrset_thawed:$chrset_off" "chrset_pick:$chrset_off" "chrset_set:$chrset_off" "chrset_own:0 0" "chrset --module=100,100:0 0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/chrset.ir" ||
     got="$(grep -c '&"mrbbc_chr_include" ' "$work/chrset.ir") $(grep -c '&"mrbbc_chr_\(enc_\)\?at0\?" ' "$work/chrset.ir")" &&
@@ -1486,7 +1483,7 @@ printf 'def i(x) = "<#{x.join(",")}>"\ndef a(x) = "<" + x.join + ">"\ndef k(x)\n
 { printf 'class Bag\n  def join(s) = s\n  def start_with?(s) = s\nend\n'; cat "$work/jown.rb"; } > "$work/jown_other.rb"
 { printf 'class Array\n  def join(s = 1) = "own"\nend\n'; cat "$work/jown.rb"; } > "$work/jown_join.rb"
 { printf 'class String\n  alias start_with? <<\nend\n'; cat "$work/jown.rb"; } > "$work/jown_sw.rb"
-for form in "jown:2 2" "jown_other:2 2" "jown_join --allow-core-redef:0 1" "jown_sw --allow-core-redef:2 1" "jown --module=100,100:0 0"; do
+for form in "jown:2 2" "jown_other:2 2" "jown_join:0 1" "jown_sw:2 1" "jown --module=100,100:0 0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/jown.ir" ||
     got="$(grep -c '&"mrbbc_join_own" ' "$work/jown.ir") $(grep -c '&"mrbbc_str_new_arg" ' "$work/jown.ir")" &&
@@ -1506,7 +1503,7 @@ printf 'def r(x) = "<#{x}>"\ndef r2(x) = r(x)\ndef k(x) = @a = x\ndef g(x) = x\n
 { printf 'class Bag\n  def r(x) = x << "z"\nend\n'; cat "$work/argu.rb"; } > "$work/argu_def.rb"
 { printf 'class Bag\n  def method_missing(n, *a) = a[0] << "z"\nend\n'; cat "$work/argu.rb"; } > "$work/argu_mm.rb"
 { printf 'class String\n  def b = self << "z"\n  def to_s = self\nend\n'; cat "$work/argu.rb"; } > "$work/argu_str.rb"
-for form in "argu:3" "argu_dm:1" "argu_alias:2" "argu_def:1" "argu_mm:1" "argu_str --allow-core-redef:0" "argu --module=100,100:0"; do
+for form in "argu:3" "argu_dm:1" "argu_alias:2" "argu_def:1" "argu_mm:1" "argu_str:0" "argu --module=100,100:0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/argu.ir" || [ "$(grep -c '&"mrbbc_str_new_frozen\(_ic\)\?" ' "$work/argu.ir")" != "${form#*:}" ]; then
     echo "FAIL argument use: ${form%%:*} shares $(grep -c '&"mrbbc_str_new_frozen\(_ic\)\?" ' "$work/argu.ir"), expected ${form#*:}"
@@ -1522,7 +1519,7 @@ printf 'def t(x) = "[" + (x ? x : "n") + "]"\ndef o(x) = (x ? x : "n") + "]"\nde
 { printf 'class Bag\n  def +(o) = o\n  def <<(o) = o\n  def join = 1\n  def split(a, b) = a\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_other.rb"
 { printf 'class String\n  def <<(o) = o\n  def split(a, b) = [a]\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_own.rb"
 { printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/flowap.rb"; } > "$work/flowap_plus.rb"
-for form in "flowap:2 4 1 3 2" "flowap_other:2 4 1 3 2" "flowap_own --allow-core-redef:2 2 1 3 1" "flowap_plus --allow-core-redef:0 2 1 3 2" "flowap --module=100,100:0 0 0 3 0"; do
+for form in "flowap:2 4 1 3 2" "flowap_other:2 4 1 3 2" "flowap_own:2 2 1 3 1" "flowap_plus:0 2 1 3 2" "flowap --module=100,100:0 0 0 3 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/flowap.ir" || fail=1
   got=
@@ -1539,7 +1536,7 @@ printf 'def i(s, a, b) = s[a..b]\ndef e(s, a) = s[a...-1]\ndef v(s, a)\n  r = a.
 { printf 'class Bag\n  def [](i) = i\nend\n'; cat "$work/rngix.rb"; } > "$work/rngix_other.rb"
 { printf 'class Array\n  def [](i) = i\nend\n'; cat "$work/rngix.rb"; } > "$work/rngix_def.rb"
 { printf 'class String\n  alias [] index\nend\n'; cat "$work/rngix.rb"; } > "$work/rngix_alias.rb"
-for form in "rngix:2" "rngix_other:2" "rngix_def --allow-core-redef:0" "rngix_alias --allow-core-redef:0" "rngix --module=100,100:0"; do
+for form in "rngix:2" "rngix_other:2" "rngix_def:0" "rngix_alias:0" "rngix --module=100,100:0"; do
   # shellcheck disable=SC2086
   if ! aryinc_ir ${form%%:*} > "$work/rngix.ir" || [ "$(grep -c '&"mrbbc_slice_at" ' "$work/rngix.ir")" != "${form#*:}" ]; then
     echo "FAIL range index: ${form%%:*} tries $(grep -c '&"mrbbc_slice_at" ' "$work/rngix.ir"), expected ${form#*:}"
@@ -1554,7 +1551,7 @@ printf 'def l(o) = o << "lit"\ndef c(o, i) = o << i.chr\ndef a(o) = o + "lit"\nd
 { printf 'class String\n  def <<(o) = o\nend\n'; cat "$work/piece.rb"; } > "$work/piece_app.rb"
 { printf 'class Integer\n  alias chr to_s\nend\n'; cat "$work/piece.rb"; } > "$work/piece_chr.rb"
 { printf 'class String\n  define_method(:+) { |o| o }\nend\n'; cat "$work/piece.rb"; } > "$work/piece_add.rb"
-for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app --allow-core-redef:0 0 1 1" "piece_chr --allow-core-redef:1 0 1 1" "piece_add:1 1 0 1" "piece --module=100,100:0 0 0 1"; do
+for form in "piece:1 1 1 1" "piece_other:1 1 1 1" "piece_app:0 0 1 1" "piece_chr:1 0 1 1" "piece_add:1 1 0 1" "piece --module=100,100:0 0 0 1"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/piece.ir" || fail=1
   got=
@@ -1570,7 +1567,7 @@ done
 printf 'def par(x) = "(" + x + ")"\ndef three(x) = "#{x}:" + x + "," + x\ndef first(x, y) = x + y + x\ndef jump(x) = "[" + (x ? x : "n") + "]"\npar("a") + three("b") + first("c", "d") + jump("e")\n' > "$work/own_sum.rb"
 { printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_other.rb"
 { printf 'class String\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_sum.rb"; } > "$work/own_sum_own.rb"
-for form in "own_sum:4 4 0" "own_sum_other:4 4 0" "own_sum_own --allow-core-redef:0 0 0" "own_sum --module=100,100:0 0 0"; do
+for form in "own_sum:4 4 0" "own_sum_other:4 4 0" "own_sum_own:0 0 0" "own_sum --module=100,100:0 0 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/own_sum.ir" || fail=1
   got=
@@ -1587,7 +1584,7 @@ done
 printf 'def both(a, x, b) = [a] + x + [b]\ndef blk(x) = [0] + x.map { |y| y }\ndef first(x) = x + [1] + x\ndef jump(x) = [0] + (x ? x : [1])\ndef kept(x)\n  s = [0]\n  s + x\nend\nboth(1, [2], 3) + blk([1]) + first([1]) + jump([2]) + kept([3])\n' > "$work/own_ary.rb"
 { printf 'class Bag\n  def +(o) = o\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_other.rb"
 { printf 'class Array\n  alias plus +\n  def +(o) = plus(o)\nend\n'; cat "$work/own_ary.rb"; } > "$work/own_ary_own.rb"
-for form in "own_ary:3 1 1" "own_ary_other:3 1 1" "own_ary_own --allow-core-redef:0 0 0" "own_ary --module=100,100:0 0 0"; do
+for form in "own_ary:3 1 1" "own_ary_other:3 1 1" "own_ary_own:0 0 0" "own_ary --module=100,100:0 0 0"; do
   # shellcheck disable=SC2086
   aryinc_ir ${form%%:*} > "$work/own_ary.ir" || fail=1
   got=
@@ -1703,6 +1700,18 @@ prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# ROW_DISPATCH and ROW_ENTRY: row_entry.rb's sites are guarded direct calls with entries of their callees, and plain sends
+# under --no-row-dispatch (the programs' output is checked with the other programs).
+if [ "$VALUE" = 8 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ row_entry == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/row_check.rite" "$dir/row_entry.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/row_check.rite" > "$work/row_check.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-row-dispatch "$work/row_check.rite" > "$work/row_off.ir" 2> /dev/null
+  if grep -q mrbbc_row_items "$work/row_check.ir" && grep -q '^(function.*_t1000"' "$work/row_check.ir" &&
+     [ -s "$work/row_off.ir" ] && ! grep -q mrbbc_row_items "$work/row_off.ir"; then :; else
+    echo "FAIL row_dispatch: the sites are not guarded direct calls, or --no-row-dispatch left one"
+    fail=1
+  fi
+fi
 # The dispatchers by a number are jump tables with the default backend (scripts/pathb-qbe-emit.rb, Fn#dispatch_run: the IL's
 # jtab). tests/mrbbc/lower/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
 # with a hole and a negative start, arms that store) and four that must stay comparisons (a test that is read again, numbers
@@ -1801,7 +1810,7 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   done
   on=$(fe_count fe_fast_entry '^  (label "fe[0-9]*")$')
   off=$(fe_count fe_fast_entry 'fe[0-9]*"\|mrbbc_fe_null' --no-fast-entry)
-  ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$' --allow-core-redef)
+  ops=$(fe_count fe_fast_entry_open_ops '^  (label "fe[0-9]*")$')
   fns=$(fe_count fe_fast_entry_calls '^(function "mrb_m[0-9]*_fe"')
   logs=$(fe_count fe_fast_entry_writes '^  (slot "felog" ')
   direct=$(fe_count fe_fast_entry_direct 'call long &"mrb_m[0-9]*_fe"\|(label "fe[0-9]*d")')
@@ -2337,6 +2346,22 @@ own_not|none|!v|class B; def ! = 1; end
 member|none|v.to_f|S = Struct.new(:to_f)
 alias|none|v.to_f|class B; def z = 1; alias to_f z; end
 reader|none|v.to_f|class B; attr_reader :to_f; end
+int_and|int|v.to_i & 255|
+int_shift|int|v.to_i << 2|
+int_mod_flt|flt|v.to_i % 2.5|
+int_neg|int|-v.to_i|
+flt_floor|int|v.to_f.floor|
+array_size|int|[v, v].size|
+unknown_and|none|v & 255|
+int_and_unknown|none|v.to_i & v|
+own_class_and|int|v.to_i & 1|class B; def &(o) = 1; end
+prepended_abs|none|v.to_i.abs|module M; def abs = "s"; end; Integer.prepend(M)
+split|exact:Array|v.split(",")|
+own_split|none|v.split(",")|class B; def split(a) = 1; end
+gsub|exact:String|v.gsub("a", "b")|
+include|bool|v.include?(1)|
+own_include|none|v.include?(1)|class B; def include?(a) = 1; end
+respond|bool|v.respond_to?(:x)|
 TABLE
 fi
 
@@ -2350,6 +2375,59 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
     echo "FAIL fe_last_write: $on undo entries in fast_entry_last_write, $off with --no-fe-last-write (some, and more with the switch, expected)"
     fail=1
   fi
+fi
+
+# INT_OPS, NIL_ARITH, ITER_PARAMS and MAP_SITES: the kind of what `go` reads, with each rule, without its switch, and in
+# a program that breaks what the rule assumes. (label ~ the kind ~ the kind with the switch ~ the switch ~ defs ~ body)
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_counts == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='~' read -r label want off switch defs body; do
+    printf '%b\nclass H\n  def initialize\n%b\n  end\n  def go = @x.tag\nend\nH.new.go\n' "$defs" "$body" > "$work/type_flow_counts.rb"
+    mrbc -o "$work/type_flow_counts.rite" "$work/type_flow_counts.rb" > /dev/null 2>&1
+    for flags in "" "$switch"; do
+      # (MRBBC_FLOW_BODY: the facts at the send, with the maybe: kinds --report-facts leaves out)
+      got=$(MRBBC_FLOW_STATS=1 MRBBC_FLOW_BODY=go "$work/lower" --value="$VALUE" $flags "$work/type_flow_counts.rite" 2>&1 > /dev/null |
+        sed -n 's/.* tag |.* r2=\([^ ]*\).*/\1/p')
+      got=${got:-none}
+      expect=$want
+      [ -n "$flags" ] && expect=$off
+      if [ "$got" != "$expect" ]; then
+        echo "FAIL type_flow_counts $label $flags: the receiver is '$got' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+and~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a & 3
+shr_literal~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a >> 1
+shr_variable~int~none~--no-flow-int-ops~_ = 1~    a = 5\n    b = -70\n    @x = a >> b
+shl~int~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a << 70
+mod~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a % 3
+and_float~none~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a & 2.0
+and_nil_recv~none~none~--no-flow-int-ops~_ = 1~    a = [5]\n    @x = a[0] & 3
+and_own~none~none~--no-flow-int-ops~class Integer; def &(o) = "s"; end~    a = 5\n    @x = a & 3
+shl_nil~int~none~--no-flow-int-ops~_ = 1~    a = [5]\n    @x = a[0] << 1
+shl_nil_own~none~none~--no-flow-int-ops~class NilClass; def <<(o) = "s"; end~    a = [5]\n    @x = a[1] << 1
+add_nil~int~none~--no-flow-nil-arith~_ = 1~    a = [5]\n    @x = a[0] + 1
+add_nil_right~int~none~--no-flow-nil-arith~_ = 1~    a = [5]\n    b = 1\n    @x = b + a[0]
+add_nil_own~none~none~--no-flow-nil-arith~class NilClass; def +(o) = "s"; end~    a = [5]\n    @x = a[1] + 1
+add_nil_missing~none~none~--no-flow-nil-arith~class NilClass; def method_missing(*) = "s"; end~    a = [5]\n    @x = a[1] + 1
+times~maybe:small~none~--no-flow-iter-params~_ = 1~    4.times { |i| @x = i }
+upto~maybe:small~none~--no-flow-iter-params~_ = 1~    1.upto(4) { |i| @x = i }
+step~maybe:small~none~--no-flow-iter-params~_ = 1~    0.step(8, 2) { |i| @x = i }
+step_float~none~none~--no-flow-iter-params~_ = 1~    0.step(1, 0.5) { |i| @x = i }
+range_each~maybe:small~none~--no-flow-iter-params~_ = 1~    (0...4).each { |i| @x = i }
+range_float~none~none~--no-flow-iter-params~_ = 1~    (0..1.5).each { |i| @x = i }
+range_var~none~none~--no-flow-iter-params~_ = 1~    r = f()\n    r.each { |i| @x = i }\n  end\n  def f = rand < 2 ? (0..1) : ("a".."b")
+range_each_own~none~none~--no-flow-iter-params~class Range; def each; yield "s"; end; end~    (0...4).map { |i| @x = i }
+map_range~int~none~--no-flow-map-sites~_ = 1~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+map_array~int~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
+map_next~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { |v| next "s" if v == 2; 7 }\n    @x = a[0] + 1
+map_break~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { break ["s"] }\n    @x = a[0] + 1
+map_pushed~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    a << "s"\n    @x = a[0] + 1
+map_enum_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = [1].map { 7 }\n    @x = a[0] + 1
+map_enum_range_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+map_own~none~none~--no-flow-map-sites~class Array; def map = ["s"]; end~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
+map_module_own~none~none~--no-flow-map-sites~module M; def map = ["s"]; end\nclass Range; prepend M; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+TABLE
 fi
 
 # UNPACK_KINDS: what a multiple assignment reads from an Array literal or a frozen constant Array has the element's kind;
@@ -2383,6 +2461,51 @@ alias|none|_ = 1|    arr = [1, 2]\n    o = arr\n    o[1] = "s"\n    a, @x = arr
 pushed|none|_ = 1|    arr = [1]\n    arr << "s"\n    a, @x = arr
 block|none|_ = 1|    arr = [1, 2]\n    b = -> { arr[1] = "s" }\n    b.call\n    a, @x = arr
 branch|none|_ = 1|    a, @x = f ? [1, 2] : [3, "s"]
+TABLE
+fi
+
+# UNPACK1_KINDS, INT_ITER_DROP, ARRAY_NEW, INIT_FREE_BLOCKS and a Struct method that reads a constant: what each gives a
+# kind (the program's Arrays with known elements, then the instance variables of H with a kind and how many of those may be
+# nil), what a program that breaks its assumption gets, and what the rule's switch leaves.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_doom_rules == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want off switch defs body; do
+    printf "%b\nclass H\n  def initialize(v, s)\n%b\n  end\n  def go = @x.tag\nend\nH.new(2, \"ab\").go\nH.new(H, 1).go\n" \
+      "$defs" "$body" > "$work/type_flow_doom_rules.rb"
+    mrbc -o "$work/type_flow_doom_rules.rite" "$work/type_flow_doom_rules.rb" > /dev/null 2>&1
+    for flags in "" "$switch"; do
+      got=$(MRBBC_FLOW_STATS=1 "$work/lower" --value="$VALUE" $flags "$work/type_flow_doom_rules.rite" 2>&1 > /dev/null |
+        sed -n 's/^type_flow: H: [0-9]* instance variables, \([0-9]*\) with a kind (\([0-9]*\) .*/\1,\2/p; s/^type_flow: .* with elements known \([0-9]*\)$/\1/p' | tr '\n' ' ')
+      expect=$want
+      [ -n "$flags" ] && expect=$off
+      # (STRUCT_FLOW needs closed constants, which the 16-byte layout has none of)
+      [ "$label" = struct_const ] && [ "$VALUE" = 16 ] && continue
+      if [ "$got" != "$expect " ]; then
+        echo "FAIL type_flow_doom_rules $label $flags: '$got' ('$expect ' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+u1_small|0 1,1|0 0,0|--no-unpack1-kinds||@x = s.unpack1("v")
+u1_v|0 1,1|0 0,0|--no-unpack1-kinds||@x = s.unpack1("V")
+u1_str|0 0,0|0 0,0|--no-unpack1-kinds||@x = s.unpack1("a2")
+u1_fmt|0 0,0|0 0,0|--no-unpack1-kinds||f = v == 2 ? "v" : "a2"\n@x = s.unpack1(f)
+u1_two|0 0,0|0 0,0|--no-unpack1-kinds||@x = s.unpack1("vv")
+u1_own|0 0,0|0 0,0|--no-unpack1-kinds|class B; def unpack1(f) = f; end|@x = s.unpack1("v")
+u1_mm|0 0,0|0 0,0|--no-unpack1-kinds|class B; def method_missing(n, *a) = a[0]; end|@x = s.unpack1("v")
+iter|1 1,0|0 1,0|--no-int-iter-drop||@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+iter_own|0 1,0|0 1,0|--no-int-iter-drop|class B; def times = yield(0); end|@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+iter_mm|0 1,0|0 1,0|--no-int-iter-drop|class B; def method_missing(n, *a) = 1; end|@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+new|0 1,0|0 0,0|--no-array-new||@x = Array.new(2, 1)
+new_elem|1 1,1|0 0,0|--no-array-new||y = Array.new(2, 1)\n@x = y[0]
+new_own|0 0,0|0 0,0|--no-array-new|class Array; def self.new(*a) = 1; end|@x = Array.new(2, 1)
+new_const|0 0,0|0 0,0|--no-array-new|module M; class Array; end; end|@x = Array.new(2, 1)
+new_break|0 0,0|0 0,0|--no-array-new||@x = Array.new(2) { break 1 }
+free_block|0 1,0|0 1,1|--no-init-free-blocks||s.take { |k| k }\n@x = 1
+reads_block|0 1,1|0 1,1|--no-init-free-blocks||s.take { |k| @x }\n@x = 1
+warn|0 1,0|0 1,1|--no-init-free-blocks||warn "w" if v == 3\n@x = 1
+warn_own|0 1,1|0 1,1|--no-init-free-blocks|class B; def warn(*a) = 1; end|warn "w" if v == 3\n@x = 1
+struct_const|0 1,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = a + K[0]\nend|@x = S.new(3).a
+struct_self|0 0,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = [K[0], self]\nend|@x = S.new(3).a
 TABLE
 fi
 
@@ -3052,33 +3175,33 @@ RUBY
   fi
 fi
 
-# CORE_REDEF: the closed world refuses a program that defines a core class's method again, with the class and the method
-# named (err/core_redef_*.rb). --allow-core-redef lowers it (lower/core_redef_allowed.rb runs one), and so does a module of
-# the open world (--module), which is not the whole program. A program whose methods on core classes are all of new names
-# is lowered without any switch (lower/core_redef_new.rb), and the same program with one more def, of a core name, is not.
+# CORE_REDEF: a program that defines a core class's method again is lowered (lower/core_redef_allowed.rb runs one);
+# --refuse-core-redef refuses it, with the class and the method named (err/core_redef_*.rb), but not in a module of the open
+# world (--module), which is not the whole program. A program whose methods on core classes are all of new names is taken
+# with the switch too (lower/core_redef_new.rb), and the same program with one more def, of a core name, is not.
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ core_redef == $MRBBC_LOWER_ONLY ]]; then
   mrbc -o "$work/core_redef.rite" "$dir/err/core_redef_def.rb" > /dev/null 2>&1
   { printf 'class Array\n  def first = 0\nend\n'; cat "$dir/core_redef_new.rb"; } > "$work/core_redef_one.rb"
   mrbc -o "$work/core_redef_one.rite" "$work/core_redef_one.rb" > /dev/null 2>&1
   mrbc -o "$work/core_redef_new.rite" "$dir/core_redef_new.rb" > /dev/null 2>&1
   cr_lower() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@"; }
-  cr_lower "$work/core_redef.rite" > "$work/core_redef.ir" 2> "$work/core_redef.err"; cr_status=$?
-  cr_lower "$work/core_redef_one.rite" > /dev/null 2> "$work/core_redef_one.err"; cr_one=$?
+  cr_lower --refuse-core-redef "$work/core_redef.rite" > "$work/core_redef.ir" 2> "$work/core_redef.err"; cr_status=$?
+  cr_lower --refuse-core-redef "$work/core_redef_one.rite" > /dev/null 2> "$work/core_redef_one.err"; cr_one=$?
   if [ "$cr_status" != 3 ] || [ -s "$work/core_redef.ir" ] ||
-    ! grep -q '^refused: .*redefinition of a core method: Array#\[\] (.*--allow-core-redef' "$work/core_redef.err" ||
+    ! grep -q '^refused: .*redefinition of a core method: Array#\[\] (.*--refuse-core-redef' "$work/core_redef.err" ||
     grep -q 'Array#second' "$work/core_redef.err" || [ "$cr_one" != 3 ] ||
     ! grep -q '^refused: .*redefinition of a core method: Array#first (' "$work/core_redef_one.err"; then
     echo "FAIL core_redef: a redefined Array#[] or Array#first is not refused by name (status $cr_status and $cr_one): $(head -n 1 "$work/core_redef.err")"
     fail=1
   fi
-  for flags in --allow-core-redef --module=100,100; do
+  for flags in "" "--refuse-core-redef --module=100,100"; do
     # shellcheck disable=SC2086
     if ! cr_lower $flags "$work/core_redef.rite" > "$work/core_redef.ir" 2> /dev/null || [ ! -s "$work/core_redef.ir" ]; then
       echo "FAIL core_redef: a program that defines Array#[] again is not lowered (flags: $flags)"
       fail=1
     fi
   done
-  if ! cr_lower "$work/core_redef_new.rite" > "$work/core_redef.ir" 2> /dev/null || [ ! -s "$work/core_redef.ir" ]; then
+  if ! cr_lower --refuse-core-redef "$work/core_redef_new.rite" > "$work/core_redef.ir" 2> /dev/null || [ ! -s "$work/core_redef.ir" ]; then
     echo "FAIL core_redef: a program with new methods on core classes is not lowered"
     fail=1
   fi

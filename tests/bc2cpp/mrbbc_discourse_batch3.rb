@@ -49,9 +49,7 @@ Dir.mktmpdir('mrbbc-discourse-batch3') do |dir|
   end
 
   %w[8 4 16].each do |value|
-    # batch3_fixtures.rb defines Hash#except where the runtime has none (--allow-core-redef)
-    exe = ScriptWorldMrbbcBuild.build(sources: [*sources, entry], output: File.join(dir, "batch3-#{value}"), value: value,
-                                      allow_core_redef: true)
+    exe = ScriptWorldMrbbcBuild.build(sources: [*sources, entry], output: File.join(dir, "batch3-#{value}"), value: value)
     [nil, '1'].each do |threshold|
       groups.each_with_index do |group, index|
         out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, group)

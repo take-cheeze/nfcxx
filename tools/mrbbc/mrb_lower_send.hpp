@@ -461,6 +461,7 @@ bool core_program_free(const Shared &sh, const std::string &name, bool native, b
                        bool skip_mixins, bool readers_ok) {
   const bool readers = (sh.dyn_reader >= 0 || sh.dyn_writer >= 0) && !(readers_ok && exact && !g_flow.dyn_classes.empty());
   if (sh.direct_disabled || sh.dm_id >= 0 || readers || g_chain_unknown_global) return false;
+  if (g_redef.enum_names.count(name) != 0) return false;  // CORE_REDEF_LOWER: a Hash or a Range runs the program's
   // site: what is above the class, and so may give its value a method: Object, Kernel, BasicObject and the modules any of
   // them includes or prepends
   std::set<std::string> above;
@@ -769,8 +770,23 @@ std::string attr_site_learn_ir(Ctx &c, const std::string &args) {
          " (const long 1))) (store long " + np + " " + less + ")))";
 }
 
+int core_result_mask(const Shared &sh, const std::string &name, long argc);
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
+  // CORE_RESULTS_CHECK (--check-core-results, a test build): the result of a send with a line in
+  // mrbbc_core_results.inc is asserted after it (a runtime built -DMRBBC_CHECK_RESULTS; without, the calls do nothing)
+  if (g_check_core_results && c.checked_pc != in.pc && !has_blk && k == 0 && n != 15 && core_result_mask(sh, name, n) != 0) {
+    const std::size_t was = std::exchange(c.checked_pc, in.pc);
+    const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
+    const std::string cls = c.fresh(), arg = c.fresh();
+    c.line("(let " + cls + " int (call int &\"mrbbc_check_class\" " + c.reg(self_send ? 0 : a) + "))");
+    c.line("(let " + arg + " int (call int &\"mrbbc_check_class\" " + c.reg(n == 0 ? 0 : a + 1) + "))");
+    lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx, closed_blk);
+    c.line("(eval (call void &\"mrbbc_check_result\" " + c.reg(a) + " " + cls + " " + arg + " " + sym_cstr(sh, name) +
+           " (const int " + num(n) + ") (const int " + num(core_result_mask(sh, name, n)) + ")))");
+    c.checked_pc = was;
+    return;
+  }
   // ATTR_SITE: this send's code ends at a label the slot's read jumps to (written where the code has the lookup, below)
   if (c.attr_insn != &in && attr_site_wanted(sh, name, n, k, has_blk, mode)) {
     const mrb::Insn *const was_insn = std::exchange(c.attr_insn, &in);
@@ -2832,9 +2848,225 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
   }
 }
 
+// ROW_DISPATCH (mrb_lower_rows.hpp): the tables predicted for the program, by constant path.
+const RowTable *row_table_named(Shared &sh, const std::string &name) {
+  RowState &rs = sh.rows;
+  if (rs.root == nullptr) return nullptr;
+  if (!rs.made) {
+    rs.made = true;
+    const RowPredictor run(*rs.root);
+    for (const auto &[path, v] : run.tables()) {
+      RowTable t;
+      if (v.a->empty() || v.a->size() > kRowIndexMax) continue;
+      std::map<std::vector<RowElem>, int> seen;
+      for (const PV &row : *v.a) {
+        std::vector<RowElem> key;
+        // (a row of a program method's name and up to seven Symbols and small Integers; any other index takes the send)
+        bool ok = row.k == PV::Arr && !row.a->empty() && row.a->size() <= kRowLenMax && (*row.a)[0].k == PV::Sym &&
+                  sh.defined.count((*row.a)[0].s) != 0;
+        for (std::size_t j = 0; ok && j < row.a->size(); ++j) {
+          const PV &e = (*row.a)[j];
+          if (e.k == PV::Sym && e.s.find('\0') == std::string::npos) key.push_back(RowElem{true, 0, e.s});
+          else if (e.k == PV::Int && e.i >= -(1 << 20) && e.i <= (1 << 20)) key.push_back(RowElem{false, e.i, ""});
+          else ok = false;
+        }
+        int arm = -1;
+        if (ok) {
+          const auto at = seen.find(key);
+          if (at != seen.end()) {
+            arm = at->second;
+          } else if (t.arms.size() < kRowArmMax) {
+            arm = static_cast<int>(t.arms.size());
+            seen.emplace(key, arm);
+            t.arms.push_back(key);
+          }
+        }
+        t.arm_of.push_back(arm);
+      }
+      if (!t.arms.empty()) rs.tables.emplace(path, std::move(t));
+    }
+  }
+  const RowTable *found = nullptr;
+  for (const auto &[path, t] : rs.tables) {
+    const bool is = path == name || (path.size() > name.size() + 2 && path.compare(path.size() - name.size() - 2, 2, "::") == 0 &&
+                                     path.compare(path.size() - name.size(), name.size(), name) == 0);
+    if (!is) continue;
+    if (found != nullptr) return nullptr;  // (two tables of the name)
+    found = &t;
+  }
+  return found;
+}
+
+// ROW_DISPATCH's site: `send(*TABLE[i])`, whose code is `GETCONST x TABLE; (the index to R[x+1]); GETIDX x; ARYCAT a+1 (x);
+// SSEND a send`. The table of the constant, and the index's register. (A guess at the code's shape too: the guard reads
+// whatever that register holds and compares the row itself.)
+const RowTable *row_site(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned a,
+                         unsigned &index_reg) {
+  if (idx < 3 || insns[idx - 1].op != mrb::OP_ARYCAT || insns[idx - 1].args.at(0) != a + 1) return nullptr;
+  const unsigned x = insns[idx - 1].args.at(0) + 1;
+  if (insns[idx - 2].op != mrb::OP_GETIDX || insns[idx - 2].args.at(0) != x) return nullptr;
+  for (std::size_t j = idx - 2; j-- > 0 && j + 8 > idx;) {
+    const mrb::Insn &p = insns[j];
+    if (p.args.empty() || p.args.at(0) != x) continue;
+    if (p.op != mrb::OP_GETCONST && p.op != mrb::OP_GETMCNST) return nullptr;
+    index_reg = x + 1;
+    return row_table_named(sh, sym_at(irep, p.args.at(1), p.pc));
+  }
+  return nullptr;
+}
+
+// ROW_DISPATCH: before a splat send of a predicted row, a branch on the index to the row's arm; the arm compares the Array
+// at run time with the predicted row and, when every element is the same, calls the method as `send(:name, ...)` of those
+// literals would; every other index and row goes on to the send as it was. Returns the label the arms jump to when done
+// ("" when the site is not one).
+std::string row_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                         std::size_t idx, SendMode mode, unsigned a) {
+  if (!g_row_dispatch || g_module_mode || !word_layout() || g_no_ic || g_r2k || mode != SendMode::kSend ||
+      sh.defined.count("send") != 0 || sh.defined.count("__send__") != 0)
+    return "";
+  unsigned ireg = 0;
+  const RowTable *t = row_site(sh, irep, insns, idx, a, ireg);
+  if (t == nullptr) return "";
+  const unsigned regs = c.regmap != nullptr ? static_cast<unsigned>(c.regmap->size()) : c.nregs;
+  std::size_t longest = 0;
+  for (const auto &arm : t->arms) longest = std::max(longest, arm.size());
+  if (a + longest + 1 >= regs || ireg >= regs) return "";
+  const std::string w = wty(), done = done_label(c), other = done_label(c);
+  std::vector<std::string> labels;
+  for (std::size_t i = 0; i < t->arms.size(); ++i) labels.push_back(done_label(c));
+  const std::string iw = load_word(c, c.reg(ireg)), is = c.fresh(), lo = c.fresh(), hi = c.fresh();
+  const std::size_t size = t->arm_of.size();
+  c.line("(let " + is + " bool " + word_is_int(c, iw) + ")");
+  c.line("(if " + is + " (then");
+  c.line("(let " + lo + " bool (le.s " + w + " " + wconst(1) + " " + iw + "))");
+  c.line("(let " + hi + " bool (lt.s " + w + " " + iw + " " + wconst(static_cast<long long>(2 * size)) + "))");
+  c.line("(if " + lo + " (then (if " + hi + " (then");
+  // (the index's word is 2i+1: a tree of comparisons, runs of one arm as one leaf)
+  std::vector<std::pair<std::size_t, int>> runs;  // (first index, arm)
+  for (std::size_t i = 0; i < size; ++i) {
+    if (runs.empty() || runs.back().second != t->arm_of[i]) runs.emplace_back(i, t->arm_of[i]);
+  }
+  const std::function<void(std::size_t, std::size_t)> tree = [&](std::size_t from, std::size_t to) {
+    if (to - from == 1) {
+      if (runs[from].second >= 0) c.line("(goto " + labels[static_cast<std::size_t>(runs[from].second)] + ")");
+      else c.line("(goto " + other + ")");
+      return;
+    }
+    const std::size_t mid = (from + to) / 2;
+    const std::string less = c.fresh();
+    c.line("(let " + less + " bool (lt.s " + w + " " + iw + " " + wconst(static_cast<long long>(2 * runs[mid].first + 1)) + "))");
+    c.line("(if " + less + " (then");
+    tree(from, mid);
+    c.line(") (else");
+    tree(mid, to);
+    c.line("))");
+  };
+  tree(0, runs.size());
+  c.line("))))))");
+  c.line("(goto " + other + ")");
+  const std::string tmp = c.uniq();
+  c.add_slot(tmp, kV());
+  for (std::size_t r = 0; r < t->arms.size(); ++r) {
+    const std::vector<RowElem> &row = t->arms[r];
+    c.line("(label " + labels[r] + ")");
+    const std::string items = c.fresh();
+    c.line("(let " + items + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_row_items\" " + c.reg(a + 1) + " (const long " +
+           num(row.size()) + ")))");
+    std::vector<std::string> words(row.size());
+    std::size_t open = 0;
+    for (std::size_t j = 0; j < row.size(); ++j) {
+      const std::string p = c.fresh(), v = c.fresh(), eq = c.fresh();
+      words[j] = v;
+      c.line("(let " + p + " (ptr " + w + ") (offset " + items + " " + std::to_string(j * static_cast<std::size_t>(g_value_bytes)) + "))");
+      c.line("(let " + v + " " + w + " (load " + w + " " + p + "))");
+      const std::string want = row[j].sym ? sym_word(c, sh, row[j].s, "$\"" + tmp + "\"") : wconst(2 * row[j].i + 1);
+      c.line("(let " + eq + " bool (eq " + w + " " + v + " " + want + "))");
+      c.line("(if " + eq + " (then");
+      ++open;
+    }
+    // (a guessed row whose call the lowering refuses, one no run may ever make, leaves the send to the code below)
+    const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
+    // the literal send: its arguments in R[a+1] on, in place of the Array (every element is read before any is written)
+    for (std::size_t j = 1; j < row.size(); ++j) {
+      const std::string p = c.fresh();
+      c.line("(let " + p + " (ptr " + w + ") (offset " + c.reg(a + static_cast<unsigned>(j)) + " 0))");
+      c.line("(store " + w + " " + p + " " + words[j] + ")");
+    }
+    const RegFacts *const facts = std::exchange(c.site_facts, nullptr);
+    const int maybe = std::exchange(c.send_maybe, kTyNone), fact = std::exchange(c.send_fact, kTyNone);
+    emit_gem_guard(c, c.reg(a), row[0].s);
+    const std::string was_name = std::exchange(c.row_name, row[0].s);
+    std::vector<std::string> syms;
+    for (std::size_t j = 1; j < row.size(); ++j) syms.push_back(row[j].sym ? row[j].s : "");
+    std::swap(c.row_syms, syms);
+    try {
+      lower_send(c, sh, in, row[0].s, a, static_cast<unsigned>(row.size() - 1), 0, false, mode, "r" + std::to_string(r));
+      c.line("(goto " + done + ")");
+    } catch (const Refused &) {
+      c.body.cut(static_cast<std::size_t>(mark), false);
+    }
+    std::swap(c.row_syms, syms);
+    c.row_name = was_name;
+    c.site_facts = facts;
+    c.send_maybe = maybe;
+    c.send_fact = fact;
+    for (std::size_t i = 0; i < open; ++i) c.line("))");
+    c.line("(goto " + other + ")");
+  }
+  c.line("(label " + other + ")");
+  return done;
+}
+
+// ROW_ENTRY: in an entry of predicted arguments, a send of a parameter as the name, tested for the predicted Symbol: then
+// the literal send, else the send as it was (label returned, "" for no such site).
+std::string row_param_dispatch(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                               std::size_t idx, SendMode mode, unsigned a, unsigned n) {
+  if (sh.rows.seed_irep != &irep || c.kind != Kind::Method || mode != SendMode::kSend || sh.defined.count("send") != 0 ||
+      sh.defined.count("__send__") != 0)
+    return "";
+  const int p = row_param_send(insns, irep, idx);
+  if (p < 0 || static_cast<std::size_t>(p) >= sh.rows.seed.size()) return "";
+  const std::string name = sh.rows.seed[static_cast<std::size_t>(p)];
+  if (name.empty() || sh.defined.count(name) == 0) return "";
+  // (an entry is called only by a row's arm, with the verified Symbol in the parameter: one the body never writes needs no test)
+  const bool kept = row_param_kept(insns, irep, static_cast<unsigned>(p + 1));
+  const std::streamoff mark = static_cast<std::streamoff>(c.body.tellp());
+  std::string done = "-";
+  if (!kept) {
+    done = done_label(c);
+    const std::string tmp = c.uniq(), w = wty();
+    c.add_slot(tmp, kV());
+    const std::string got = load_word(c, c.reg(a + 1)), want = sym_word(c, sh, name, "$\"" + tmp + "\""), eq = c.fresh();
+    c.line("(let " + eq + " bool (eq " + w + " " + got + " " + want + "))");
+    c.line("(if " + eq + " (then");
+  }
+  const RegFacts *const facts = std::exchange(c.site_facts, nullptr);
+  const int maybe = std::exchange(c.send_maybe, kTyNone), fact = std::exchange(c.send_fact, kTyNone);
+  bool refused = false;
+  try {
+    emit_gem_guard(c, c.reg(a), name);
+    drop_name(c, a, n, false);
+    lower_send(c, sh, in, name, a, n - 1, 0, false, mode, "q" + std::to_string(idx));
+  } catch (const Refused &) {
+    refused = true;
+  }
+  c.site_facts = facts;
+  c.send_maybe = maybe;
+  c.send_fact = fact;
+  if (refused) {  // (a predicted call the lowering refuses: the send stays as it was)
+    c.body.cut(static_cast<std::size_t>(mark), false);
+    return "";
+  }
+  if (!kept) {
+    c.line("(goto " + done + ")");
+    c.line("))");
+  }
+  return done;
+}
+
 void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                        std::size_t idx, SendMode mode, const std::string &name, unsigned a, unsigned n, unsigned k,
-                       bool has_blk) {
+                       bool has_blk, bool rows_done = false) {
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
@@ -2869,6 +3101,18 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   }
   if (k != 0) {
     lower_send_family_kw(c, sh, in, irep, insns, idx, mode, a, n, k, has_blk);
+    return;
+  }
+  std::string row_done;
+  if (n != 15 && n != 0 && k == 0 && !has_blk && !rows_done && (row_done = row_param_dispatch(c, sh, in, irep, insns, idx, mode, a, n)) != "") {
+    if (row_done == "-") return;  // (no test: the send is the literal one)
+    lower_send_family(c, sh, in, irep, insns, idx, mode, name, a, n, k, has_blk, true);
+    c.line("(label " + row_done + ")");
+    return;
+  }
+  if (n == 15 && !has_blk && !rows_done && (row_done = row_dispatch(c, sh, in, irep, insns, idx, mode, a)) != "") {
+    lower_send_family(c, sh, in, irep, insns, idx, mode, name, a, n, k, has_blk, true);
+    c.line("(label " + row_done + ")");
     return;
   }
   if (n == 15) {

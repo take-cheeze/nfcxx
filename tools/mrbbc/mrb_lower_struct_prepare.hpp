@@ -30,6 +30,10 @@ bool struct_body_safe(const mrb::Irep &body, const StructClass &sc) {
       case mrb::OP_RETURN: case mrb::OP_RETURN_BLK:  // (reg_use counts self for them)
         if (in.args.at(0) == 0) return false;
         break;
+      // (reg_use counts self for these too, as the scope a constant or a literal is made in: none of them hands self on)
+      case mrb::OP_GETCONST: case mrb::OP_GETMCNST: case mrb::OP_STRING: case mrb::OP_GETIDX:
+        if (in.args.at(0) == 0) return false;
+        break;
       default: {
         const RegUse u = reg_use(in);
         if (u.all || std::count(u.use.begin(), u.use.end(), 0u) != 0) return false;

@@ -94,7 +94,7 @@ module ScriptWorldMrbbcBuild
   # Aborts (SystemExit) when the lowering fails or refuses the program.
   def self.lower_ir(sources:, dir:, value: ENV.fetch('MRBBC_VALUE', '8'), lower: ensure_lower, record: [], record_env: {}, flags: [],
                    closed_native: nil, module_natives: nil, type_flow_in: nil, float_inline: true,
-                   const_final: true, rt_cflags: nil, threads: false, closed_requires: false, allow_core_redef: false)
+                   const_final: true, rt_cflags: nil, threads: false, closed_requires: false, refuse_core_redef: false)
     env = ENV.keys.grep(/\A(?:BC2CPP_|OUT_DIR\z|OUT_SYMBOL\z|ONLY_OWNERS\z|OTHER_OWNERS\z|NATIVE_SRCS\z|FOREIGN_RUBY_SRCS\z)/)
              .to_h { |key| [key, nil] }
     env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
@@ -104,16 +104,19 @@ module ScriptWorldMrbbcBuild
                          'BC2CPP_MRBBC_ATTR_LINK', 'BC2CPP_MRBBC_NO_ATTR_LINK', 'BC2CPP_MRBBC_NO_VER_KERNEL', 'BC2CPP_MRBBC_NO_VER_HOIST',
                          'BC2CPP_MRBBC_NO_ITER_RANGE_STEP',
                          'BC2CPP_MRBBC_NO_FLONUM',
-                         'BC2CPP_MRBBC_ALLOW_CORE_REDEF',
+                         'BC2CPP_MRBBC_REFUSE_CORE_REDEF',
                          'BC2CPP_MRBBC_NO_NUM_SHORT',
                          'BC2CPP_MRBBC_NO_ITER_RANGE_TEMP',
                          'BC2CPP_MRBBC_NO_FLT_ROUND',
                          'BC2CPP_MRBBC_NO_CONST_NARROW',
                          'BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS',
-                         'BC2CPP_MRBBC_NO_STRUCT_FLOW',
-                         'BC2CPP_MRBBC_NO_UNPACK_KINDS', 'BC2CPP_MRBBC_NO_FE_LAST_WRITE'))
+                         'BC2CPP_MRBBC_NO_FLOW_MAP_SITES', 'BC2CPP_MRBBC_NO_FLOW_ITER_PARAMS',
+                         'BC2CPP_MRBBC_NO_FLOW_INT_OPS', 'BC2CPP_MRBBC_NO_FLOW_NIL_ARITH',
+                         'BC2CPP_MRBBC_CHECK_CORE_RESULTS',
+                         'BC2CPP_MRBBC_NO_STRUCT_FLOW', 'BC2CPP_MRBBC_NO_ROW_DISPATCH',
+                         'BC2CPP_MRBBC_NO_UNPACK_KINDS', 'BC2CPP_MRBBC_NO_UNPACK1_KINDS', 'BC2CPP_MRBBC_NO_INT_ITER_DROP', 'BC2CPP_MRBBC_NO_ARRAY_NEW', 'BC2CPP_MRBBC_NO_INIT_FREE_BLOCKS', 'BC2CPP_MRBBC_NO_FE_LAST_WRITE'))
     env['BC2CPP_MRBBC_NO_CONST_FINAL'] = '1' unless const_final
-    env['BC2CPP_MRBBC_ALLOW_CORE_REDEF'] = '1' if allow_core_redef
+    env['BC2CPP_MRBBC_REFUSE_CORE_REDEF'] = '1' if refuse_core_redef
     env['BC2CPP_MRBBC_CLOSED_NATIVE'] = closed_native if closed_native
     env['BC2CPP_MRBBC_MODULE_NATIVES'] = module_natives if module_natives
     env['BC2CPP_MRBBC_TYPE_FLOW_IN'] = type_flow_in if type_flow_in
@@ -172,7 +175,7 @@ module ScriptWorldMrbbcBuild
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil, ir_output: nil,
                  ir: nil, extra_c: [], rt_cflags: ENV.fetch('RT_CFLAGS', ''), closed_native: nil, emitter: nil,
                  module_natives: nil, type_flow_in: nil, float_inline: true, const_final: true, threads: false,
-                 closed_requires: false, allow_core_redef: false)
+                 closed_requires: false, refuse_core_redef: false)
     root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
@@ -195,7 +198,7 @@ module ScriptWorldMrbbcBuild
                           lower_ir(sources: sources, dir: dir, value: value, lower: lower, record: record, record_env: record_env,
                                    closed_native: closed_native, module_natives: module_natives, type_flow_in: type_flow_in,
                                    float_inline: float_inline, const_final: const_final, rt_cflags: rt_cflags, threads: threads,
-                                   closed_requires: closed_requires, allow_core_redef: allow_core_redef))
+                                   closed_requires: closed_requires, refuse_core_redef: refuse_core_redef))
       ssa = File.join(dir, 'program.ssa')
       ruby_env, ruby = self.ruby
       native = emitter

@@ -137,9 +137,7 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
     run.call(cc, '-std=c99', '-w', "-DMRBBC_VALUE=#{value}", *extra, '-c', File.join(rt, 'driver.c'), '-o', driver)
     builds.each do |name, (program, gems, expected)|
       base = File.join(work, "#{name}#{value}")
-      # app.rb defines String#swapcase again, which the closed world otherwise refuses
-      redef = program == 'app.rb' ? { 'BC2CPP_MRBBC_ALLOW_CORE_REDEF' => '1' } : {}
-      ir = run.call(env.merge(gems, redef), RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+      ir = run.call(env.merge(gems), RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                     "--mrbbc-value=#{value}", File.join(dir, program))
       check.call(!ir.include?('mrbbc_gem_'), 'the IR of a build with every gem has a gem guard') if name == 'full'
       if name == 'unused'

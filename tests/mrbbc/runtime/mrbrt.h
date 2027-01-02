@@ -525,6 +525,10 @@ long mrbbc_enum_site(MV *ret, MV *argv, long argc, const char *name);
 /* a call of one of Enumerable's methods, in a program that names Enumerable: an object of a class that includes it, with no
  * method of its own by the name, becomes the Enumerator of its each (1); 0 and nothing changed for any other receiver */
 long mrbbc_enum_wrap(MV *recv, const char *name);
+/* CORE_REDEF_LOWER (a program that defines a method of the core again; the lowering says which first) */
+void mrbbc_redef_enum(const char *list);
+void mrbbc_redef_each(int mask);
+long mrbbc_each_wrap(MV *recv, const char *name);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
@@ -1334,6 +1338,8 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub);
 /* The name of a splat send (ary[0], into *name) and its first argument (ary[1], into *arg1, when there is one); the count of
  * the arguments after the name. An empty splat is mruby's ArgumentError (given 0, expected 1+). */
 long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary);
+/* ROW_DISPATCH: the elements of a plain Array of n, else zeros (the lowered code compares each with a predicted row's) */
+const MV *mrbbc_row_items(const MV *row, long n);
 /* SPLAT_COUNTS (a builtin called with a splat): the Array's elements into regs[0..], when there are no more than max;
  * the count. */
 long mrbbc_splat_spread(MV *regs, long max);
@@ -1356,6 +1362,9 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
 /* A call to a builtin of one class (String or Array) at a count outside its arity: ArgumentError for that class, NoMethodError for
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
+/* CORE_RESULTS_CHECK (mrbbc_lower --check-core-results, a test build): see mrbrt.c */
+int mrbbc_check_class(const MV *v);
+void mrbbc_check_result(const MV *res, int cls, int arg, const char *name, int argc, int mask);
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
 /* The same where the call's count of arguments is known: a count that the builtin's method in the pinned mruby does not take is
  * its ArgumentError (CORE_ARITY, mrbbc_core_arity.inc) in place of the NotImplementedError. */

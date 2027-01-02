@@ -1777,9 +1777,26 @@ names, another receiver: "an alias of a computed name"), which may be one and na
 computed send may not select `alias_method` (the guard's strict names). `method(:send)`, `public_method`,
 `instance_method`, `:send.to_proc` and `&:send` turn type flow off by the rules above.
 
-`CORE_RESULTS`: a send of a name only core has (no method, accessor, Struct member or alias of the program's, and no native
-spells it) has a kind whatever its receiver is: `!` and `!=` give true or false, `to_f` a Float, `to_i` an Integer, `sin`,
-`cos` and `atan2` a Float. `==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
+`CORE_RESULTS`: the kinds of what builtins give are the lines of `tests/mrbbc/runtime/mrbbc_core_results.inc`, which the
+lowering's table and the runtime's check both include. An `ANY` line holds whatever the receiver is, and is taken for a send
+of a name only core has (no method, accessor, Struct member or alias of the program's, and no native spells it): `!` and
+`!=`, the predicates (`nil?`, `empty?`, `is_a?`, `include?`, `key?`, `respond_to?`, ...) true or false, `to_f` and Math's
+functions a Float, `to_i` and `ord` an Integer, `gsub` and `tr` a String, `split`, `keys`, `chars` and `bytes` an Array. A line
+of a class (`INTEGER`, `FLOAT`, `STRING`, `ARRAY`, `HASH`) is taken for a receiver the flow proves of exactly that class,
+whatever the other classes' methods of the name give, when no method of the program answers it there (`core_program_free`,
+as `ARRAY_ELEMS`'s builtins): an Integer's bit operators and `%` with an Integer or Float argument, `-@`, `abs`, `floor`,
+`ceil`, `round`, `truncate`, a Float's the same, and `size` and `length`. Unknown receivers get no kind from these. Names
+left out because the builtins do not agree: `===` (`Proc#===` is the call; Kernel's `===` of an object calls its `==` and
+hands on whatever that gives), `&`, `|`, `<<`, `+` and the other operators, `to_s` and `inspect` (`Exception`'s message),
+`floor` and friends of an unknown receiver.
+
+A test build checks the lines: `--check-core-results` (`BC2CPP_MRBBC_CHECK_CORE_RESULTS=1`) puts a call after every send
+that a line covers, which a runtime built `-DMRBBC_CHECK_RESULTS` asserts (`mrbbc_check_result`, which aborts with the name
+and the classes); without the macro the calls do nothing, and without the switch there are none. Run the lowering suite
+with both (`MRBBC_LOWER_FLAGS=--check-core-results RT_CFLAGS=-DMRBBC_CHECK_RESULTS`) after adding a line, and add the
+line's edge cases to `tests/mrbbc/lower/core_results.rb`.
+
+`==` of two kinds the flow does not know is true or false by the same rule; `<`, `<=`, `>` and
 `>=` may also be nil (`Module#<`), and have no kind in a program with `method_missing`; two numbers compare to true or
 false. A receiver that may have readers made at run time is not covered, nor is one that may reach `method_missing`.
 An Array (exactly one: a literal's, or a variable the flow has as one) times an Integer is a new Array (`[0] * 16`), where
@@ -1795,6 +1812,66 @@ or writes, or (2) a constant that is one frozen literal: its name is assigned on
 `remove_const`, `autoload` or `const_missing`. A constant that is not frozen has no kinds, whether or not anything changes
 it; an element that is itself an Array or a Hash has none either. `--no-unpack-kinds` turns it off. It changes nothing in
 optcarrot (`DUMMY_FRAME` and `BOOT_FRAME` are not frozen, and its computed `const_get` can reach them) or in DOOM.
+
+`UNPACK1_KINDS`: `x.unpack1(format)` gives a number or nil where the format is a literal of one number directive (`c C s S
+v n` a small Integer; `l L q Q j J i I V N U` an Integer; `e E f F d D g G` a Float), with any of `_ ! < >` and a count or
+`*`. Only String has the builtin (`mrbbc_unpack1` raises NoMethodError on any other receiver) and it answers nil when the
+String is too short, so the receiver's kind does not matter; no method of the program or of a native may have the name, and
+no method_missing may take the send. Any other format, a computed one and `a2`, `vv` or `x2v` give nothing.
+`--no-unpack1-kinds` turns it off. DOOM's map lumps are read this way: with it and `INT_ITER_DROP`, 12 of MapData's 14
+variables have a kind (8 before) and the Vertex, Seg, Sidedef, Subsector and Node Arrays are followed.
+
+`INT_ITER_DROP`: the value of a block given to `times`, `upto` or `downto` on a receiver of no known kind is dropped, so an
+Array the block ends with (`n.times { @list << x }`) stays followed. The name must be the builtins' alone (no method,
+accessor, Struct member, alias or native of it) and the program must have no `method_missing`: then the method that runs is
+Integer's (or String's `upto`), which keeps no block's value, and any other receiver raises. `each` and the rest keep their
+rule (a receiver of a core class itself): an Enumerator's `each` hands the block to `map`. `--no-int-iter-drop` turns it off.
+
+`ARRAY_NEW`: `Array.new` with up to two arguments, on the constant `Array` that binds the builtin (no class or assignment of
+that name, no `new` of the program's), is exactly an Array, of its own site of `ARRAY_ELEMS`. Its items are the second
+argument; nil with a size alone; unknown with a block (the block's values are lost) or with one argument that may be an Array
+to copy. A block that `break`s gives the send another value, so such a call has no kind. `--no-array-new` turns it off.
+DOOM's Renderer has 28 of 47 variables with a kind (13 before), and with `INIT_FREE_BLOCKS` 8 of them may be nil (28 before).
+
+`INIT_FREE_BLOCKS` (`INIT_HELPERS`): a block of `initialize` with no instance variable, no call on self, no self as a value,
+no closure and no `return` can hand nothing of the object on, whoever is given it; and `warn`, `puts`, `print` and `p` as
+self calls are Kernel's where the program has no method of the name and no `method_missing`. Neither ends the walk. An
+`Array.new(n) { }` block runs before the call returns, as a builtin's block on a literal does. `--no-init-free-blocks` turns
+it off.
+
+A method of a followed Struct class may read a constant (`flags & FLAGS[:SOLID]`) and index what it reads: the instruction
+names self as its scope, and hands it nowhere. No member of DOOM's map structs has a kind yet: a struct read from
+`@subsectors[node_idx & ~SUBSECTOR_FLAG]` is not followed (the index may be false or an Integer to the flow), a Sector's
+Array is lost at a `<<` of a value of no known kind, and a Linedef's at a `yield`.
+`INT_OPS` (`--no-flow-int-ops`): `&`, `|`, `^`, `<<`, `>>` and `%` of an Integer and an Integer give an Integer, where
+nothing of the program's or a native's answers the name for an Integer. Two small integers give a small one by `&`, `|`, `^`
+and `%`, and a small left operand by `>>` of a literal count of 0 or more. A maybe:Integer receiver counts for `<<`, `>>`
+and `%` (nil has none of them), not for `&`, `|`, `^` (`nil & 1` is false).
+
+`NIL_ARITH` (`--no-flow-nil-arith`): `+`, `-`, `*` and `/` with an operand that may be nil, the other kinds numbers, give
+what the numbers give: a nil right operand raises, and a nil left one does when NilClass has no method of the name and there
+is no `method_missing`. An element read is always maybe:, so an emulator's sums of elements had no kind.
+
+`ITER_PARAMS` (`--no-flow-iter-params`): the parameter of a block given to `Integer#times`, `upto`, `downto` or `step` is an
+Integer (small when the receiver, and for `step` the limit and step, are; `step` needs all three Integers), and of `each`,
+`map` and the like on a Range literal made just before with two Integer ends. The call must run the builtin (the test
+`BLOCK_UPVARS` uses), and a Range's `each` must be the builtin's too.
+
+`MAP_SITES` (`--no-flow-map-sites`): `map` or `collect`, with a block written at the call, of an Array or Range literal made
+just before, makes an Array of a site of its own (`ARRAY_ELEMS`) whose elements are the block's values. Not with a `break`
+in the block, and only where the program and its natives have no method of the name at all (an Array's and a Range's `map`
+are `Enumerable`'s, which a module's method of the name may replace) and the receiver's `each` is the builtin's. It is decided from the instructions
+alone. A `map` of any other receiver gives an Array with no element kinds, as before.
+
+Measured on optcarrot (2027-01-01, callgrind, 180 less 60 frames): sends with no receiver kind 1230 of 2003 before, 1192
+after; variables with a kind PPU 40 of 70 before, 44 after, APU 10 of 21 before, 12 after, CPU 6 of 31 both. Instructions a
+frame 31.45M before, 31.39M after, all of the gain from `MAP_SITES` (PPU's `@name_lut`, `@attr_lut`, `@nmt_ref`,
+`@sp_map_buffer`). `run.sh`'s `type_flow_counts` table has the rows of the four rules; `flow_map_sites.rb`,
+`flow_int_ops.rb` and `flow_own_ops.rb` run them.
+
+What keeps optcarrot's hot variables without a kind: CPU's `send(*DISPATCH[@opcode])` may run any method of CPU, so no
+parameter of CPU's has one; what CPU reads from memory goes through `Method#[]`; and the PPU's and APU's registers are set
+from what CPU writes. None of the four rules reaches those.
 
 With `--type-flow-in`, a note says why there is no type flow. `--no-type-flow` turns it off, and `--report-facts` lists the kinds.
 
@@ -1832,6 +1909,32 @@ lowers the send as the kind alone would (the class's method, the variable's slot
 `EXACT_CORE_SEND`: a receiver the facts prove a value of a core class itself (an Array literal's, a String, a Hash, an Integer)
 takes the builtin with no lookup, also for a name classes of the program define. Not for a name a module defines while the
 program calls `include`, a top-level method's, or a native's without `--no-core-natives`.
+
+#### Splat sends of a constant table's rows
+
+`ROW_DISPATCH` (`mrb_lower_rows.hpp`, `row_dispatch` in `mrb_lower_send.hpp`; `--no-row-dispatch`,
+`BC2CPP_MRBBC_NO_ROW_DISPATCH=1`) takes `send(*TABLE[i])` (or `__send__`), a computed send of a row of a constant
+table, such as an interpreter's opcode table.
+
+The rows are predicted, not proved. A small evaluator runs the program's top level and class bodies when the first such site
+is lowered: literal Arrays, Hashes, Symbols, Integers and Strings, `each`, `each_with_index`, `map`, the program's own
+class methods and a few operations of those values. It goes on past what it does not know (an unknown condition falls
+through), so it may predict wrong rows or none. Soundness rests on the code at the send alone: it compares the index with
+the table's size, then the Array found at run time with the predicted row, element by element (a Symbol's word, a small
+Integer's), and only when all are equal stores the arguments and lowers `send(:name, ...)` of those literals. Any other
+index or value takes the send as it was, so rows changed at run time, a program's own `[]`, and wrong predictions cost
+speed only. Taken for a table of at most 1024 elements, rows of at most 8 (a program method's name, then Symbols and small
+Integers), at most 256 distinct rows and one table of the constant's name. Off in module mode, in layouts without word
+values (16), under `--no-ic`, and in a program that names `ruby2_keywords` or defines `send` or `__send__`. A predicted
+call that the lowering refuses leaves its row to the send.
+
+`ROW_ENTRY`: a method a row's arm calls that sends one of its parameters as a name (`send(mode, true, false)`,
+`send(instr)`) is lowered again for the row's Symbols, as `mrb_m<n>_t<1000+k>`, within a budget of 20000 instructions
+for all of them. Only a row's arm, which verified the Symbols, calls such an entry: where the body never writes the
+parameter (no block, no rescue, no instruction with the register as its first operand) the send is the literal one,
+otherwise it is tested for the predicted Symbol first.
+
+optcarrot (`send(*DISPATCH[@opcode])`, 256 rows): 31.46M to 29.87M instructions a frame, binary 6.34 MB to 6.96 MB.
 
 #### Struct members
 
@@ -5139,17 +5242,10 @@ microcontroller), linked into the class's lists in place instead of being built 
     it; `STR_OWN_OP` covers `==`, `!=`, `<`, `<=`, `>`, `>=` defined themselves). A program's `Symbol#to_proc` is
     refused (`err/sym_to_proc_own.rb`): the block of a `&:name` is lowered as the call of the method named.
 
-  A program that defines `each` in Array, Hash or Range themselves is lowered, and a send of `each` calls it
-  (`tests/mrbbc/prelude/iter_guards.rb`). Different from mruby, and not refused: the pinned mruby builds `map`,
-  `select`, `inject`, `include?` and most of the rest on `each`, and the runtime's builtins iterate the value themselves,
-  so they do not run the program's each (nor that of a subclass of Array). A refusal of the redefinition was tried and
-  taken back: it broke `iter_guards.rb`. The each of a subclass or of a class of the program is the program's own
-  (`core_each_subclass.rb`). Making the builtins go through the program's each was measured and not done: the guard
-  itself is cheap (a word tested in `mrbbc_it_begin` and `mrbbc_iter`: 0.19 % of the instructions of a loop of `map`,
-  `select`, `inject`, `count` and `include?` over an Array of 8, by callgrind), but `iter_guards.rb` pins CRuby's
-  answer for `map` of an Array whose `each` the program redefined (CRuby's `Array#map`, `select` and `include?` are
-  Array's own and do not call `each`), and the builtins of an Array are entered in many more places than those two
-  (the typed paths of the lowering among them).
+  A program that defines `each` in Array, Hash or Range themselves runs it from Enumerable's names, as CRuby does
+  (`CORE_REDEF_LOWER`, below): `map` of a Range or a Hash, `sum` or `find` of an Array. A method the class has of its own in
+  CRuby (`Array#map`) keeps its own. The each of a subclass or of a class of the program is the program's own
+  (`core_each_subclass.rb`); the builtins do not run the each of a subclass of Array.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
@@ -7840,7 +7936,10 @@ places that refuse.
 
 | Refused | Why | Message (after `refused: `) | Switch |
 |---|---|---|---|
-| A method the core has, defined again in a reopened core class or module (`CORE_REDEF`, below) | the closed world takes core methods to be the core's | `the closed world refuses the redefinition of a core method: Array#[] (...)` | `--allow-core-redef`; `--module` |
+| Only with `--refuse-core-redef`: a method the core has, defined again in a reopened core class or module (`CORE_REDEF`, below) | for a build that wants core methods to stay the core's | `the closed world refuses the redefinition of a core method: Array#[] (...)` | off by default |
+| `initialize` defined in Array, Hash or String themselves | the runtime's `new` and literals would not run it | `a redefinition of initialize of a core value class is not lowered yet (...)` | none |
+| `each` defined in Set, Enumerator, Enumerator::Lazy, IO, File or Dir | their builtins would not run it | `a redefinition of each of this core class is not lowered yet (...)` | none |
+| `attr_reader`, `attr_writer` or `attr_accessor` in Array, Hash, String, Integer, Float, Symbol, Range, NilClass, TrueClass or FalseClass | these values hold no instance variable here (it crashed at run time) | `an attr_reader, attr_writer or attr_accessor of a core value class is not lowered yet (...)` | none |
 | A `to_proc` method of `Symbol` of the program's own | the block of `&:name` is lowered as the call of `name`, which would pass it over | `a program's Symbol#to_proc is not lowered yet (...)` | none |
 | A `Ractor` block that uses an outer local, a global other than the standard streams and the match's, an instance or class variable, or sets a constant; `Ractor.new` with no block written at the call; `Ractor` used other than as `Ractor.name`, `Ractor::Name` or `defined?(Ractor)` | a ractor sees its arguments only, as in CRuby | `path:line: a ractor ...` | none; checked only in a program that calls `Ractor.new` or `Ractor::Port.new` and has no `Ractor` of its own |
 | A `ThreadRactor.new` block that assigns an outer local or a global, or reads a variable that the `while`, `until` or `for` around it assigns | the variable would change under a thread that reads it | `path:line: the block of ThreadRactor.new ...` | none |
@@ -7892,21 +7991,55 @@ No rule refuses a dynamic feature by itself. `method_missing`, `send` with a com
 `rescue` modifiers are left to a run-time path or turn off, for the program, the static path that assumed otherwise (some
 print a line such as `closed_consts: off (the program calls const_get)`). A form of one that the lowering does not take is
 refused as any other call or shape above is (`send` and `public_send` in the main program are). A redefinition of a
-constant, or of a method of the program's own, is not refused at build time: final constants have `--no-const-final`, and
-`Object.__end_boot` and `Object.__freeze_constants` (above) are run-time calls. The forms of a core redefinition that
-`CORE_REDEF` does not see are listed below.
+constant, of a method of the program's own or of a core method is not refused at build time: final constants have `--no-const-final`, and
+`Object.__end_boot` and `Object.__freeze_constants` (above) are run-time calls. What a redefined core method does is below.
 
-## Refusing a redefined core method (`CORE_REDEF`; `--allow-core-redef` turns it off)
+## Redefining a core method (`CORE_REDEF_LOWER`)
 
-The closed world's rule that a program does not define a core method again, as a refusal at build time. The lowering exits 3
-with
+A program may define a core method again, and its method is the one that runs. Before anything is lowered the program is
+scanned (`mrb_lower_redef.hpp`) for the names that reach a core class or module: a `def`, `alias`, `alias_method`,
+`define_method` of a literal name or `attr_*` in its body; a method of a module that the program includes or prepends into
+it, transitively; and a definition in a `class_eval` or `module_eval` block whose receiver is not another constant. When the
+name is not known (a computed `define_method` on a core class, a mixin of something that is no constant), every name the
+program defines counts, and every operator. A program that redefines nothing of the core is lowered as before, and `--module`
+does none of this.
 
-    refused: the closed world refuses the redefinition of a core method: Array#[] (the core already has it; --allow-core-redef lowers the program)
+What each rule gives up, for the whole program, by name (not by class):
 
-naming every redefinition once, in the program's order (eight at most, then a count). `--allow-core-redef`
-(`BC2CPP_MRBBC_ALLOW_CORE_REDEF=1` through bc2cpp's backend, `allow_core_redef:` of `ScriptWorldMrbbcBuild.build`) lowers such
-a program as before, its own methods being the ones that run. `--module` never refuses: a module of the open world is not the
-whole program.
+- **An operator** (`+ - * / == < <= > >= [] []=`): mrbc compiles it as an instruction, which the VM does not dispatch for a
+  core value. Each such instruction becomes a send (`redef_expand`), and `a != b` becomes `==` and `!`. No type fact takes
+  the result for the core's, and the in-place arithmetic, comparison and index paths of that operator are gone. A program
+  that gives any core class an `[]` therefore pays for a method lookup at every `a[i]`.
+- **An iterator's name** (`map`, `times`, ...): no loop is inlined for it unless the site looks the method up when it runs.
+- **`each` of Array, Hash or Range**: Enumerable's names count as the program's; no loop over a collection is inlined (only
+  `times` and `upto`); a call of one of those names asks `mrbbc_each_wrap` first, which runs it on an Enumerator of the
+  receiver's `each`, unless the class has the method of its own in CRuby (`Array#map`). `send` of the name and a splat go the
+  same way.
+- **A method of Enumerable**: the runtime is told the names (`mrbbc_redef_enum`), and a Hash or a Range runs the program's
+  method instead of its builtin; an Array does for the names it has from Enumerable. A self call in Enumerable's own
+  bodies is not bound direct, as `self` may then be a collection.
+- **Any other name**: the rules that test for the program's own method (`sh.defined`, `iter_core_overridden`,
+  `core_methods_changed`, the literal, character, join, word load and vector rules) give way as they do for a method of the
+  program's.
+
+Where a redefinition is still not seen (different from CRuby, and not refused):
+
+- The runtime's builtins call core values' arithmetic and comparison natively: `sort`, `min` and `max` of Integers do not call
+  a program's `Integer#<=>`, and `inject(:+)` and `sum` do not call its `Integer#+`. `join` does not call a program's
+  `Integer#to_s`, and interpolation calls `to_s` only for the classes listed with `to_s_core_own.rb` above.
+- `case`/`when` with a String literal calls the program's `String#==`, as mruby does; CRuby's `String#===` does not.
+- mrbc folds constant arithmetic when it compiles (`1 + 2`, `x + 0`, `"a" + "b"`), and compiles `x - -1` as `x + 1`.
+- A subclass of Array, Hash or Range: the builtins do not run its `each`.
+
+Raising at run time rather than running (unchanged): a singleton method on a core value, `extend` of one, `refine`,
+reopening Comparable, and an instance variable in a method of a core value class.
+
+**`--refuse-core-redef`** (`BC2CPP_MRBBC_REFUSE_CORE_REDEF=1` through bc2cpp's backend, `refuse_core_redef:` of
+`ScriptWorldMrbbcBuild.build`) keeps the refusal of the earlier rule. The lowering exits 3 with
+
+    refused: the closed world refuses the redefinition of a core method: Array#[] (the core already has it; --refuse-core-redef refuses it)
+
+naming every redefinition once, in the program's order (eight at most, then a count). `--module` never refuses.
 
 **What is a redefinition** (`core_redefinitions`, mrb_lower.cpp): in the body of a class or module whose lexical scope is
 exactly a core name,
@@ -7924,7 +8057,7 @@ with what they inherit from Comparable and Enumerable); Exception's for the othe
 `mrbbc_object_names.inc` for Object, Kernel and BasicObject (every object's methods, Kernel's private functions and
 `method_missing` included).
 
-**What is not one**, and is lowered without the switch (`lower/core_redef_new.rb`):
+**What is not one**, and is taken with the switch too (`lower/core_redef_new.rb`):
 
 - a method of a name the class does not have (`Array#second`, `Enumerable#index_with`), and an alias to a new name;
 - a subclass's method (`class Stack < Array; def first`): an override;
@@ -7933,46 +8066,17 @@ with what they inherit from Comparable and Enumerable); Exception's for the othe
   names a program gives its own methods (`test`, `load`, `select`, `open`, `format`). Eight programs of the suite have one
   (`def ==`, `def to_s`, `def itself`, `def fork`, `def load`, `def test`, `def Array`).
 
-**Not seen** (left to the rules that were there): a singleton method of a core class (`def self.name`, `class << self`),
-`define_method`, `alias_method` and `attr_*` of a computed name (and `attr`), `define_method` or `alias_method` sent to a constant (`String.define_method(...)`), a mixin into a
-core class (`include`, `prepend`, `extend`, `refine`), `class_eval` and `instance_eval` blocks, `remove_method` and `undef`.
+**Not seen by the refusal** (they are lowered, as above): a singleton method of a core class (`def self.name`,
+`class << self`), `define_method`, `alias_method` and `attr_*` of a computed name (and `attr`), `define_method` or
+`alias_method` sent to a constant (`String.define_method(...)`), a mixin into a core class (`include`, `prepend`, `extend`,
+`refine`), `class_eval` and `instance_eval` blocks, `remove_method` and `undef`.
 
 **The runtime's own Ruby is the core.** `closed_world_prelude.rb` defines 314 of these names (it is where the closed world
 has `Enumerable#to_a`, `Array#assoc`, `Hash#store`), and `json_prelude.rb`, `ractor_prelude.rb`, `closed_world_pathname.rb`
 and `closed_world_bundler.rb` sit next to it. A body whose file the RITE's DBG table places under `tests/mrbbc/runtime/` is not
-looked at; bc2cpp's builds carry that table. A build without it that compiles the prelude would be refused for the prelude's
-own methods.
+looked at, by the scan and by the refusal; bc2cpp's builds carry that table. A build without it that compiles the prelude would take the prelude's methods for the
+program's: slower, and refused with `--refuse-core-redef`.
 
-**Programs that are built with `--allow-core-redef`.** They redefine a core method on purpose, to check that the program's
-method is the one that runs or what a rule does beside one:
-
-- `tests/mrbbc/lower`: the value programs and `err/` programs with `--allow-core-redef` in their `NAME.flags`, and the
-  programs `run.sh` writes for its IR checks, which get the switch where they are lowered;
-- `tests/mrbbc/prelude`: the programs with a `# allow-core-redef` line;
-- the tests under `tests/bc2cpp` that pass `allow_core_redef: true` or set `BC2CPP_MRBBC_ALLOW_CORE_REDEF=1`;
-- the CRuby layer's `date` test (`tests/mrbbc/runtime/cruby_compat/test/date/allow_core_redef`): its Rational stand-in defines
-  methods of a class CRuby has and the runtime has not, which the rule counts as the core's all the same.
-
-Some of these are the shapes of real gems: Zeitwerk and Bootsnap wrap `Kernel#require`
-(`alias_method :original_require, :require; def require`), and Active Support keeps `Time#+` under another name and defines
-it again. So a program that loads Zeitwerk or Active Support, the Discourse world among them, needs the switch. optcarrot's
-native bundle and DOOM Ruby's define no core method again, and neither do the scripts this repository compiles with mrbbc.
-
-**Guards the refusal makes unreachable** (follow-up; none is removed). Without the switch and outside module mode, a `def`
-or `alias` in a reopened core class cannot be what these test for; with `--allow-core-redef`, and in a module, all of them are
-needed as before. Their other arms stay needed either way (a def of the main program, a mixin, a singleton or a subclass's
-method, a computed `define_method`, a native method):
-
-- `iter_core_overridden`'s scan of the scopes Array, Hash, Range, Integer, Numeric, Object, BasicObject, Kernel, Comparable
-  and Enumerable, and the `MRBBC_IT_GUARD` sites it leaves for a name the program defines there;
-- `core_methods_changed`'s "method of a builtin's name defined in a value class" (CONST_ROM's kept Strings);
-- `ary_index_plain` under `--shared-dispatch`, and the call a reopened `Array#[]` gets for an index that is no Integer;
-- the own-method tests of the literal rules: CASE_LIT and CASE_GUARD (`===`, `==`), ARY_INCLUDE, the array operands and
-  appends, the character compares, locals and sets, the join and argument-use rules, the appends over jumps, the range
-  index, the pieces, OWN_SUM (`sh.defined` of `include?`, `==`, `[]`, `+`, `<<`, `join`, `split`, `chr` and the others);
-- the word loads and stores (`unpack1`, `unpack`, `byteslice`, `bytesplice`, `pack`, `setbyte`), the Float conversions,
-  VER_KERNEL's and VEC_LOOPS' operators, FAST_ENTRY's open operators, the `to_s` of core values in interpolation, and the
-  self facts of methods of reopened core classes.
 
 ## A faster runtime: profile-guided build and huge pages for the code
 

@@ -173,6 +173,7 @@ struct LowerOptions {
   // default; --no-type-flow disables it.
   bool type_flow = true;
   bool array_elems = true;  // ARRAY_ELEMS: what the Arrays of each literal hold (--no-array-elems turns it off)
+  bool row_dispatch = true;  // ROW_DISPATCH: splat sends of predicted table rows are guarded direct calls (--no-row-dispatch)
   bool struct_flow = true;  // STRUCT_FLOW: the members of Struct classes have kinds (--no-struct-flow turns it off)
   // FAST_ENTRY (on by default; --no-fast-entry turns it off): a small method starts with a copy of its body on the argument
   // words, with no frame, and takes the method's own code from its start when a test fails (fast_entry_ir).
@@ -243,17 +244,35 @@ struct LowerOptions {
   // ATTR_CLEAR off (--no-attr-clear): an ATTR_SITE cell's code tests the method epoch itself
   bool no_attr_clear = false;
   // CORE_REDEF: a program that defines again a method the core already has (a def or an alias of a core method's name in the
-  // body of a reopened core class or module) is refused; --allow-core-redef lowers it. Module mode never refuses it (the
-  // modules of an open world are not the whole program).
-  bool allow_core_redef = false;
+  // body of a reopened core class or module) is lowered, its method being the one that runs (CORE_REDEF_LOWER);
+  // --refuse-core-redef refuses it instead. Module mode never refuses it (a module is not the whole program).
+  bool refuse_core_redef = false;
   // NUM_SHORT off (--no-num-short): to_i and a two-item literal min/max always call the runtime
   bool no_num_short = false;
   // FLT_ROUND off (--no-flt-round): abs, ceil and floor of an unboxed Float box it and send
   bool no_flt_round = false;
   // CORE_RESULTS off (--no-flow-core-results): a send only core answers, and a comparison, have no kind in type flow
   bool no_flow_core_results = false;
+  // CORE_RESULTS_CHECK on (--check-core-results): a test build asserts the lines of mrbbc_core_results.inc after each send
+  bool check_core_results = false;
   // UNPACK_KINDS off (--no-unpack-kinds): what a multiple assignment reads from an Array (AREF) has no kind in type flow
   bool no_unpack_kinds = false;
+  // UNPACK1_KINDS off (--no-unpack1-kinds): String#unpack1 of a literal number format has no kind in type flow
+  bool no_unpack1_kinds = false;
+  // INT_ITER_DROP off (--no-int-iter-drop): the value of a block given to times/upto/downto on an unknown receiver is lost
+  bool no_int_iter_drop = false;
+  // ARRAY_NEW off (--no-array-new): what Array.new gives has no kind in type flow
+  bool no_array_new = false;
+  // INIT_FREE_BLOCKS off (--no-init-free-blocks): any block or self call of Kernel's in initialize hands self on
+  bool no_init_free_blocks = false;
+  // MAP_SITES off (--no-flow-map-sites): the Array a literal's map makes has no element kinds in type flow
+  bool no_flow_map_sites = false;
+  // ITER_PARAMS off (--no-flow-iter-params): the block parameter of a count or a Range literal has no kind in type flow
+  bool no_flow_iter_params = false;
+  // INT_OPS off (--no-flow-int-ops): an Integer's bit operators, shifts and % have no kind in type flow
+  bool no_flow_int_ops = false;
+  // NIL_ARITH off (--no-flow-nil-arith): arithmetic on a maybe:Integer has no kind in type flow
+  bool no_flow_nil_arith = false;
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
   // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while
