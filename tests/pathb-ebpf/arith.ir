@@ -1,0 +1,12 @@
+; EXPECT: 42
+(ir-module "arith.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "f"
+  (ret int)
+  (params (param %0 "a" int))
+  (let %1 int (wmul int %0 (const int 6)))
+  (return %1))
+(function "main"
+  (ret int)
+  (params)
+  (let %0 int (call int &"f" (const int 7)))
+  (return %0))

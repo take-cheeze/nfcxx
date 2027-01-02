@@ -1,0 +1,8 @@
+; REFUSE: form cadd
+(ir-module "r.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "main"
+  (ret int)
+  (params)
+  (let %0 int (const int 1))
+  (let %1 int (cadd int %0 %0))
+  (return %1))

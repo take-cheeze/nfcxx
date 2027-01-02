@@ -1,0 +1,10 @@
+; REFUSE: is not an integer scalar
+(ir-module "r.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "h"
+  (ret int)
+  (params (param %0 "p" (ptr int)))
+  (return (const int 0)))
+(function "main"
+  (ret int)
+  (params)
+  (return (const int 0)))
