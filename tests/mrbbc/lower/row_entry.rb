@@ -15,6 +15,13 @@ class M
   add(6, [:early, :one])
   add(7, [:plain, :missing_one, :two])
 
+  # what the evaluator must give up on without hanging: a table that holds itself, a huge repeat, a long loop
+  SELF = []
+  SELF << SELF
+  SELF.include?(SELF)
+  BIG = [0] * 100_000
+  (1 << 30).times { |x, y = 1| x } if TABLE.empty?
+
   attr_reader :log
 
   def initialize

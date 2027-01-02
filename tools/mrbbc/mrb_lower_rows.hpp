@@ -26,7 +26,7 @@ struct PV {
     if (k != o.k) return false;
     if (k == Int || k == Mod) return i == o.i;
     if (k == Sym || k == Str) return s == o.s;
-    if (k == Arr) return *a == *o.a;
+    if (k == Arr) return a == o.a;  // (the same Array: a deep comparison of one that holds itself would not end)
     return k == Nil || k == True || k == False;
   }
 };
@@ -66,6 +66,7 @@ class RowPredictor {
   long steps_ = 2000000;  // the instructions this evaluator runs at most (a loop it cannot end)
   static constexpr int kDepth = 16;
   static constexpr std::size_t kLen = 4096;
+  static constexpr std::size_t kMade = 1024;  // the elements of an Array that `*` or `+` makes
 
   static int arg_count(const mrb::Irep &body, const std::vector<mrb::Insn> &insns) {
     (void)body;
@@ -98,6 +99,7 @@ class RowPredictor {
   }
 
   PV yield(const PV &blk, const std::vector<PV> &args, int depth) {
+    --steps_;  // (a block this evaluator cannot run takes a step too, so a long loop of one ends)
     if (blk.k != PV::Blk) return PV();
     const std::vector<mrb::Insn> &insns = decode_lowered(*blk.body);
     const int req = arg_count(*blk.body, insns);
@@ -179,12 +181,13 @@ class RowPredictor {
           v.insert(v.end(), args.begin(), args.end());
           return recv;
         }
-        if (name == "*" && n == 1 && args[0].k == PV::Int && args[0].i >= 0 && static_cast<std::size_t>(args[0].i) * v.size() <= kLen) {
+        if (name == "*" && n == 1 && args[0].k == PV::Int && args[0].i >= 0 && args[0].i <= static_cast<long long>(kMade) &&
+            static_cast<std::size_t>(args[0].i) * v.size() <= kMade) {
           std::vector<PV> out;
           for (long long j = 0; j < args[0].i; ++j) out.insert(out.end(), v.begin(), v.end());
           return PV::array(std::move(out));
         }
-        if (name == "+" && n == 1 && args[0].k == PV::Arr && v.size() + args[0].a->size() <= kLen) {
+        if (name == "+" && n == 1 && args[0].k == PV::Arr && v.size() + args[0].a->size() <= kMade) {
           std::vector<PV> out = v;
           out.insert(out.end(), args[0].a->begin(), args[0].a->end());
           return PV::array(std::move(out));

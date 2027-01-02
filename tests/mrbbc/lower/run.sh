@@ -1700,6 +1700,18 @@ prune_fns() {
   mrbc -o "$work/prune_$1.rite" "$2" > /dev/null 2>&1 &&
     "$work/lower" --value="$VALUE" $3 "$work/prune_$1.rite" 2> "$work/prune_$1.err" | grep '^(function "mrb_[mb][0-9]' | grep -vc '^(function "mrb_m[0-9]*_fe"'  # (not FAST_ENTRY's functions)
 }
+# ROW_DISPATCH and ROW_ENTRY: row_entry.rb's sites are guarded direct calls with entries of their callees, and plain sends
+# under --no-row-dispatch (the programs' output is checked with the other programs).
+if [ "$VALUE" = 8 ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ row_entry == $MRBBC_LOWER_ONLY ]]; }; then
+  mrbc -o "$work/row_check.rite" "$dir/row_entry.rb" > /dev/null 2>&1
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/row_check.rite" > "$work/row_check.ir" 2> /dev/null
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-row-dispatch "$work/row_check.rite" > "$work/row_off.ir" 2> /dev/null
+  if grep -q mrbbc_row_items "$work/row_check.ir" && grep -q '^(function.*_t1000"' "$work/row_check.ir" &&
+     [ -s "$work/row_off.ir" ] && ! grep -q mrbbc_row_items "$work/row_off.ir"; then :; else
+    echo "FAIL row_dispatch: the sites are not guarded direct calls, or --no-row-dispatch left one"
+    fail=1
+  fi
+fi
 # The dispatchers by a number are jump tables with the default backend (scripts/pathb-qbe-emit.rb, Fn#dispatch_run: the IL's
 # jtab). tests/mrbbc/lower/dispatch_table.ir has three dispatches that are tables (a tree of halves, 64-bit numbers
 # with a hole and a negative start, arms that store) and four that must stay comparisons (a test that is read again, numbers
