@@ -2352,6 +2352,61 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   fi
 fi
 
+# INT_OPS, NIL_ARITH, ITER_PARAMS and MAP_SITES: the kind of what `go` reads, with each rule, without its switch, and in
+# a program that breaks what the rule assumes. (label ~ the kind ~ the kind with the switch ~ the switch ~ defs ~ body)
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_counts == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='~' read -r label want off switch defs body; do
+    printf '%b\nclass H\n  def initialize\n%b\n  end\n  def go = @x.tag\nend\nH.new.go\n' "$defs" "$body" > "$work/type_flow_counts.rb"
+    mrbc -o "$work/type_flow_counts.rite" "$work/type_flow_counts.rb" > /dev/null 2>&1
+    redef=
+    case $label in *_own) redef=--allow-core-redef ;; esac
+    for flags in "" "$switch"; do
+      # (MRBBC_FLOW_BODY: the facts at the send, with the maybe: kinds --report-facts leaves out)
+      got=$(MRBBC_FLOW_STATS=1 MRBBC_FLOW_BODY=go "$work/lower" --value="$VALUE" $redef $flags "$work/type_flow_counts.rite" 2>&1 > /dev/null |
+        sed -n 's/.* tag |.* r2=\([^ ]*\).*/\1/p')
+      got=${got:-none}
+      expect=$want
+      [ -n "$flags" ] && expect=$off
+      if [ "$got" != "$expect" ]; then
+        echo "FAIL type_flow_counts $label $flags: the receiver is '$got' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+and~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a & 3
+shr_literal~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a >> 1
+shr_variable~int~none~--no-flow-int-ops~_ = 1~    a = 5\n    b = -70\n    @x = a >> b
+shl~int~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a << 70
+mod~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a % 3
+and_float~none~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a & 2.0
+and_nil_recv~none~none~--no-flow-int-ops~_ = 1~    a = [5]\n    @x = a[0] & 3
+and_own~none~none~--no-flow-int-ops~class Integer; def &(o) = "s"; end~    a = 5\n    @x = a & 3
+shl_nil~int~none~--no-flow-int-ops~_ = 1~    a = [5]\n    @x = a[0] << 1
+shl_nil_own~none~none~--no-flow-int-ops~class NilClass; def <<(o) = "s"; end~    a = [5]\n    @x = a[1] << 1
+add_nil~int~none~--no-flow-nil-arith~_ = 1~    a = [5]\n    @x = a[0] + 1
+add_nil_right~int~none~--no-flow-nil-arith~_ = 1~    a = [5]\n    b = 1\n    @x = b + a[0]
+add_nil_own~none~none~--no-flow-nil-arith~class NilClass; def +(o) = "s"; end~    a = [5]\n    @x = a[1] + 1
+add_nil_missing~none~none~--no-flow-nil-arith~class NilClass; def method_missing(*) = "s"; end~    a = [5]\n    @x = a[1] + 1
+times~maybe:small~none~--no-flow-iter-params~_ = 1~    4.times { |i| @x = i }
+upto~maybe:small~none~--no-flow-iter-params~_ = 1~    1.upto(4) { |i| @x = i }
+step~maybe:small~none~--no-flow-iter-params~_ = 1~    0.step(8, 2) { |i| @x = i }
+step_float~none~none~--no-flow-iter-params~_ = 1~    0.step(1, 0.5) { |i| @x = i }
+range_each~maybe:small~none~--no-flow-iter-params~_ = 1~    (0...4).each { |i| @x = i }
+range_float~none~none~--no-flow-iter-params~_ = 1~    (0..1.5).each { |i| @x = i }
+range_var~none~none~--no-flow-iter-params~_ = 1~    r = f()\n    r.each { |i| @x = i }\n  end\n  def f = rand < 2 ? (0..1) : ("a".."b")
+range_each_own~none~none~--no-flow-iter-params~class Range; def each; yield "s"; end; end~    (0...4).map { |i| @x = i }
+map_range~int~none~--no-flow-map-sites~_ = 1~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+map_array~int~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
+map_next~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { |v| next "s" if v == 2; 7 }\n    @x = a[0] + 1
+map_break~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { break ["s"] }\n    @x = a[0] + 1
+map_pushed~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    a << "s"\n    @x = a[0] + 1
+map_enum_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = [1].map { 7 }\n    @x = a[0] + 1
+map_enum_range_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+map_own~none~none~--no-flow-map-sites~class Array; def map = ["s"]; end~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
+map_module_own~none~none~--no-flow-map-sites~module M; def map = ["s"]; end\nclass Range; prepend M; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+TABLE
+fi
+
 # UNPACK_KINDS: what a multiple assignment reads from an Array literal or a frozen constant Array has the element's kind;
 # not when the Array may be changed, is not one literal, or an index is past its end, and not with --no-unpack-kinds
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_unpack == $MRBBC_LOWER_ONLY ]]; then
