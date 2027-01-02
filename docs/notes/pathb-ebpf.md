@@ -47,6 +47,14 @@ accepts and ignores or maps: `abi-type` headers (ignored: no aggregates), `(weak
   refused. A variable packet index is emitted as base + index * size with no check of its own: the program must make the
   check (e.g. `d + i + 1 > e` before `d[i]`), and the verifier proves the access or rejects it (`cpp_pkt_sum`, `cpp_pkt_sum_unchecked`).
 - Helpers: a call to a name in `Emitter::HELPERS` becomes a call to the kernel helper by id. Any other undefined callee is refused.
+- Maps: a global that is an array of N scalars, in section `maps` (`(section "maps")`: a BPF array map) or `maps.hash`
+  (a BPF hash map): u32 keys, values of T, N entries. The emitter writes its definition (`struct nfcx_map_def`) into the
+  `maps` section; the program refers to it by a relocation. The runner creates the map with `BPF_MAP_CREATE` and patches
+  the `ld_imm64` relocations with the map's fd (`BPF_PSEUDO_MAP_FD`). Other globals are refused.
+  `bpf_map_lookup_elem` (id 1), `bpf_map_update_elem` (id 2) and `bpf_map_delete_elem` (id 3) take a map, a pointer (a
+  stack slot or a pointer register) and, for update, an integer flags value.
+- kprobe: `; PROG-TYPE: kprobe` with `; LOAD-ONLY`. The context is `struct pt_regs` (x86-64 layout in the C++ struct). The
+  kernel's test run does not take kprobe programs, so the suite checks only that the verifier accepts the program.
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
   no trap instruction), indirect or variadic calls, globals, and any other form. A refusal exits 3, and nothing is
   written.
@@ -89,14 +97,16 @@ program was rejected.
 - `%` (`crem`) and shifts are refused, so the C++ cases avoid them.
 - The context is read-only and only loaded. Packet reads are the forms above, and only on tc. Helper calls are limited to
   the zero-argument helpers in `Emitter::HELPERS` (`bpf_ktime_get_ns` id 5, `bpf_get_smp_processor_id` id 8): each is
-  called through its id, as libbpf does. Helpers with arguments need maps or pointers and are refused. A variable index into a packet is emitted without a check of its own; the
+  called through its id, as libbpf does. Helpers with arguments are limited to the table above. A variable index into a packet is emitted without a check of its own; the
   program's check must precede the access, and the verifier enforces it.
 - Socket filters do not allow `data` and `data_end` on this kernel (both 4- and 8-byte reads are `invalid bpf_context
   access`), so packet reads need `sched_cls`. The kernel's test run of a tc program passes all 64 bytes (no header is
   stripped): `data_end - data` is 64.
-- The program type is `BPF_PROG_TYPE_SOCKET_FILTER` by default and `sched_cls` with `; PROG-TYPE: sched_cls`. Both have
-  `struct __sk_buff`; the C++ tests declare the fields they use, and the verifier checks the offsets. An XDP or kprobe
-  program has a different context layout, and the C++ struct must match it. On a socket filter the kernel's test run
+- The program type is `BPF_PROG_TYPE_SOCKET_FILTER` by default, `sched_cls` with `; PROG-TYPE: sched_cls`, or `xdp`
+  with `; PROG-TYPE: xdp`. The socket filter and tc contexts are `struct __sk_buff`; an XDP context is `struct xdp_md`
+  (data at 0, data_end at 4). The C++ tests declare the fields they use, and the verifier checks the offsets. An XDP
+  verdict test (`cpp_xdp_verdict`, `cpp_xdp_drop`) returns XDP_PASS (2) or XDP_DROP (1) from a packet byte. A kprobe
+  program has a different context again (`pt_regs`), and the kernel's test run does not take it. On a socket filter the kernel's test run
   strips a 14-byte Ethernet header (len = data size - 14), which `cpp_ctx_len` depends on.
 - mrbbc: `mrbbc_lower` output calls the runtime (`tests/mrbbc/runtime/mrbrt.c`: heap, strings, symbols, printing),
   which is refused. A Ruby program reaches this emitter only where it is integer-only, e.g. a fixed-state integer

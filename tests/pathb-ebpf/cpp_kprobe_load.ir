@@ -1,0 +1,18 @@
+; LOAD-ONLY
+; ENTRY: kprobe_arg
+; PROG-TYPE: kprobe
+; Front end: tests/pathb-ebpf/cpp_kprobe_load.cpp.
+(ir-module "cpp_kprobe_load.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "kprobe_arg"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "PtRegs")))))
+  (slot "ctx" (ptr (const (struct "PtRegs"))) 8 8)
+  (store (ptr (const (struct "PtRegs"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "PtRegs"))) (load (ptr (const (struct "PtRegs"))) $"ctx"))
+  (nonnull %1)
+  (let %2 (ptr unsigned_long_long) (offset %1 112))
+  (let %3 unsigned_long_long (load unsigned_long_long %2))
+  (let %4 unsigned_long_long (and unsigned_long_long %3 (const unsigned_long_long 255)))
+  (let %5 int (iconv int %4))
+  (return %5))

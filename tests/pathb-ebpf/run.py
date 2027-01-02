@@ -9,8 +9,10 @@ For each tests/pathb-ebpf/*.ir:
                        context. The test run passes 64 bytes. On a socket filter the kernel strips the 14-byte Ethernet
                        header (len 50); on sched_cls (tc) nothing is stripped (len 64, the packet starts at byte 0).
   - `; DATA: HEX ...`  the 64 bytes the test run passes, as hex byte pairs from the start (default all zero).
-  - `; PROG-TYPE: socket_filter|sched_cls`  the program type (default socket_filter). Direct packet access (data,
-                       data_end) needs sched_cls here: the socket filter's context rejects those fields on this kernel.
+  - `; PROG-TYPE: socket_filter|sched_cls|xdp|kprobe`  the program type (default socket_filter). Direct packet access (data,
+                       data_end) needs sched_cls or xdp here: the socket filter's context rejects those fields on this kernel.
+                       An xdp program's context is struct xdp_md (data at 0, data_end at 4).
+  - `; LOAD-ONLY`  the kernel verifier must accept the program; it is not run (kprobe: the kernel's test run does not take it).
   - `; VERIFIER-REJECT: TEXT`  the emitter and clang accept it, and the kernel verifier rejects the program, with
                        TEXT in its log. A program that loads is a failure.
 
@@ -20,6 +22,7 @@ or unprivileged_bpf_disabled=0). Exits 77 (skip) when a tool or the syscall is m
 import ctypes
 import glob
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -35,7 +38,12 @@ BPF_PROG_LOAD = 5
 BPF_PROG_TEST_RUN = 10
 BPF_PROG_TYPE_SOCKET_FILTER = 1
 BPF_PROG_TYPE_SCHED_CLS = 3  # tc: the one that allows direct packet access (data, data_end) on this kernel
-PROG_TYPES = {'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS}
+BPF_PROG_TYPE_XDP = 6  # the context is struct xdp_md: data at 0, data_end at 4 (u32 each)
+BPF_PROG_TYPE_KPROBE = 2  # the context is struct pt_regs; this kernel's test run does not take kprobe programs
+PROG_TYPES = {
+    'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS,
+    'xdp': BPF_PROG_TYPE_XDP, 'kprobe': BPF_PROG_TYPE_KPROBE,
+}
 LOG_SIZE = 1 << 24  # the verifier returns ENOSPC when its log overflows, even for an accepted program
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -62,6 +70,60 @@ def load_prog(insns, log, prog_type=BPF_PROG_TYPE_SOCKET_FILTER):
     return fd, err
 
 
+BPF_MAP_CREATE = 0
+BPF_PSEUDO_MAP_FD = 1
+
+
+def readelf(flag, path):
+    return subprocess.run(['llvm-readelf', flag, '-W', path], capture_output=True, text=True, check=True).stdout
+
+
+def create_map(mtype, key_size, value_size, max_entries):
+    attr = bytearray(128)
+    struct.pack_into('<IIII', attr, 0, mtype, key_size, value_size, max_entries)
+    fd, err, _ = bpf(BPF_MAP_CREATE, attr)
+    if fd < 0:
+        raise RuntimeError(f'BPF_MAP_CREATE failed (errno {err})')
+    return fd
+
+
+def load_maps(obj, insns, tmp):
+    """Create the object's maps (its section "maps" holds each struct nfcx_map_def) and patch every ld_imm64 that the
+    object relocates against one of them to the map's fd, as libbpf does. Returns (insns, fds to close)."""
+    idx = {}
+    for line in readelf('-S', obj).splitlines():
+        m = re.match(r'\s*\[\s*(\d+)\]\s+(\S+)', line)
+        if m:
+            idx[m.group(2)] = int(m.group(1))
+    if 'maps' not in idx:
+        return insns, []
+    binp = os.path.join(tmp, 'maps.bin')
+    subprocess.run(['llvm-objcopy', '-O', 'binary', '--only-section=maps', obj, binp], check=True)
+    with open(binp, 'rb') as f:
+        mapdata = f.read()
+    fds = {}
+    for line in readelf('-s', obj).splitlines():
+        m = re.match(r'\s*\d+:\s+([0-9a-f]+)\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\S+)', line)
+        if m and int(m.group(3)) == idx['maps']:
+            mtype, key, vsize, entries = struct.unpack_from('<IIII', mapdata, int(m.group(1), 16))
+            fds[m.group(4)] = create_map(mtype, key, vsize, entries)
+    if not fds:
+        return insns, []
+    insns = bytearray(insns)
+    in_prog = False
+    for line in readelf('-r', obj).splitlines():
+        if 'Relocation section' in line:
+            in_prog = "'.relprog'" in line or "'.rel.prog'" in line
+            continue
+        m = re.match(r'\s*([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)\s+[0-9a-f]+\s+(\S+)', line)
+        if in_prog and m and m.group(3) in fds:
+            off = int(m.group(1), 16)
+            assert insns[off] == 0x18, 'a map relocation is not on an ld_imm64'
+            insns[off + 1] = (BPF_PSEUDO_MAP_FD << 4) | (insns[off + 1] & 0x0F)
+            struct.pack_into('<i', insns, off + 4, fds[m.group(3)])
+    return bytes(insns), list(fds.values())
+
+
 def test_run(fd, payload):
     data = ctypes.create_string_buffer(bytes(payload), 64)
     attr = bytearray(128)
@@ -80,6 +142,7 @@ def run_case(path, tmp):
     with open(path) as f:
         text = f.read()
     expect = refuse = reject = None
+    load_only = False
     entry = 'main'
     payload = bytes(64)
     prog_type = 'socket_filter'
@@ -89,6 +152,8 @@ def run_case(path, tmp):
             expect = int(s.split(':', 1)[1])
         elif s.startswith('; REFUSE:'):
             refuse = s.split(':', 1)[1].strip()
+        elif s.startswith('; LOAD-ONLY'):
+            load_only = True
         elif s.startswith('; VERIFIER-REJECT:'):
             reject = s.split(':', 1)[1].strip()
         elif s.startswith('; ENTRY:'):
@@ -127,6 +192,7 @@ def run_case(path, tmp):
     with open(bin_, 'rb') as f:
         insns = f.read()
 
+    insns, map_fds = load_maps(obj, insns, tmp)
     log = []
     fd, err = load_prog(insns, log, PROG_TYPES[prog_type])
     if reject is not None:
@@ -138,8 +204,15 @@ def run_case(path, tmp):
         return 'FAIL', f'expected verifier rejection {reject!r}, got errno {err}:\n{log[0].strip()}'
     if fd < 0:
         return 'FAIL', f'verifier rejected (errno {err}):\n{log[0].strip()}'
+    if load_only:
+        os.close(fd)
+        for mfd in map_fds:
+            os.close(mfd)
+        return 'ok', f'accepted by the verifier ({len(insns) // 8} instructions); not run (no test run for {prog_type})'
     got, err = test_run(fd, payload)
     os.close(fd)
+    for mfd in map_fds:
+        os.close(mfd)
     if got is None:
         return 'FAIL', f'test run failed (errno {err})'
     if got != expect:

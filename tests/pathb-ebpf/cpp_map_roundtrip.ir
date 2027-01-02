@@ -1,0 +1,40 @@
+; EXPECT: 42
+; ENTRY: map_prog
+; Front end: tests/pathb-ebpf/cpp_map_roundtrip.cpp. The map is a BPF array map; update then lookup through the map helpers.
+(ir-module "cpp_map_roundtrip.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "m" (array 4 unsigned_int) 16 4 (section "maps") (used) (init (zero 0 16)))
+
+(function "map_prog"
+  (ret int)
+  (params)
+  (slot "k" unsigned_int 4 4)
+  (slot "v" unsigned_int 4 4)
+  (slot "tmp" (ptr (const void)) 8 8)
+  (slot "tmp.1" (ptr (const void)) 8 8)
+  (slot "p" (ptr unsigned_int) 8 8)
+  (store unsigned_int $"k" (const unsigned_int 1))
+  (store unsigned_int $"v" (const unsigned_int 42))
+  (let %0 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (store (ptr (const void)) $"tmp" %0)
+  (let %1 (ptr (const void)) (bitcast (ptr (const void)) $"v"))
+  (store (ptr (const void)) $"tmp.1" %1)
+  (let %2 (ptr (const void)) (load (ptr (const void)) $"tmp"))
+  (let %3 (ptr (const void)) (load (ptr (const void)) $"tmp.1"))
+  (let %4 int (call int &"bpf_map_update_elem" @"m" %2 %3 (const unsigned_long_long 0)))
+  (let %5 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (let %6 (ptr void) (call (ptr void) &"bpf_map_lookup_elem" @"m" %5))
+  (let %7 (ptr unsigned_int) (bitcast (ptr unsigned_int) %6))
+  (store (ptr unsigned_int) $"p" %7)
+  (let %8 (ptr unsigned_int) (load (ptr unsigned_int) $"p"))
+  (let %9 bool (ne (ptr unsigned_int) %8 (null (ptr unsigned_int))))
+  (let %10 int (const int 0))
+  (if %9
+    (then
+      (let %11 (ptr unsigned_int) (load (ptr unsigned_int) $"p"))
+      (nonnull %11)
+      (let %12 unsigned_int (load unsigned_int %11))
+      (let %13 int (iconv int %12))
+      (set %10 %13))
+    (else
+      (set %10 (const int -1))))
+  (return %10))

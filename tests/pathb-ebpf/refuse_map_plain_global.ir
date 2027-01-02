@@ -1,0 +1,13 @@
+; REFUSE: global plain
+; ENTRY: map_prog
+; Front end: tests/pathb-ebpf/refuse_map_plain_global.cpp.
+(ir-module "refuse_map_plain_global.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "plain" unsigned_int 4 4 (init
+    (scalar 0 unsigned_int (const unsigned_int 5))))
+
+(function "map_prog"
+  (ret int)
+  (params)
+  (let %0 unsigned_int (load unsigned_int @"plain"))
+  (let %1 int (iconv int %0))
+  (return %1))
