@@ -571,10 +571,16 @@ class Emitter
       # A pointer to element k (a constant) of an array of elements of esz bytes: base plus k * esz.
       raise Malformed, 'index form' unless x.size == 4
       k = const_int(x[2])
-      raise Refuse, "index #{x[2].inspect[0, 30]} is not a constant (variable indices into a packet are not emitted)" if k.nil?
       esz = Integer(x[3], exception: false)
       raise Malformed, 'index element size' if esz.nil?
       raise Refuse, "index element size #{esz} (1 to 8 supported)" unless esz.between?(1, 8)
+      if k.nil?
+        # A register index: base plus idx * esz, signed 64-bit. No bounds check is emitted; the verifier proves the
+        # access from the checks the program makes (e.g. d + i >= e before d[i]), or rejects it.
+        idx = x[2]
+        raise Refuse, "index #{idx.inspect[0, 30]} is a pointer" if Ty.regnum(idx) && fn.regs[Ty.regnum(idx)] && fn.regs[Ty.regnum(idx)][:ptr]
+        return "((void *)((char *)#{pointer(fn, x[1])} + (long long)(#{operand(fn, idx)}) * #{esz}))"
+      end
       "((void *)((char *)#{pointer(fn, x[1])} + #{k * esz}))"
     when 'i2p'
       raise Malformed, 'i2p form' unless x.size == 3

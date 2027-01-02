@@ -1,0 +1,65 @@
+; EXPECT: 136
+; ENTRY: pkt_sum
+; PROG-TYPE: sched_cls
+; DATA: 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10
+; Front end: tests/pathb-ebpf/cpp_pkt_sum.cpp. The loop index is a register; the check d + i + 1 > e makes each byte read provable.
+(ir-module "cpp_pkt_sum.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "pkt_sum"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "SkBuff")))))
+  (slot "ctx" (ptr (const (struct "SkBuff"))) 8 8)
+  (slot "d" (ptr (const unsigned_char)) 8 8)
+  (slot "e" (ptr (const unsigned_char)) 8 8)
+  (slot "s" unsigned_int 4 4)
+  (slot "i" int 4 4)
+  (store (ptr (const (struct "SkBuff"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %1)
+  (let %2 (ptr unsigned_int) (offset %1 76))
+  (let %3 unsigned_int (load unsigned_int %2))
+  (let %4 unsigned_long (iconv unsigned_long %3))
+  (let %5 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %4))
+  (store (ptr (const unsigned_char)) $"d" %5)
+  (let %6 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %6)
+  (let %7 (ptr unsigned_int) (offset %6 80))
+  (let %8 unsigned_int (load unsigned_int %7))
+  (let %9 unsigned_long (iconv unsigned_long %8))
+  (let %10 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %9))
+  (store (ptr (const unsigned_char)) $"e" %10)
+  (store unsigned_int $"s" (const unsigned_int 0))
+  (block
+    (store int $"i" (const int 0))
+    (loop
+      (body
+        (let %11 int (load int $"i"))
+        (let %12 bool (lt.s int %11 (const int 16)))
+        (if %12 (then) (else (break)))
+        (block
+          (let %13 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+          (let %14 int (load int $"i"))
+          (let %15 (ptr (const unsigned_char)) (index %13 %14 1))
+          (let %16 (ptr (const unsigned_char)) (index %15 (const int 1) 1))
+          (let %17 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"e"))
+          (let %18 bool (lt.u (ptr (const unsigned_char)) %17 %16))
+          (if %18
+            (then
+              (block
+                (goto "label"))))
+          (let %19 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+          (let %20 int (load int $"i"))
+          (let %21 (ptr unsigned_char) (index %19 %20 1))
+          (let %22 unsigned_char (load unsigned_char %21))
+          (let %23 unsigned_int (iconv unsigned_int %22))
+          (let %24 unsigned_int (load unsigned_int $"s"))
+          (let %25 unsigned_int (wadd unsigned_int %24 %23))
+          (store unsigned_int $"s" %25)))
+      (step
+        (let %26 int (load int $"i"))
+        (let %27 int (wadd int %26 (const int 1)))
+        (store int $"i" %27)))
+    (label "label"))
+  (let %28 unsigned_int (load unsigned_int $"s"))
+  (let %29 int (iconv int %28))
+  (return %29))

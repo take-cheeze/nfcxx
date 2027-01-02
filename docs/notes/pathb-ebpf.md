@@ -44,7 +44,8 @@ accepts and ignores or maps: `abi-type` headers (ignored: no aggregates), `(weak
   le.u`. A byte load through a packet pointer is a typed load (`*(const T *)p`), one `ldx`: `__builtin_memcpy` from an
   address of unknown alignment becomes byte loads at offsets that are not fields, which the verifier rejects. `i2p` is
   accepted only of an integer whose single definition is a load through a pointer (a context field); any other integer is
-  refused. A variable packet index is refused: the verifier would need a bounds test that the emitter does not emit.
+  refused. A variable packet index is emitted as base + index * size with no check of its own: the program must make the
+  check (e.g. `d + i + 1 > e` before `d[i]`), and the verifier proves the access or rejects it (`cpp_pkt_sum`, `cpp_pkt_sum_unchecked`).
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
   no trap instruction), indirect or variadic calls, globals, and any other form. A refusal exits 3, and nothing is
   written.
@@ -72,7 +73,7 @@ Packet access (tc, `PROG-TYPE: sched_cls`), the forms above:
 - `cpp_pkt_short`: the check `d + 65 > e` fails for the 64-byte packet, so it returns -1.
 - `cpp_pkt_unchecked`: the same read without the check. The emitter accepts it and the kernel verifier rejects it
   (`VERIFIER-REJECT: invalid access to packet`).
-- `refuse_i2p_integer` (a constant converted to a pointer) and `refuse_pkt_varindex` (an index held in a register) are refused.
+- `refuse_i2p_integer` (a constant converted to a pointer) is refused.
 
 All 16 pass on this container's kernel (6.18).
 
@@ -86,8 +87,8 @@ program was rejected.
   tested: the entry takes no parameters and the context is not in the IR, so no runtime value reaches the loop.
 - `%` (`crem`) and shifts are refused, so the C++ cases avoid them.
 - The context is read-only and only loaded. Packet reads are the forms above, and only on tc. Helper calls are not in the
-  subset: the IR has no helper calls for them. A variable index into a packet is refused (it needs a bounds test as its
-  own form, which is not emitted).
+  subset: the IR has no helper calls for them. A variable index into a packet is emitted without a check of its own; the
+  program's check must precede the access, and the verifier enforces it.
 - Socket filters do not allow `data` and `data_end` on this kernel (both 4- and 8-byte reads are `invalid bpf_context
   access`), so packet reads need `sched_cls`. The kernel's test run of a tc program passes all 64 bytes (no header is
   stripped): `data_end - data` is 64.
