@@ -2054,10 +2054,24 @@ struct VM {
     return !(fu->code->flags & (CO_VARARGS | CO_VARKW | CO_GENERATOR)) && fu->code->kwonlycount == 0 &&
            fu->defaults.empty() && !fu->kwdefaults && fu->code->argcount == argc;
   }
-  // Inline a[i] for a list/tuple at an int index: 0 handled (pushed), 1 not applicable (kind/index type),
-  // -1 out of bounds (generic raises IndexError).
+  // Inline a[i] for a list/tuple/string at an int index: 0 handled (pushed), 1 not applicable (kind/index
+  // type), -1 out of bounds (generic raises IndexError).
   int seq_subscr(Value o, Value k, Value& out) {
     if (k.t != T_INT) return 1;  // bool keys are T_BOOL, not T_INT: generic handles them
+    if (is_kind(o, K_STR)) {
+      Str* s = as_str(o);
+      std::int64_t len = I->str_len(s);
+      std::int64_t i = k.i < 0 ? k.i + len : k.i;
+      if (i < 0 || i >= len) return -1;
+      if (I->str_len(s) == static_cast<std::int64_t>(s->s.size()))
+        out = vobj(I->intern(std::string_view(s->s).substr(static_cast<std::size_t>(i), 1)));
+      else {
+        std::size_t b = utf8_offset(s->s, static_cast<std::size_t>(i)), e = b;
+        utf8_get(s->s, e);
+        out = vobj(I->new_str(std::string_view(s->s).substr(b, e - b)));
+      }
+      return 0;
+    }
     const std::vector<Value>* xs = nullptr;
     if (is_kind(o, K_LIST)) xs = &static_cast<List*>(o.o)->v;
     else if (is_kind(o, K_TUPLE)) xs = &static_cast<Tuple*>(o.o)->v;
