@@ -2086,6 +2086,11 @@ St VM::run() {
       if (I->nest == 0 && (I->gc_wanted || I->S->gc_stress || drop_due)) {
         I->collect(true);
         I->drop_wanted = false;
+      } else if (I->nest == 0 && I->minor_wanted) {
+        // A minor collection suffices while the major threshold is not due: it sweeps only the young
+        // prefix and never finalizes, so gc_stress (which must finalize at every safe point) takes the
+        // major path above instead.
+        I->collect(false, true);
       }
       // Past the limit after a collection (or in a nested run, which cannot collect): the next instruction raises.
       if (I->S->heap_limit && I->bytes > I->mem_ceiling() && !t->aborting) {

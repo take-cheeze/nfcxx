@@ -390,6 +390,14 @@ struct StateImpl {
   std::deque<Gen*> close_queue;   // unreachable ones to close
   bool interrupt = false;         // the evaluator checks at its safe points
   bool gc_wanted = false;
+  // Generational collection: the heap list is newest-first, so the objects allocated since the last major
+  // collection are the prefix above young_limit (the head at that collection). A minor collection traces
+  // the roots as usual but sweeps only that prefix and never finalizes generators; a major collection
+  // sweeps everything and resets the watermark. young_count counts the prefix (survivors after a minor).
+  Obj* young_limit = nullptr;
+  std::size_t young_count = 0;
+  bool minor_wanted = false;
+  static const std::size_t kMinorYoung = 1024;
   // A value that may have been a generator's last reference was dropped in a frame of depth drop_depth: the collection
   // that finds it waits until control is back at that depth (a call's arguments are dropped before the callee runs).
   bool drop_wanted = false;
@@ -444,6 +452,7 @@ struct StateImpl {
     o->gcnext = heap;
     heap = o;
     if (++nobj > threshold) gc_wanted = true;
+    if (++young_count >= kMinorYoung) minor_wanted = true;
     interrupt = true;  // the safe point measures it
     return o;
   }
@@ -479,7 +488,7 @@ struct StateImpl {
   Value mk_tuple(std::initializer_list<Value> xs);
 
   // GC
-  void collect(bool finalize);
+  void collect(bool finalize, bool minor = false);
   void mark(Value v);
   void mark_obj(Obj* o);
   std::vector<Obj*> gray;

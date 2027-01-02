@@ -243,7 +243,7 @@ struct State {
   std::size_t heap_limit = 0;
 
   struct Stats {
-    std::uint64_t collections = 0, frees = 0, finalized_gens = 0, quickened = 0, deopts = 0;
+    std::uint64_t collections = 0, minor_collections = 0, frees = 0, finalized_gens = 0, quickened = 0, deopts = 0;
     std::uint64_t feedback_records = 0, speculations_installed = 0, feedback_generic = 0, reprofiles = 0;
     std::uint64_t heap_bytes = 0, memory_errors = 0;  // heap_bytes: the estimate as of the last safe point
   } stats;

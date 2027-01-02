@@ -330,6 +330,20 @@ static void test_roots() {
   S.collect();
   CHECK(repr_global(S, "closed") == "[1]", "unpinned generator closed by the collection: %s", repr_global(S, "closed").c_str());
   CHECK(S.stats.finalized_gens >= 1 && S.stats.collections >= 2, "stats counted");
+  // generational collection: churning short-lived objects triggers minor collections before any major,
+  // and a dropped generator still finalizes once a major collection runs
+  {
+    State G;
+    Result r = G.exec("def churn():\n    s = 0\n    for i in range(200):\n        x = [i, str(i)]\n        s += len(x)\n    return s\nprint(churn())\n", "<gen-gc>");
+    CHECK(r.ok() && G.stats.minor_collections >= 1, "minor collections ran: %llu",
+          static_cast<unsigned long long>(G.stats.minor_collections));
+    State F;
+    r = F.exec("log = []\nclass T:\n    def __enter__(self):\n        return self\n    def __exit__(self, *a):\n        log.append('closed')\ndef gen():\n    with T() as t:\n        yield 1\ng = gen()\nnext(g)\ndel g\n", "<gen-finalize>");
+    CHECK(r.ok(), "generator dropped");
+    F.collect();
+    CHECK(F.stats.finalized_gens >= 1, "dropped generator finalized at major: %llu",
+          static_cast<unsigned long long>(F.stats.finalized_gens));
+  }
   // many allocations across collections, with values kept by the script only
   S.set_global("count", Value::integer(S.gc_stress ? 300 : 20000));
   Result r = S.exec("acc = []\nfor i in range(count):\n    acc.append(str(i) * 2)\nlast = acc[-1] == str(count - 1) * 2\n", "<churn>");

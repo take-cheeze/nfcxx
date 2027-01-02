@@ -515,7 +515,7 @@ void StateImpl::out_of_memory() {
   raise(e_memory, "");
 }
 
-void StateImpl::collect(bool finalize) {
+void StateImpl::collect(bool finalize, bool minor) {
   // Inline caches (Instr::cached) hold values, but they are not roots: a LOAD_GLOBAL cache must not keep a value
   // alive after the dict that held it drops it (that would defeat finalization of dropped generators). Clear every
   // cache before marking, so a cache is only ever used between two collections, while its versions still guard it.
@@ -526,7 +526,8 @@ void StateImpl::collect(bool finalize) {
         in.cached = Value();
         in.cache_key = nullptr;
       }
-  S->stats.collections++;
+  if (minor) S->stats.minor_collections++;
+  else S->stats.collections++;
   auto drain = [this]() {
     while (!gray.empty()) {
       Obj* o = gray.back();
@@ -583,6 +584,35 @@ void StateImpl::collect(bool finalize) {
       close_queue.push_back(g);
     }
   }
+  if (minor) {
+    // A minor collection never finalizes: mark every listed generator (and its frame through the frame
+    // trace) so the young sweep cannot free one awaiting its close, then sweep only the young prefix.
+    for (Gen* g : fin_gens) mark_obj(g);
+    drain();
+    Obj** pp = &heap;
+    std::size_t kept = 0, freed = 0;
+    while (*pp && *pp != young_limit) {
+      Obj* o = *pp;
+      if (o->marked) {
+        o->marked = 0;
+        pp = &o->gcnext;
+        kept++;
+      } else {
+        *pp = o->gcnext;
+        bytes -= obj_size(o);
+        free_obj(o);
+        S->stats.frees++;
+        freed++;
+      }
+    }
+    for (Obj* o = *pp; o; o = o->gcnext) o->marked = 0;  // old segment: clear marks, free nothing
+    nobj -= freed;
+    young_count = kept;
+    minor_wanted = false;
+    measured = heap;
+    interrupt = gc_wanted || drop_wanted || !close_queue.empty();
+    return;
+  }
   for (Gen* g : keep) mark_obj(g);
   for (Gen* g : close_queue) mark_obj(g);
   drain();
@@ -613,6 +643,9 @@ void StateImpl::collect(bool finalize) {
   gc_bytes = bytes * 2 > kGcMinBytes ? bytes * 2 : kGcMinBytes;
   if (S->heap_limit && gc_bytes > mem_ceiling()) gc_bytes = mem_ceiling();
   gc_wanted = false;
+  young_limit = heap;
+  young_count = 0;
+  minor_wanted = false;
   interrupt = !close_queue.empty() || drop_wanted;
 }
 

@@ -260,7 +260,8 @@ Stage 2 (runtime tweaks):
 
 - [ ] Object layout and memory management: dicts keep a separate entries vector and probe-index vector, strings
       are `std::string`, there are no small-dict/small-list inline forms, and the collector is mark-and-sweep
-      only (no generational or incremental collection), run at safe points.
+      only, run at safe points — with generational minor collections that sweep
+      the young prefix since the last major (no incremental marking).
 - [ ] Faster calls and returns beyond the fast paths above: native/host calls, generator resume and
       `__init__` still go through the generic binder; no call inlining.
 - [x] String concatenation and `STORE_ATTR` for plain instances (dict-version guarded). Still generic:

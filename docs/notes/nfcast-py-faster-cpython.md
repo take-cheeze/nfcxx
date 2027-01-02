@@ -118,8 +118,9 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   vector (`Dict` in `nfcast_py_impl.hpp`); strings are `std::string`; there are
   no inline small-dict or small-list forms, and no compacting layout. The heap is
   counted in bytes (`obj_size`) for `heap_limit`, but allocation never collects
-  and collection is a single mark-and-sweep at safe points — no generational or
-  incremental collector.
+  and collection is mark-and-sweep at safe points: a minor collection sweeps only
+  the young prefix since the last major and never finalizes, but marking is still
+  whole-heap and not incremental.
 - **Calls and returns beyond the fast paths.** `CALL_EX` has a fast path (above);
   native, host, type and generator
   calls, `__init__` (`R_INIT`) and `yield from` (`SEND`) are generic. There is no
@@ -191,7 +192,7 @@ eligible for anything longer than a single call.
 
 - [x] Adaptive specializing interpreter: quickening, feedback, inline caches
 - [x] Small ints as tagged immediates; exception tables; heap frames
-- [ ] Generational/incremental GC; small-dict/small-list inline forms
+- [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
 - [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts

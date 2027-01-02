@@ -1,0 +1,1 @@
+nfcast-py: generational collection — a minor collection sweeps only objects allocated since the last major collection (young watermark) and never finalizes generators; `State::stats.minor_collections` counts them. `gc_stress` and dropped generators still take the major path.
