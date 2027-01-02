@@ -3707,15 +3707,20 @@ static bool unroll(Fn &f, const Options &opt) {
       if (i.op == Nop) continue;
       hnonnop++;
       if (i.op == Cmp && i.to == f.blk[h].jarg && (i.acls == L || i.acls == W) &&
-          (i.cc == CcNE || i.cc == CcE || i.cc == CcL || i.cc == CcGE || i.cc == CcB || i.cc == CcAE)) hcmp_idx = (int)j;
+          (i.cc == CcNE || i.cc == CcE || i.cc == CcL || i.cc == CcGE || i.cc == CcB || i.cc == CcAE ||
+           i.cc == CcG || i.cc == CcLE || i.cc == CcA || i.cc == CcBE)) hcmp_idx = (int)j;
     }
     if (hnonnop != 1 || hcmp_idx < 0) continue;
     const Ins &hc = f.blk[h].ins[(size_t)hcmp_idx];
-    // CcNE / CcL / CcB: the body is on the true edge; CcE / CcGE / CcAE: on the false edge.
-    // A CcL / CcGE / CcB / CcAE test is a counter loop (init < bound by sc); CcNE / CcE a pointer-end one.
-    const bool is_counter = hc.cc == CcL || hc.cc == CcGE || hc.cc == CcB || hc.cc == CcAE;
+    // CcNE / CcL / CcB / CcG / CcA: the body is on the true edge; CcE / CcGE / CcAE / CcLE / CcBE:
+    // on the false edge. The counter tests run the body while i < end (upward: CcL / CcGE / CcB /
+    // CcAE) or while i > end (downward: CcG / CcLE / CcA / CcBE); CcNE / CcE is a pointer-end one.
+    const bool is_counter = hc.cc == CcL || hc.cc == CcGE || hc.cc == CcB || hc.cc == CcAE ||
+                            hc.cc == CcG || hc.cc == CcLE || hc.cc == CcA || hc.cc == CcBE;
+    const bool is_down = hc.cc == CcG || hc.cc == CcLE || hc.cc == CcA || hc.cc == CcBE;
+    const bool signed_test = hc.cc == CcL || hc.cc == CcGE || hc.cc == CcLE || hc.cc == CcG;
     int32_t first_body = -1, exit_blk = -1;
-    if (hc.cc == CcNE || hc.cc == CcL || hc.cc == CcB) { first_body = f.blk[h].s1; exit_blk = f.blk[h].s2; }
+    if (hc.cc == CcNE || hc.cc == CcL || hc.cc == CcB || hc.cc == CcG || hc.cc == CcA) { first_body = f.blk[h].s1; exit_blk = f.blk[h].s2; }
     else { first_body = f.blk[h].s2; exit_blk = f.blk[h].s1; }
     if (first_body < 0 || first_body == h || exit_blk == first_body || exit_blk == h) continue;
 
@@ -3749,19 +3754,25 @@ static bool unroll(Fn &f, const Options &opt) {
     if (!is_counter && (f.tmp[end].blk != pre || f.tmp[end].ins < 0)) continue;
     if (is_counter && !before_pre(end)) continue;
 
-    // Check p_next = Add(L, pv, sc) in chain with positive power-of-2 sc <= 64.
+    // Check the induction step in chain: Add by a constant, or Sub from it, with |sc| <= 64
+    // (positive for an upward or pointer-end loop, negative for a downward one).
     const Phi &pp = f.blk[h].phi[(size_t)p_phi];
     int pre_i = pp.blk[0] == pre ? 0 : 1, lat_i = 1 - pre_i;
     Ref p_init = pp.arg[(size_t)pre_i], p_next = pp.arg[(size_t)lat_i];
     if (p_next <= 0 || !in_chain(f.tmp[p_next].blk) || f.tmp[p_next].ins < 0) continue;
     const Ins &pinc = f.blk[f.tmp[p_next].blk].ins[(size_t)f.tmp[p_next].ins];
-    if (pinc.op != Add || pinc.cls != hc.acls) continue;
-    int64_t sc = 0;
-    if (pinc.a == pp.to && f.isnum(pinc.b)) sc = f.num(pinc.b);
-    else if (pinc.b == pp.to && f.isnum(pinc.a)) sc = f.num(pinc.a);
-    else continue;
+    int64_t step = 0;
+    if (pinc.op == Add && pinc.cls == hc.acls) {
+      if (pinc.a == pp.to && f.isnum(pinc.b)) step = f.num(pinc.b);
+      else if (pinc.b == pp.to && f.isnum(pinc.a)) step = f.num(pinc.a);
+      else continue;
+    } else if (pinc.op == Sub && pinc.cls == hc.acls && pinc.a == pp.to && f.isnum(pinc.b)) {
+      step = -f.num(pinc.b);
+    } else continue;
     // A power of two only for the pointer mask below; a counter's guard divides instead (see below).
-    if (sc <= 0 || sc > 64 || (!is_counter && (sc & (sc - 1)) != 0)) continue;
+    if (step == 0 || step > 64 || step < -64 || (is_down ? step >= 0 : step <= 0) ||
+        (!is_counter && (step & (step - 1)) != 0)) continue;
+    const int64_t sc = step < 0 ? -step : step;   // the step's magnitude
 
     // A counter loop needs only p_init defined before pre; the guard arithmetic below proves the
     // unrolled range in 64 bits, so the bound's form does not matter.
@@ -3835,7 +3846,7 @@ static bool unroll(Fn &f, const Options &opt) {
         // In 64 bits: d = end - init, aligned = d rounded down to a multiple of U*sc,
         // uend = init + aligned. UB runs only when d >= U*sc (at least one whole copy),
         // so uend never passes end and cur never wraps, whatever the bound's form.
-        const bool sgn = hc.cc == CcL || hc.cc == CcGE;
+        const bool sgn = signed_test;
         auto ext64 = [&](Ref r) -> Ref {
           if (f.isnum(r)) return f.number(f.num(r));
           if (f.tmp[r].cls == L) return r;
@@ -3845,13 +3856,13 @@ static bool unroll(Fn &f, const Options &opt) {
           return e;
         };
         Ref init64 = ext64(p_init), end64 = ext64(end), d = f.newtmp(L);
-        Ins s0; s0.op = Sub; s0.cls = L; s0.to = d; s0.a = end64; s0.b = init64; emit(s0);
+        Ins s0; s0.op = Sub; s0.cls = L; s0.to = d; s0.a = is_down ? init64 : end64; s0.b = is_down ? end64 : init64; emit(s0);
         // aligned = d rounded down to a multiple of U*sc, by division (any sc, not only powers of
         // two). d < U*sc (including negative) makes has_u false, so UB never runs on a bad uend.
         Ref nfull = f.newtmp(L);
         Ins dv; dv.op = Div; dv.cls = L; dv.to = nfull; dv.a = d; dv.b = f.number((int64_t)U * sc); emit(dv);
         Ins a0; a0.op = Mul; a0.cls = L; a0.to = aligned; a0.a = nfull; a0.b = f.number((int64_t)U * sc); emit(a0);
-        Ins a1; a1.op = Add; a1.cls = L; a1.to = uend; a1.a = init64; a1.b = aligned; emit(a1);
+        Ins a1; a1.op = is_down ? Sub : Add; a1.cls = L; a1.to = uend; a1.a = init64; a1.b = aligned; emit(a1);
         Ins c0; c0.op = Cmp; c0.cls = W; c0.acls = L; c0.cc = CcGE; c0.to = has_u; c0.a = d; c0.b = f.number((int64_t)U * sc); emit(c0);
       } else {
         Ins a0, a1, c0;
@@ -3909,7 +3920,7 @@ static bool unroll(Fn &f, const Options &opt) {
     Ref bottom_a = cur[(size_t)p_phi];
     if (is_counter && hc.acls == W) {
       Ref ex = f.newtmp(L);
-      Ins e; e.op = Ext; e.cls = L; e.size = 4; e.sign = hc.cc == CcL || hc.cc == CcGE; e.to = ex; e.a = bottom_a;
+      Ins e; e.op = Ext; e.cls = L; e.size = 4; e.sign = signed_test; e.to = ex; e.a = bottom_a;
       f.tmp[ex].blk = ub;
       f.blk[ub].ins.push_back(e);
       bottom_a = ex;
