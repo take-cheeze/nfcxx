@@ -525,6 +525,8 @@ void StateImpl::collect(bool finalize, bool minor) {
         in.cache_ok = false;
         in.cached = Value();
         in.cache_key = nullptr;
+        in.cached_bound = Value();
+        in.bound_self = nullptr;
       }
   if (minor) S->stats.minor_collections++;
   else S->stats.collections++;

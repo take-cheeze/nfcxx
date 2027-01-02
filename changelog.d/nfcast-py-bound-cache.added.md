@@ -1,0 +1,1 @@
+nfcast-py: LOAD_ATTR caches the bound method for one exact self object (Instr::cached_bound), so a hot attribute load does not allocate a fresh Bound per hit; the raw-fn path still serves other selves.

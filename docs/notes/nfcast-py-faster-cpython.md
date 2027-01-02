@@ -193,7 +193,7 @@ eligible for anything longer than a single call.
 - [x] Adaptive specializing interpreter: quickening, feedback, inline caches
 - [x] Small ints as tagged immediates; exception tables; heap frames
 - [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
-- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
+- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`, so a hot load does not allocate a `Bound` per hit. Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
 - [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
 - [ ] Bigints behind the int overflow paths

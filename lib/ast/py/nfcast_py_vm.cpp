@@ -2750,6 +2750,13 @@ St VM::run() {
             // version guards it), bound per use. Guarded by the type and by both dict versions, and by the
             // instance dict not having gained the name; properties, exception specials and __getattr__ fall
             // through to getattr, as before.
+            if (q.aux == Q_ATTR && q.cache_ok && q.bound_self == o.o && !x->type->is_exc &&
+                q.ver[0] == x->type->dict->version &&
+                (x->dict ? (q.ver[1] == x->dict->version && I->dict_get_str(x->dict, nm).is_null())
+                         : q.ver[1] == ~std::uint64_t{0})) {
+              push(q.cached_bound);
+              break;
+            }
             if (q.aux == Q_ATTR && q.cache_ok && static_cast<Type*>(q.cache_key) == x->type && !x->type->is_exc &&
                 q.ver[0] == x->type->dict->version &&
                 (x->dict ? (q.ver[1] == x->dict->version && I->dict_get_str(x->dict, nm).is_null())
@@ -2778,6 +2785,8 @@ St VM::run() {
               q.cache_key = x->type;
               q.ver[0] = x->type->dict->version;
               q.ver[1] = x->dict ? x->dict->version : ~std::uint64_t{0};
+              q.cached_bound = I->bind(own, o, x->type);
+              q.bound_self = o.o;
             }
             push(out);
             break;
@@ -2791,6 +2800,10 @@ St VM::run() {
                                o.o->kind != K_BOUND && o.o->kind != K_GEN && o.o->kind != K_HOST && o.o->kind != K_SUPER &&
                                o.o->kind != K_WRAP)) {
             Type* ty = I->type_of(o);
+            if (q.aux == Q_ATTR_GENERIC && q.cache_ok && q.bound_self == o.o && q.ver[0] == ty->dict->version) {
+              push(q.cached_bound);
+              break;
+            }
             if (q.aux == Q_ATTR_GENERIC && q.cache_ok && static_cast<Type*>(q.cache_key) == ty &&
                 q.ver[0] == ty->dict->version) {
               push(I->bind(q.cached, o, ty));
@@ -2808,6 +2821,8 @@ St VM::run() {
               q.cache_key = ty;
               q.ver[0] = ty->dict->version;
               q.ver[1] = ~std::uint64_t{0};
+              q.cached_bound = I->bind(own, o, ty);
+              q.bound_self = o.o;
             }
             push(out);
             break;

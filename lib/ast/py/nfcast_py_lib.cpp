@@ -2906,16 +2906,16 @@ void StateImpl::init_builtins() {
   tramp_call = alloc<Code>(K_CODE);
   tramp_call->name = tramp_call->qualname = intern("<call>");
   tramp_call->filename = intern("<host>");
-  tramp_call->code.push_back(Instr{CALL_EX, 0, 0, 1, Value(), nullptr, {0, 0}, false});
-  tramp_call->code.push_back(Instr{RETURN_VALUE, 0, 0, 0, Value(), nullptr, {0, 0}, false});
+  tramp_call->code.push_back(Instr{CALL_EX, 0, 0, 1, Value(), nullptr, {0, 0}, false, Value(), nullptr});
+  tramp_call->code.push_back(Instr{RETURN_VALUE, 0, 0, 0, Value(), nullptr, {0, 0}, false, Value(), nullptr});
   tramp_call->lines.assign(2, 0);
   tramp_call->stacksize = 4;
   tramp_fin = alloc<Code>(K_CODE);
   tramp_fin->name = tramp_fin->qualname = intern("<finalize>");
   tramp_fin->filename = intern("<host>");
   tramp_fin->consts.push_back(Value());
-  tramp_fin->code.push_back(Instr{LOAD_CONST, 0, 0, 0, Value(), nullptr, {0, 0}, false});
-  tramp_fin->code.push_back(Instr{RETURN_VALUE, 0, 0, 0, Value(), nullptr, {0, 0}, false});
+  tramp_fin->code.push_back(Instr{LOAD_CONST, 0, 0, 0, Value(), nullptr, {0, 0}, false, Value(), nullptr});
+  tramp_fin->code.push_back(Instr{RETURN_VALUE, 0, 0, 0, Value(), nullptr, {0, 0}, false, Value(), nullptr});
   tramp_fin->lines.assign(2, 0);
   tramp_fin->stacksize = 2;
 

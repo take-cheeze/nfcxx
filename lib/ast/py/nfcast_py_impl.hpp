@@ -142,6 +142,11 @@ struct Instr {
   void* cache_key = nullptr;
   std::uint64_t ver[2] = {};
   bool cache_ok = false;
+  // Bound-method cache for the LOAD_ATTR forms: the Bound built by bind() for one exact self object, so a
+  // hot attribute load on the same object does not allocate a fresh Bound per hit (as CPython caches them).
+  // Guarded by the same versions as `cached` plus bound_self identity; cleared with the other caches.
+  Value cached_bound;
+  Obj* bound_self = nullptr;
 };
 
 struct Code : Obj {

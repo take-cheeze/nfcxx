@@ -1923,6 +1923,8 @@ struct Compiler {
     in.cache_key = nullptr;
     in.ver[0] = in.ver[1] = 0;
     in.cache_ok = false;
+    in.cached_bound = Value();
+    in.bound_self = nullptr;
     in.arg = arg;
     u->code->code.push_back(in);
     u->code->lines.push_back(u->line);
