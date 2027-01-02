@@ -264,8 +264,8 @@ Stage 2 (runtime tweaks):
       the young prefix since the last major (no incremental marking).
 - [ ] Faster calls and returns beyond the fast paths above: native/host calls, generator resume and
       `__init__` still go through the generic binder; no call inlining.
-- [x] String concatenation and `STORE_ATTR` for plain instances (dict-version guarded). Still generic:
-      string repetition/`%`, mixed types, `STORE_GLOBAL`, dict/string subscripts.
+- [x] String concatenation, sequence repetition (`Q_REPEAT`) and `STORE_ATTR` for plain instances
+      (dict-version guarded). Still generic: string `%`, mixed types, `STORE_GLOBAL`, dict/string subscripts.
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates).
 - [ ] Bigints (see Next, item 2): overflow still raises `OverflowError` instead of widening.
 

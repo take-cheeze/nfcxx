@@ -1865,15 +1865,19 @@ struct VM {
 
   // ---- feedback before speculation (docs/notes/ast.md, "Feedback") ----
   // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them),
-  // 2 str (both strings: only concatenation specializes), -1 other.
+  // 2 str (both strings: only concatenation specializes), 3 sequence repetition (a str/list/tuple and an int,
+  // either order), -1 other.
+  static bool is_intv(Value v) { return v.t == T_INT || v.t == T_BOOL; }
   static int fb_class(Value a, Value b) {
     if (both_int(a, b)) return 0;
     if (is_num(a) && is_num(b) && (a.t == T_FLOAT || b.t == T_FLOAT)) return 1;
     if (is_kind(a, K_STR) && is_kind(b, K_STR)) return 2;
+    auto is_seq = [](Value v) { return is_kind(v, K_STR) || is_kind(v, K_LIST) || is_kind(v, K_TUPLE); };
+    if ((is_seq(a) && is_intv(b)) || (is_intv(a) && is_seq(b))) return 3;
     return -1;
   }
   void fb_install(Instr& q) {
-    q.aux = q.ver[0] == 0 ? Q_INT : q.ver[0] == 1 ? Q_FLOAT : Q_STR;
+    q.aux = q.ver[0] == 0 ? Q_INT : q.ver[0] == 1 ? Q_FLOAT : q.ver[0] == 2 ? Q_STR : Q_REPEAT;
     I->S->stats.quickened++;
     I->S->stats.speculations_installed++;
   }
@@ -1909,7 +1913,7 @@ struct VM {
     int cls = fb_class(a, b);
     if (cls < 0 || cls == 2 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
       q.aux = Q_GENERIC;
-      if (cls == 0 || cls == 1) I->S->stats.feedback_generic++;
+      if (cls == 0 || cls == 1 || cls == 3) I->S->stats.feedback_generic++;
       return;
     }
     q.ver[1]++;
@@ -2285,7 +2289,17 @@ St VM::run() {
                 push(vobj(I->new_str(as_str(a)->s + as_str(b)->s)));
                 break;
               }
-              // string repetition and % stay generic, as they do at a numeric form
+              // other string ops (%, ...) stay generic, as they do at a numeric form
+            } else {
+              fb_deopt(q, a, b);
+            }
+          } else if (q.aux == Q_REPEAT) {
+            if (fb_class(a, b) == 3 && in.arg == B_MUL) {
+              bool a_is_seq = is_kind(a, K_STR) || is_kind(a, K_LIST) || is_kind(a, K_TUPLE);
+              Value out;
+              int r = seq_repeat(I, a_is_seq ? a : b, a_is_seq ? b.i : a.i, out);
+              if (r == 0) { push(out); break; }
+              if (r == 1) ERR;
             } else {
               fb_deopt(q, a, b);
             }
