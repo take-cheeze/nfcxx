@@ -1209,8 +1209,10 @@ struct Vectorizer {
       if (t.gather) return false;
       if (t.acc >= 0) {
         const Acc &a = acc[(size_t)t.acc];
-        if (a.size != 8 || a.coef != 8 || a.g > 0) return false;
+        // doubles only: an int64 loop (most == 8 too) keeps 32 bytes, as before
+        if (a.size != 8 || a.coef != 8 || a.g > 0 || i.cls != D) return false;
       }
+      if (i.to > 0 && info[i.to].k == Lane && i.cls == L) return false;   // 64-bit integer arithmetic
     }
     return true;
   }
