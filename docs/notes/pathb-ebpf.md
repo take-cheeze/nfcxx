@@ -30,24 +30,32 @@ has not been run through the emitter.
   A `continue` label is emitted only when a `continue` targets it.
 - Calls: every function the entry reaches is emitted `static __attribute__((always_inline))`. The object has no calls and
   no relocations, so it is one program. Recursion is refused.
+- Context: the entry may take one pointer parameter, the context. Loads through it at constant offsets
+  (`(load T (offset ctx K))`, or `(load T ctx)`) become `__builtin_memcpy` from the context, which the verifier checks
+  against the program type's context layout. A pointer may be spilled into a pointer-typed slot (C local), reloaded,
+  passed to an inlined function, and tested with `nonnull` (always true for the context). Stores through a pointer are
+  refused.
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
   no trap instruction), indirect or variadic calls, globals, and any other form. A refusal exits 3, and nothing is
   written.
 
-The entry function takes no parameters and returns an integer. It becomes `int nfcx_prog(void *ctx)` in section
+The entry function takes no parameters, or one pointer (the context), and returns an integer. It becomes `int nfcx_prog(void *ctx)` in section
 `prog`. The function name is not `prog`: the BPF backend reports "symbol 'prog' is already defined" when they match.
 
 ## What is checked
 
-`tests/pathb-ebpf/run.py` runs 10 cases. Hand-written IR covers integer arithmetic through a call, 8-bit wraparound,
+`tests/pathb-ebpf/run.py` runs 11 cases. Hand-written IR covers integer arithmetic through a call, 8-bit wraparound,
 truncation of a 64-bit constant, unsigned comparison of `0xFFFFFFFF`, a loop with a label and a backward `goto`, and three
-refusals (a checked add, a recursive call, a pointer parameter). Two C++ cases come through `cpfe`:
+refusals (a checked add, a recursive call, a store through the context pointer). Three C++ cases come through `cpfe`:
 
 - `cpp_triangle`: a `for` loop summing 1..10, returns 55 (the front end folds it to a constant, so it is 2 instructions).
 - `cpp_lcg_loop`: a 200-step LCG with a data-dependent branch, returns 73 (`g++ -O0` agrees). clang keeps the loop, so the
   program is 17 instructions with a backward jump, and the verifier walks it to `exit`.
 
-All 10 pass on this container's kernel (6.18).
+- `cpp_ctx_len`: an entry that takes a `struct __sk_buff`-shaped context and returns `len * 2 + 1`. The kernel's test
+  run gives len 50, so it returns 101. The verifier accepts the load from the context.
+
+All 11 pass on this container's kernel (6.18).
 
 The verifier's log is large for a loop, and the kernel returns ENOSPC when the log overflows, even for an accepted
 program. The runner therefore uses a 16 MB log buffer. A load that fails with ENOSPC and a 64 KB buffer does not mean the
@@ -58,10 +66,13 @@ program was rejected.
 - The verifier has now accepted a real loop (`cpp_lcg_loop`), with a constant trip count. A runtime-bounded loop is not
   tested: the entry takes no parameters and the context is not in the IR, so no runtime value reaches the loop.
 - `%` (`crem`) and shifts are refused, so the C++ cases avoid them.
-- The context argument is ignored. A program that reads packets or tracing arguments needs the context and its
-  helpers, which are not in the IR.
-- Only `BPF_PROG_TYPE_SOCKET_FILTER` was tried (the test driver loads it). A real XDP or kprobe program needs its
-  own context layout.
+- The context is read-only and only loaded. A program that reads packets through `data` and `data_end` (bounds-checked
+  packet pointers) or calls helpers is not in the subset: the IR has no helper calls for them, and the packet-pointer
+  checks are not emitted.
+- Only `BPF_PROG_TYPE_SOCKET_FILTER` is tried (the test driver loads it). Its context is `struct __sk_buff`; the C++
+  test declares the first three fields, and the verifier accepts `len` (offset 0). An XDP or kprobe program has a different
+  context layout, and the C++ struct must match it. The kernel's test run strips a 14-byte Ethernet header from the data
+  it passes (len = data size - 14), which the test's expected value depends on.
 - mrbbc: `mrbbc_lower` output calls the runtime (`tests/mrbbc/runtime/mrbrt.c`: heap, strings, symbols, printing),
   which is refused. A Ruby program reaches this emitter only where it is integer-only, e.g. a fixed-state integer
   kernel that the lowering already compiles to plain IR.

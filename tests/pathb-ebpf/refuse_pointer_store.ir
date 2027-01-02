@@ -1,0 +1,7 @@
+; REFUSE: store through a pointer
+(ir-module "r.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "main"
+  (ret int)
+  (params (param %0 "ctx" (ptr void)))
+  (store int (offset %0 0) (const int 1))
+  (return (const int 0)))

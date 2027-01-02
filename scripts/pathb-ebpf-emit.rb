@@ -46,6 +46,15 @@ module Ty
     }
   end
 
+  # A pointer parameter: the eBPF context of the entry (loads through it are the verifier's checked context reads).
+  PTR = { name: 'ptr', bytes: 8, signed: false, bool: false, ptr: true, c: 'void *', u: 'u64', s: 'i64' }.freeze
+
+  # The type of a let, load or store: a pointer type, or an integer scalar.
+  def self.of_type(x)
+    return PTR if x.is_a?(Array) && x.first == 'ptr' && x.size == 2
+    of(x)
+  end
+
   def self.regnum(x)
     x.is_a?(String) && x =~ /\A%(\d+)\z/ ? $1.to_i : nil
   end
@@ -159,7 +168,7 @@ class Func
     raise Refuse, "parameter #{p.inspect[0, 40]}" unless p.is_a?(Array) && p.first == 'param' && p.size == 4
     n = Ty.regnum(p[1])
     raise Refuse, "parameter #{p[1].inspect[0, 40]}" if n.nil?
-    [n, Ty.of(p[3])]
+    [n, Ty.of_type(p[3])]
   end
 
   def collect_decls
@@ -176,7 +185,9 @@ class Func
           raise Refuse, "slot #{f[1].text} of #{bytes} bytes (1 to 512 supported)" unless bytes.between?(1, 512)
           raise Refuse, "slot #{f[1].text} alignment #{align}" unless align.between?(1, 16) && (align & (align - 1)).zero?
           raise Refuse, "slot #{f[1].text} declared twice" if @slots.key?(f[1].text)
-          @slots[f[1].text] = { bytes: bytes, align: align, cname: "s#{@slots.size}" }
+          ptr = f[2].is_a?(Array) && f[2].first == 'ptr'
+          raise Refuse, "pointer slot #{f[1].text} of #{bytes} bytes" if ptr && bytes != 8
+          @slots[f[1].text] = { bytes: bytes, align: align, cname: "s#{@slots.size}", ptr: ptr }
         end
       end
     end
@@ -185,7 +196,7 @@ class Func
   def declare(r, tyx)
     n = Ty.regnum(r)
     raise Malformed, "let of #{r.inspect[0, 30]}" if n.nil?
-    t = Ty.of(tyx)
+    t = Ty.of_type(tyx)
     old = @regs[n]
     raise Refuse, "register %#{n} has two types" if old && old[:name] != t[:name]
     @regs[n] = t
@@ -243,7 +254,8 @@ class Emitter
 
   def run
     fn = @mod.funcs[@entry] or raise Refuse, "no function #{@entry}"
-    raise Refuse, "entry #{@entry} takes parameters" unless fn.params.empty?
+    raise Refuse, "entry #{@entry} takes #{fn.params.size} parameters (at most one: a pointer, the context)" unless fn.params.size <= 1
+    raise Refuse, "entry #{@entry}: its parameter is not a pointer" unless fn.params.empty? || fn.params[0][1][:ptr]
     raise Refuse, "entry #{@entry} returns void" if fn.ret == :void
     order = []
     visit(@entry, {}, order)
@@ -280,12 +292,21 @@ class Emitter
   end
 
   def prog_c
-    <<~C
-      __attribute__((section("prog"), used)) int nfcx_prog(void *ctx) {
-        (void)ctx;
-        return (int)#{@cname[@entry]}();
-      }
-    C
+    entry = @mod.funcs[@entry]
+    if entry.params.empty?
+      <<~C
+        __attribute__((section("prog"), used)) int nfcx_prog(void *ctx) {
+          (void)ctx;
+          return (int)#{@cname[@entry]}();
+        }
+      C
+    else
+      <<~C
+        __attribute__((section("prog"), used)) int nfcx_prog(void *ctx) {
+          return (int)#{@cname[@entry]}(ctx);
+        }
+      C
+    end
   end
 
   def function_c(fn)
@@ -294,7 +315,11 @@ class Emitter
     rtype = fn.ret == :void ? 'void' : fn.ret[:c]
     lines = ["static __attribute__((always_inline)) #{rtype} #{@cname[fn.name]}(#{params.join(', ')}) {"]
     fn.slots.each_value do |s|
-      lines << "  u8 #{s[:cname]}[#{s[:bytes]}] __attribute__((aligned(#{s[:align]})));"
+      if s[:ptr]
+        lines << "  void * #{s[:cname]} = 0;"
+      else
+        lines << "  u8 #{s[:cname]}[#{s[:bytes]}] __attribute__((aligned(#{s[:align]})));"
+      end
     end
     pnums = fn.params.map(&:first)
     fn.regs.each { |n, t| lines << "  #{t[:c]} r#{n} = 0;" unless pnums.include?(n) }
@@ -316,14 +341,22 @@ class Emitter
       assign(fn, x[1], x[2], ind)
     when 'store'
       raise Malformed, 'store form' unless x.size == 4
-      t = Ty.of(x[1])
-      cn, size = slot_of(fn, x[2])
-      raise Refuse, "store of #{t[:bytes]} bytes into a slot of #{size}" if t[:bytes] > size
+      t = Ty.of_type(x[1])
+      if t[:ptr]
+        return ["#{ind}#{ptr_slot(fn, x[2])} = #{pointer(fn, x[3])};"]
+      end
+      expr, avail = address(fn, x[2])
+      raise Refuse, 'store through a pointer (the context is read-only here)' if avail.nil?
+      raise Refuse, "store of #{t[:bytes]} bytes with #{avail} left in a slot" if t[:bytes] > avail
       v = operand(fn, x[3])
-      ["#{ind}{ #{t[:c]} tmp = #{cast(t, v)}; __builtin_memcpy(#{cn}, &tmp, sizeof tmp); }"]
+      ["#{ind}{ #{t[:c]} tmp = #{cast(t, v)}; __builtin_memcpy(#{expr}, &tmp, sizeof tmp); }"]
     when 'eval'
       raise Malformed, 'eval form' unless x.size == 2
       ["#{ind}(void)(#{rvalue(fn, x[1])});"]
+    when 'nonnull'
+      raise Malformed, 'nonnull form' unless x.size == 2
+      pointer(fn, x[1])
+      []
     when 'loop'
       loop_stmt(fn, x, ind)
     when 'break'
@@ -416,15 +449,50 @@ class Emitter
     [s[:cname], s[:bytes]]
   end
 
+  def ptr_slot(fn, x)
+    raise Refuse, "pointer value in #{x.inspect[0, 40]} (only pointer slots hold pointers)" unless x.is_a?(Ref) && x.kind == :slot
+    s = fn.slots[x.name] or raise Refuse, "unknown slot #{x.name}"
+    raise Refuse, "slot #{x.name} is not a pointer slot" unless s[:ptr]
+    s[:cname]
+  end
+
+  # The pointer register x names. A pointer is only ever passed along or dereferenced; it is never a value.
+  def pointer(fn, x)
+    n = Ty.regnum(x)
+    t = n && fn.regs[n]
+    raise Refuse, "#{x.inspect[0, 40]} is not a pointer register" unless t && t[:ptr]
+    "r#{n}"
+  end
+
+  # The C address of a load or store: [expression, bytes available from it, or nil when it is a pointer].
+  # A slot is a stack array; a pointer is the context (its bounds are the verifier's to check).
+  def address(fn, addr)
+    off = 0
+    base = addr
+    if addr.is_a?(Array) && addr.first == 'offset'
+      raise Malformed, 'offset form' unless addr.size == 3
+      raise Refuse, "offset #{addr[2].inspect[0, 30]} is not a constant" unless addr[2].is_a?(String) && addr[2].match?(/\A\d+\z/)
+      off = addr[2].to_i
+      base = addr[1]
+    end
+    if base.is_a?(Ref)
+      cn, size = slot_of(fn, base)
+      raise Refuse, "offset #{off} outside a slot of #{size} bytes" if off > size
+      return ["((char *)#{cn} + #{off})", size - off]
+    end
+    ["((char *)#{pointer(fn, base)} + #{off})", nil]
+  end
+
   def rvalue(fn, x)
     return operand(fn, x) unless x.is_a?(Array) && x.first.is_a?(String) && x.first != 'const'
     case x.first
     when 'load'
       raise Malformed, 'load form' unless x.size == 3
-      t = Ty.of(x[1])
-      cn, size = slot_of(fn, x[2])
-      raise Refuse, "load of #{t[:bytes]} bytes from a slot of #{size}" if t[:bytes] > size
-      "({ #{t[:c]} tmp; __builtin_memcpy(&tmp, #{cn}, sizeof tmp); tmp; })"
+      t = Ty.of_type(x[1])
+      return ptr_slot(fn, x[2]) if t[:ptr]
+      expr, avail = address(fn, x[2])
+      raise Refuse, "load of #{t[:bytes]} bytes with #{avail} left in a slot" if avail && t[:bytes] > avail
+      "({ #{t[:c]} tmp; __builtin_memcpy(&tmp, #{expr}, sizeof tmp); tmp; })"
     when *BINOPS.keys
       raise Malformed, "#{x.first} form" unless x.size == 4
       t = Ty.of(x[1])
@@ -472,14 +540,18 @@ class Emitter
     raise Refuse, "call of #{ref.name} with a different return type" unless ret_ok
     args = x[3..]
     raise Refuse, "call of #{ref.name} with #{args.size} arguments, expects #{callee.params.size}" unless args.size == callee.params.size
-    cargs = args.each_with_index.map { |a, i| cast(callee.params[i][1], operand(fn, a)) }
+    cargs = args.each_with_index.map do |a, i|
+      pt = callee.params[i][1]
+      pt[:ptr] ? "((void *)#{pointer(fn, a)})" : cast(pt, operand(fn, a))
+    end
     "#{@cname[callee.name]}(#{cargs.join(', ')})"
   end
 
   def operand(fn, x)
     n = Ty.regnum(x)
     if n
-      raise Refuse, "register %#{n} is never declared" unless fn.regs[n]
+      t = fn.regs[n] or raise Refuse, "register %#{n} is never declared"
+      raise Refuse, "pointer %#{n} used as a value" if t[:ptr]
       return "r#{n}"
     end
     if x.is_a?(Array) && x.first == 'const' && x.size == 3

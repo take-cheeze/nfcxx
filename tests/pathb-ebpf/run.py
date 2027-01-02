@@ -5,6 +5,9 @@ For each tests/pathb-ebpf/*.ir:
   - `; EXPECT: N`      the emitter accepts it; clang builds it for bpf; the kernel verifier accepts the program;
                        BPF_PROG_TEST_RUN returns N (as a signed 32-bit value).
   - `; REFUSE: TEXT`   the emitter refuses it (exit 3) with TEXT in its message.
+  - `; ENTRY: NAME`    the entry function (default main). An entry with one pointer parameter gets the socket
+                       filter's context. The test run passes 64 bytes; the kernel strips the 14-byte Ethernet header,
+                       so the context's len is 50.
 
 Needs ruby, clang with the bpf target, llvm-objcopy and a Linux kernel that allows bpf(2) for this user (root,
 or unprivileged_bpf_disabled=0). Exits 77 (skip) when a tool or the syscall is missing.
@@ -70,15 +73,18 @@ def run_case(path, tmp):
     with open(path) as f:
         text = f.read()
     expect = refuse = None
+    entry = 'main'
     for line in text.splitlines():
         s = line.strip()
         if s.startswith('; EXPECT:'):
             expect = int(s.split(':', 1)[1])
         elif s.startswith('; REFUSE:'):
             refuse = s.split(':', 1)[1].strip()
+        elif s.startswith('; ENTRY:'):
+            entry = s.split(':', 1)[1].strip()
 
     cfile = os.path.join(tmp, name + '.c')
-    proc = subprocess.run(['ruby', EMIT, '--entry=main', path], capture_output=True, text=True)
+    proc = subprocess.run(['ruby', EMIT, f'--entry={entry}', path], capture_output=True, text=True)
     if refuse is not None:
         if proc.returncode == 3 and refuse in proc.stderr:
             return 'ok', f'refused as expected: {proc.stderr.strip()}'
