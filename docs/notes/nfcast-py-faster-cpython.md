@@ -198,7 +198,9 @@ eligible for anything longer than a single call.
 - [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
-- [ ] Precompiled tier via nfcxx (the Stage 3/4 replacement)
+- [x] First precompiled-tier seed: compile-time inlining of pure leaf functions (no calls, yields,
+cells or try blocks; names rebound at module level or decorated are excluded). `nested-call` went
+      from ~5M to ~16M ops/s against PyPy's 532M; the full nfcxx lowering of hot code objects is still open
 - [ ] Tier -1 profiling hook in quickening
 - [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp`, plus `bench.py` running the same
       bodies under CPython/PyPy when present (not in `run.sh`, so CI timing cannot flake)

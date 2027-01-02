@@ -1860,6 +1860,12 @@ struct Compiler {
   Str* fname;
   std::vector<Unit*> units;
   Unit* u = nullptr;
+  // Compile-time inlining (the precompiled-tier seed): module-level functions whose compiled body is a
+  // pure leaf (no calls, yields, cells or exception regions) are registered here and spliced into later
+  // call sites. Names defined more than once are poisoned up front, so a redefinition cannot make an
+  // already-spliced call site call the wrong body.
+  std::map<std::string, Code*> inlineable;
+  std::set<std::string> inline_poison;
 
   Compiler(StateImpl* i, Err& e, ScopeBuilder& sb, std::string_view fn) : I(i), E(e), SB(sb), filename(fn) {
     fname = I->intern(fn);
@@ -2580,6 +2586,8 @@ struct Compiler {
     }
     Code* c = function_code(n, A, sc, name, qn);
     if (E.failed) return;
+    if (u->sc->kind == SC_MODULE && n->k == S_DEF && n->a.empty() && !inline_poison.count(name) && !inlineable.count(name) && pure_leaf(c))
+      inlineable[name] = c;  // n->a empty: no decorators (a decorator replaces the name)
     emit(LOAD_CONST, konst(vobj(c)));
     emit(LOAD_CONST, kstr(qn));
     emit(MAKE_FUNCTION, flags);
@@ -2988,7 +2996,144 @@ struct Compiler {
     if (n->k == N_TUPLE) emit(LIST_TO_TUPLE);
   }
 
+  static bool inlineable_op(int op) {
+    switch (op) {
+      case NOP: case COPY: case SWAP: case LOAD_CONST: case LOAD_FAST: case STORE_FAST: case DELETE_FAST:
+      case LOAD_GLOBAL: case STORE_GLOBAL: case DELETE_GLOBAL: case LOAD_NAME: case STORE_NAME: case DELETE_NAME:
+      case BINARY_OP: case INPLACE_OP: case UNARY_NEG: case UNARY_POS: case UNARY_NOT: case UNARY_INVERT:
+      case COMPARE_OP: case JUMP: case POP_JUMP_IF_FALSE: case POP_JUMP_IF_TRUE: case JUMP_IF_FALSE_OR_POP:
+      case JUMP_IF_TRUE_OR_POP: case GET_ITER: case FOR_ITER: case BUILD_LIST: case BUILD_TUPLE: case BUILD_SET:
+      case BUILD_MAP: case BUILD_SLICE: case BUILD_STRING: case LIST_APPEND: case SET_ADD: case MAP_ADD:
+      case LIST_EXTEND: case SET_UPDATE: case DICT_UPDATE: case DICT_MERGE: case LIST_TO_TUPLE:
+      case FORMAT_VALUE: case UNPACK_SEQUENCE: case UNPACK_EX: case BINARY_SUBSCR: case STORE_SUBSCR:
+      case DELETE_SUBSCR: case LOAD_ATTR: case STORE_ATTR: case DELETE_ATTR: case POP_TOP: case RETURN_VALUE:
+        return true;
+      default: return false;
+    }
+  }
+  // A pure leaf: small, exact-arity, no defaults, no cells, no exception regions, no calls or yields
+  // (so splicing cannot suspend, and a raise unwinds through the caller's handler as before).
+  static bool pure_leaf(Code* c) {
+    if (c->flags & (CO_VARARGS | CO_VARKW | CO_GENERATOR | 1 | 2)) return false;
+    if (c->code.size() > 64 || !c->excs.empty() || !c->cellvars.empty() || !c->freevars.empty()) return false;
+    for (const Instr& in : c->code)
+      if (!inlineable_op(in.op)) return false;
+    return true;
+  }
+  static bool is_jump_op(int op) {
+    return op == JUMP || op == POP_JUMP_IF_FALSE || op == POP_JUMP_IF_TRUE || op == JUMP_IF_FALSE_OR_POP ||
+           op == JUMP_IF_TRUE_OR_POP || op == FOR_ITER;
+  }
+  // Stack depth at each callee instruction (locals excluded), by fixpoint over fall-through and jumps.
+  static std::vector<int> callee_depths(Code* c) {
+    std::vector<int> d(c->code.size() + 1, -1);
+    d[0] = 0;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (std::size_t i = 0; i < c->code.size(); i++) {
+        if (d[i] < 0) continue;
+        const Instr& in = c->code[i];
+        auto relax = [&](std::size_t j, int v) {
+          // First assignment wins: in well-formed code every path agrees, and reassigning on a
+          // disagreement would loop forever.
+          if (j <= c->code.size() && d[j] < 0) { d[j] = v; changed = true; }
+        };
+        if (in.op != JUMP) relax(i + 1, d[i] + effect(in.op, in.arg, false));
+        if (is_jump_op(in.op)) relax(static_cast<std::size_t>(in.arg), d[i] + effect(in.op, in.arg, true));
+      }
+    }
+    return d;
+  }
+  // Splice a registered pure leaf into the current unit: evaluate the arguments, store them into fresh
+  // locals, then copy the callee body with locals, constants, names and jumps relocated. RETURN_VALUE
+  // becomes a jump to the continuation, so the call leaves exactly one value on the stack.
+  bool try_inline(Node* n) {
+    Node* f = n->a[0];
+    if (f->k != N_NAME || u->sc->kind == SC_CLASS) return false;
+    int npos = static_cast<int>(n->a.size()) - 1;
+    for (int k = 1; k <= npos; k++)
+      if (n->a[static_cast<std::size_t>(k)]->k == N_STAR) return false;
+    for (int k = 1; k <= npos; k++)
+      if (n->a[static_cast<std::size_t>(k)]->k == N_KW) return false;
+    auto it = inlineable.find(f->s);
+    if (it == inlineable.end()) return false;
+    Code* c = it->second;
+    if (c->argcount != npos || !pure_leaf(c)) return false;
+    int offset = static_cast<int>(u->code->varnames.size());
+    u->code->varnames.insert(u->code->varnames.end(), c->varnames.begin(), c->varnames.end());
+    for (int k = 1; k <= npos; k++) expr(n->a[static_cast<std::size_t>(k)]);
+    for (int k = npos - 1; k >= 0; k--) emit(STORE_FAST, offset + k);
+    int base_depth = u->depth;
+    std::vector<int> d = callee_depths(c);
+    int done = label();
+    u->label_depth[static_cast<std::size_t>(done)] = base_depth + 1;
+    // Jump targets become caller labels (end() resolves every jump through the label table, so
+    // absolute PCs would be re-resolved). A target's label is bound when the splice reaches it.
+    std::map<int, int> target_label;
+    std::set<int> bound_targets;
+    auto label_for = [&](int callee_pc) -> int {
+      auto it = target_label.find(callee_pc);
+      if (it != target_label.end()) return it->second;
+      int l = label();
+      target_label[callee_pc] = l;
+      return l;
+    };
+    for (const Instr& src : c->code)  // pre-create, so backward targets bind on the first pass
+      if (is_jump_op(src.op)) label_for(src.arg);
+    for (std::size_t i = 0; i < c->code.size(); i++) {
+      if (target_label.count(static_cast<int>(i)) && !bound_targets.count(static_cast<int>(i))) {
+        bind(target_label[static_cast<int>(i)]);
+        bound_targets.insert(static_cast<int>(i));
+      }
+      const Instr& src = c->code[i];
+      Instr in;
+      in.op = src.op;
+      in.aux = 0;
+      in.cache = 0;
+      in.cached = Value();
+      in.cache_key = nullptr;
+      in.ver[0] = in.ver[1] = 0;
+      in.cache_ok = false;
+      in.cached_bound = Value();
+      in.bound_self = nullptr;
+      in.arg = src.arg;
+      if (src.op == RETURN_VALUE) {
+        in.op = JUMP;
+        in.arg = done;
+      } else if (is_jump_op(src.op)) {
+        in.arg = label_for(src.arg);
+      } else if (src.op == LOAD_CONST) {
+        in.arg = konst(c->consts[static_cast<std::size_t>(src.arg)]);
+      } else if (src.op == LOAD_FAST || src.op == STORE_FAST || src.op == DELETE_FAST) {
+        in.arg += offset;
+      } else if (src.op == LOAD_GLOBAL || src.op == STORE_GLOBAL || src.op == DELETE_GLOBAL || src.op == LOAD_NAME ||
+                 src.op == STORE_NAME || src.op == DELETE_NAME || src.op == LOAD_ATTR || src.op == STORE_ATTR ||
+                 src.op == DELETE_ATTR) {
+        in.arg = name_index(std::string(c->names[static_cast<std::size_t>(src.arg)]->view()));
+      }
+      if (d[i] >= 0) {
+        u->depth = base_depth + d[i];
+        if (u->depth > u->maxdepth) u->maxdepth = u->depth;
+      }
+      u->code->code.push_back(in);
+      u->code->lines.push_back(c->lines[i]);
+    }
+    for (auto& kv : target_label)  // a target at the end of the callee body
+      if (!bound_targets.count(kv.first)) bind(kv.second);
+    bind(done);
+    // Clear the inlined locals at once (the return value is on top of the stack): a callee frame would
+    // release its arguments on return, and keeping them in the caller would delay finalization. A null
+    // STORE_FAST, not DELETE_FAST, so a local the body never assigned (a loop variable over an empty
+    // sequence) does not raise.
+    for (int k = offset + static_cast<int>(c->varnames.size()) - 1; k >= offset; k--) {
+      emit(LOAD_CONST, konst(Value()));
+      emit(STORE_FAST, k);
+    }
+    return true;
+  }
   void call(Node* n) {
+    if (try_inline(n)) return;
     Node* f = n->a[0];
     // super() in a method: super(__class__, first argument)
     if (f->k == N_NAME && f->s == "super" && n->a.size() == 1 && u->sc->kind == SC_FUNCTION && resolve("super") == R_GLOBAL_IMPLICIT) {
@@ -3204,6 +3349,25 @@ Code* StateImpl::compile(std::string_view src, std::string_view filename, int mo
     return nullptr;
   }
   Compiler C(this, E, SB, filename);
+  if (mode != M_EVAL) {  // a name rebound at module level (re-def, lambda assignment, import, del)
+    std::set<std::string> defs, bound;  // cannot be inlined: a later binding would call a different body
+    std::map<std::string, int> def_count;
+    for (Node* s : stmts) {
+      if (s->k == S_DEF) { defs.insert(s->s); if (++def_count[s->s] > 1) C.inline_poison.insert(s->s); }
+      auto bind_name = [&](Node* t) {
+        if (t && t->k == N_NAME) bound.insert(t->s);
+      };
+      if (s->k == S_ASSIGN) {
+        for (std::size_t k = 0; k + 1 < s->a.size(); k++) bind_name(s->a[k]);
+      } else if (s->k == S_ANN) {
+        bind_name(s->a[0]);
+      } else if (s->k == S_DEL) {
+        for (Node* t : s->a) bind_name(t);
+      }
+    }
+    for (const auto& nm : defs)
+      if (bound.count(nm)) C.inline_poison.insert(nm);
+  }
   // The code objects are reachable from no root until the module function exists: no collection runs during a compile
   // (collections run only at the evaluator's safe points).
   C.begin(&top, "<module>", "<module>", 1);

@@ -609,7 +609,10 @@ void StateImpl::collect(bool finalize, bool minor) {
     }
     for (Obj* o = *pp; o; o = o->gcnext) o->marked = 0;  // old segment: clear marks, free nothing
     nobj -= freed;
-    young_count = kept;
+    // Restart the count from zero: counting survivors would re-trigger a minor on the next allocation
+    // whenever most young objects survive (deep recursion), tracing every root O(n^2) times.
+    (void)kept;
+    young_count = 0;
     minor_wanted = false;
     measured = heap;
     interrupt = gc_wanted || drop_wanted || !close_queue.empty();

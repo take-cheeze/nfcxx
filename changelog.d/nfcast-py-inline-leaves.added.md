@@ -1,0 +1,1 @@
+nfcast-py: compile-time inlining of pure leaf functions (no calls/yields/cells/try blocks, undecorated, not rebound at module level); inlined locals are cleared on return so finalization timing matches a call. Also fixes a minor-GC re-trigger: the young count restarts from zero after a minor collection (deep recursion: 20s+ to 0.04s).

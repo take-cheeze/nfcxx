@@ -380,7 +380,8 @@ static void test_roots() {
   // feedback before speculation: one call site profiles ints, specializes, then re-profiles on floats
   {
     State F;
-    r = F.exec("def add(x, y):\n    return x + y\ns = 0\nfor i in range(10):\n    s = add(i, 1)\ns = 0.0\nfor i in range(10):\n    s = add(i * 0.5, 1.0)\n", "<feedback>");
+    // via an alias: a direct `add(...)` call would be inlined, and the re-profile would happen at two sites
+    r = F.exec("def add(x, y):\n    return x + y\ng = add\ns = 0\nfor i in range(10):\n    s = g(i, 1)\ns = 0.0\nfor i in range(10):\n    s = g(i * 0.5, 1.0)\n", "<feedback>");
     CHECK(r.ok() && F.stats.feedback_records >= 3 && F.stats.speculations_installed >= 2 && F.stats.reprofiles >= 1,
           "feedback: records=%llu installed=%llu reprofiles=%llu", static_cast<unsigned long long>(F.stats.feedback_records),
           static_cast<unsigned long long>(F.stats.speculations_installed), static_cast<unsigned long long>(F.stats.reprofiles));
