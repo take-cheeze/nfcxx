@@ -240,6 +240,9 @@ struct State {
   // reprofile_max times. feedback_warm <= 1 specializes on the first operands and never re-profiles.
   int feedback_warm = 2;
   int reprofile_max = 2;
+  // Tier 0/1: a code object records feedback only until its tier_warm-th entry, then promotes to tier 1
+  // (specialization allowed). tier_warm <= 1 promotes on the first entry (no tier split).
+  int tier_warm = 2;
   bool gc_stress = false;                      // collect at every safe point
   // Tier -1: count executions per instruction (Code::counts), read back with instruction_counts().
   // Off by default: the dispatch loop checks the flag once per instruction.
@@ -251,6 +254,7 @@ struct State {
   struct Stats {
     std::uint64_t collections = 0, minor_collections = 0, frees = 0, finalized_gens = 0, quickened = 0, deopts = 0;
     std::uint64_t feedback_records = 0, speculations_installed = 0, feedback_generic = 0, reprofiles = 0;
+    std::uint64_t tier_promotions = 0;
     std::uint64_t heap_bytes = 0, memory_errors = 0;  // heap_bytes: the estimate as of the last safe point
   } stats;
 

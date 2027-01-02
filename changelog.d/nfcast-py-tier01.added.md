@@ -1,0 +1,1 @@
+nfcast-py: Tier 0/1 split — code objects record feedback only until their tier_warm-th (default 2) entry, then promote (stats.tier_promotions) and may install caches; tier_warm <= 1 restores first-entry specialization.

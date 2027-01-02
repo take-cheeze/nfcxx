@@ -180,6 +180,8 @@ struct Code : Obj {
   int argcount = 0, kwonlycount = 0;
   std::uint32_t flags = 0;
   int stacksize = 0;
+  // Tier 0/1: entries counts frame entries; tier 0 records feedback only, tier 1 may install caches.
+  int entries = 0, tier = 0;
   // Tier -1: per-instruction execution counts, empty unless State::profile_counts is on (then sized on
   // first counted execution). Plain counters, not roots: the collector neither marks nor clears them.
   std::vector<std::uint64_t> counts;

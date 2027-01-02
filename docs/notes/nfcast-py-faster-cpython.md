@@ -195,11 +195,12 @@ eligible for anything longer than a single call.
 - [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`. `CALL` now has profiled fast paths for plain Native/Host callees and for Native behind a `K_BOUND` (no vector building); `__init__` enters an eligible Func directly. Still generic: type constructors beyond that, `yield from` (already resumes generators directly), and method inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
-- [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: mixed types, `STORE_GLOBAL`
+- [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: mixed types, `STORE_GLOBAL` (already a bare dict_set_str)
 - [x] Bigints behind the int overflow paths (K_BIG: sign + base-2^32 limbs; arithmetic, shifts,
       bitwise, floor div/mod, pow, comparisons, hash, repr, big literals and int() past int64; results
       that fit shrink back to tagged ints; serialized in bytecode images)
-- [ ] Tier 0/1 split
+- [x] Tier 0/1 split: `Code::entries`/`tier` — feedback only until `State::tier_warm` (default 2)
+      entries, then promotion (stats.tier_promotions) allows cache installs at every quickening site
 - [x] Precompiled-tier seed, two parts: (1) compile-time inlining of pure leaf functions (no calls,
       yields, cells or try blocks; names rebound at module level or decorated are excluded) — `nested-call`
       went from ~5M to ~16M ops/s; (2) a build-time compiler, `tools/nfcast-py-compile`, writing checksummed
