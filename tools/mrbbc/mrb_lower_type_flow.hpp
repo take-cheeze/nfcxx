@@ -298,6 +298,9 @@ int flow_core_result(const Shared &sh, int recv, const std::string &name, long a
     const bool arg_bot = (r.arg == kCoreINTARG || r.arg == kCoreFLTARG) && arg == kTyBot;
     if (r.arg == kCoreINTARG && !arg_bot && arg != kTyInt && arg != kTySmall) continue;
     if (r.arg == kCoreFLTARG && !arg_bot && arg != kTyFlt) continue;
+    // (an Integer's bit operators and % by an Integer are INT_OPS' rule, flow_int_op: it knows when the result is small, and
+    // --no-flow-int-ops turns it off; these lines are still what CORE_RESULTS_CHECK asserts)
+    if (r.recv == kCoreINTEGER && r.arg == kCoreINTARG && (name == "&" || name == "|" || name == "^" || name == "<<" || name == ">>" || name == "%")) continue;
     if (!core_class_name(sh, name, r.recv)) continue;
     return recv == kTyBot || arg_bot ? static_cast<int>(kTyBot) : r.kind;
   }
