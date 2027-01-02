@@ -2354,8 +2354,13 @@ static void schedule(Fn &f, const Options &opt) {
       int cur = 0;
       for (size_t left = m; left > 0;) {
         std::vector<size_t> ready;
+        // An instruction may float at most 3 original positions ahead of the earliest unscheduled
+        // one: unbounded floating stretches a result's live range and spills (matmul's unrolled
+        // loop paid three extra reloads per (i, j) pair for it).
+        size_t first = m;
+        for (size_t k = 0; k < m; k++) if (cycle[k] < 0) { first = k; break; }
         for (size_t k = 0; k < m; k++) {
-          if (cycle[k] >= 0) continue;
+          if (cycle[k] >= 0 || k > first + 3) continue;
           bool ok = true;
           for (size_t p : pred[k])
             if (cycle[p] < 0 || cur < cycle[p] + latency(ins[p])) { ok = false; break; }
