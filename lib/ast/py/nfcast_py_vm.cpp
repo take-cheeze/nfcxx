@@ -1864,14 +1864,16 @@ struct VM {
   }
 
   // ---- feedback before speculation (docs/notes/ast.md, "Feedback") ----
-  // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them), -1 other.
+  // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them),
+  // 2 str (both strings: only concatenation specializes), -1 other.
   static int fb_class(Value a, Value b) {
     if (both_int(a, b)) return 0;
     if (is_num(a) && is_num(b) && (a.t == T_FLOAT || b.t == T_FLOAT)) return 1;
+    if (is_kind(a, K_STR) && is_kind(b, K_STR)) return 2;
     return -1;
   }
   void fb_install(Instr& q) {
-    q.aux = q.ver[0] == 0 ? Q_INT : Q_FLOAT;
+    q.aux = q.ver[0] == 0 ? Q_INT : q.ver[0] == 1 ? Q_FLOAT : Q_STR;
     I->S->stats.quickened++;
     I->S->stats.speculations_installed++;
   }
@@ -1900,13 +1902,14 @@ struct VM {
     if (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm)) fb_install(q);
   }
   // A guard failure at a specialized instruction: a deopt. Numeric operands of the other class send it back to
-  // profiling (at most reprofile_max times); anything else, or the bound, leaves it generic for good.
+  // profiling (at most reprofile_max times); anything else (strings included, as in ast.md), or the bound,
+  // leaves it generic for good.
   void fb_deopt(Instr& q, Value a, Value b) {
     I->S->stats.deopts++;
     int cls = fb_class(a, b);
-    if (cls < 0 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+    if (cls < 0 || cls == 2 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
       q.aux = Q_GENERIC;
-      if (cls >= 0) I->S->stats.feedback_generic++;
+      if (cls == 0 || cls == 1) I->S->stats.feedback_generic++;
       return;
     }
     q.ver[1]++;
@@ -1961,6 +1964,85 @@ struct VM {
       case B_TRUEDIV: if (y == 0) return 1; push(Value::number(x / y)); return 0;
       default: return 1;
     }
+  }
+  // Feedback for call sites, as fb_record is for arithmetic: profile the callee's kind (0 an eligible
+  // Func, 1 an eligible Bound) for feedback_warm agreeing observations before taking a call cache, and
+  // re-profile on a kind change at most reprofile_max times. kind < 0 (native, type, generator, ineligible
+  // Func...) gives up to Q_GENERIC. cache_form says Q is already a taken cache form, so a generic call
+  // reaching here is a guard failure: a deopt, not a first observation. Returns true when the caller
+  // should take the cache now (re-taking after a collect-clear is silent, not a deopt).
+  bool call_profile(Instr& q, int kind, bool cache_form) {
+    if (kind < 0) {
+      if (q.aux == Q_NONE || q.aux == Q_PROFILE) { q.aux = Q_GENERIC; I->S->stats.feedback_generic++; }
+      else if (cache_form && q.cache_ok) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
+      return false;
+    }
+    if (cache_form) {
+      if (!q.cache_ok) return true;  // collect cleared the cache: re-take it silently
+      I->S->stats.deopts++;
+      if (I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+        q.aux = Q_GENERIC;
+        I->S->stats.feedback_generic++;
+        return false;
+      }
+      q.ver[1]++;
+      q.aux = Q_PROFILE;
+      q.ver[0] = static_cast<std::uint64_t>(kind);
+      q.cache = 1;
+      I->S->stats.reprofiles++;
+      I->S->stats.feedback_records++;
+      return false;
+    }
+    I->S->stats.feedback_records++;
+    if (q.aux == Q_NONE) {
+      q.aux = Q_PROFILE;
+      q.ver[0] = static_cast<std::uint64_t>(kind);
+      q.ver[1] = 0;
+      q.cache = 1;
+    } else if (kind != static_cast<int>(q.ver[0])) {
+      q.aux = Q_GENERIC;
+      I->S->stats.feedback_generic++;
+      return false;
+    } else {
+      q.cache++;
+    }
+    return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
+  }
+  // Feedback for LOAD_ATTR, as call_profile is for calls: profile cacheability (found in the immediate
+  // type dict, no property, no instance-dict shadow) for feedback_warm agreeing observations before
+  // taking the cache, and re-profile on a guard failure at most reprofile_max times. A non-cacheable
+  // observation gives up to Q_GENERIC. Returns true when the caller should take the cache now.
+  bool attr_profile(Instr& q, bool cacheable, bool cache_form) {
+    if (!cacheable) {
+      if (q.aux == Q_NONE || q.aux == Q_PROFILE) { q.aux = Q_GENERIC; I->S->stats.feedback_generic++; }
+      else if (cache_form && q.cache_ok) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
+      return false;
+    }
+    if (cache_form) {
+      if (!q.cache_ok) return true;  // collect cleared the cache: re-take it silently
+      I->S->stats.deopts++;
+      if (I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
+        q.aux = Q_GENERIC;
+        I->S->stats.feedback_generic++;
+        return false;
+      }
+      q.ver[1]++;
+      q.aux = Q_PROFILE;
+      q.cache = 1;
+      I->S->stats.reprofiles++;
+      I->S->stats.feedback_records++;
+      return false;
+    }
+    I->S->stats.feedback_records++;
+    if (q.aux == Q_NONE) {
+      q.aux = Q_PROFILE;
+      q.ver[0] = 0;
+      q.ver[1] = 0;
+      q.cache = 1;
+    } else {
+      q.cache++;
+    }
+    return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
   }
   // A CALL cache is sound for a Func whose binding shape is fixed at MAKE_FUNCTION: no *args/**kwargs, no
   // keyword-only or defaults, exact arity, not a generator.
@@ -2191,6 +2273,17 @@ St VM::run() {
             } else {
               fb_deopt(q, a, b);
             }
+          } else if (q.aux == Q_STR) {
+            if (fb_class(a, b) == 2) {
+              if (in.arg == B_ADD) {
+                if (!I->reserve(std::uint64_t(as_str(a)->s.size()) + as_str(b)->s.size())) ERR;
+                push(vobj(I->new_str(as_str(a)->s + as_str(b)->s)));
+                break;
+              }
+              // string repetition and % stay generic, as they do at a numeric form
+            } else {
+              fb_deopt(q, a, b);
+            }
           } else if (q.aux == Q_NONE || q.aux == Q_PROFILE) {
             fb_record(q, a, b);  // computed by the generic form this once, as the profile node would
           }
@@ -2355,18 +2448,18 @@ St VM::run() {
               }
               break;
             }
+            // Profile the iterator kind before inlining: 0 range, 1 list/tuple sequence, -1 other
+            // (dict, str, zip, ... stay generic). This execution still goes through iter_native.
+            int kind = itr->ik == I_RANGE && is_kind(itr->src, K_RANGE) ? 0
+                       : itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE)) ? 1 : -1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_ITER_RANGE || q.aux == Q_ITER_LIST)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = kind == 0 ? Q_ITER_RANGE : Q_ITER_LIST;
+            }
             Value out;
             bool done;
             if (!I->iter_native(it, out, done)) ERR;
-            if (!done && q.aux == Q_NONE) {
-              if (itr->ik == I_RANGE && is_kind(itr->src, K_RANGE)) {
-                q.aux = Q_ITER_RANGE;
-                I->S->stats.quickened++;
-              } else if (itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE))) {
-                q.aux = Q_ITER_LIST;
-                I->S->stats.quickened++;
-              }
-            }
             if (done) {
               pop();
               f->pc = in.arg;
@@ -2578,15 +2671,23 @@ St VM::run() {
           Value k = pop(), o = pop();
           Instr& q = code->code[f->pc - 1];
           Value out;
-          if (q.aux == Q_SUBSCR_SEQ || q.aux == Q_NONE) {
+          if (q.aux == Q_SUBSCR_SEQ || q.aux == Q_NONE || q.aux == Q_PROFILE) {
             int r = seq_subscr(o, k, out);
             if (r == 0) {
-              if (q.aux == Q_NONE) { q.aux = Q_SUBSCR_SEQ; I->S->stats.quickened++; }
               push(out);
               break;
             }
-            if (q.aux == Q_SUBSCR_SEQ && r == 1) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
-            // r == -1 (out of bounds) and first-sight misses fall through to the generic form
+            if (q.aux != Q_SUBSCR_SEQ) {
+              // r == -1 (out of bounds: still a sequence) profiles as cacheable; r == 1 gives up.
+              bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+              if (attr_profile(q, r != 1, false)) {
+                if (was_profile) I->S->stats.quickened++;
+                q.aux = Q_SUBSCR_SEQ;
+              }
+            } else if (r == 1) {
+              attr_profile(q, false, true);  // wrong kind at a specialized site: deopt and re-profile
+            }
+            // misses fall through to the generic form
           }
           int r = getitem_builtin(I, o, k, out);
           if (r == 1) ERR;
@@ -2660,10 +2761,12 @@ St VM::run() {
             Value out;
             if (!I->getattr(o, nm, out)) ERR;
             Value own = I->dict_get_str(x->type->dict, nm);
-            if (!own.is_null() && !x->type->is_exc && !(is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) &&
-                (x->dict ? I->dict_get_str(x->dict, nm).is_null() : true)) {
-              if (q.aux == Q_ATTR && q.cache_ok) I->S->stats.deopts++;
-              else if (q.aux == Q_NONE) I->S->stats.quickened++;
+            bool cacheable = !own.is_null() && !x->type->is_exc &&
+                             !(is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) &&
+                             (x->dict ? I->dict_get_str(x->dict, nm).is_null() : true);
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (attr_profile(q, cacheable, q.aux == Q_ATTR)) {
+              if (was_profile) I->S->stats.quickened++;
               q.aux = Q_ATTR;
               q.cache_ok = true;
               q.cached = own;
@@ -2690,18 +2793,16 @@ St VM::run() {
             }
             Value out;
             if (!I->getattr(o, nm, out)) ERR;
-            if (nm != I->s_doc) {
-              Value own = I->dict_get_str(ty->dict, nm);
-              if (!own.is_null()) {
-                if (q.aux == Q_ATTR_GENERIC && q.cache_ok) I->S->stats.deopts++;
-                else if (q.aux == Q_NONE) I->S->stats.quickened++;
-                q.aux = Q_ATTR_GENERIC;
-                q.cache_ok = true;
-                q.cached = own;
-                q.cache_key = ty;
-                q.ver[0] = ty->dict->version;
-                q.ver[1] = ~std::uint64_t{0};
-              }
+            Value own = nm == I->s_doc ? Value::null() : I->dict_get_str(ty->dict, nm);
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (attr_profile(q, !own.is_null(), q.aux == Q_ATTR_GENERIC)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_ATTR_GENERIC;
+              q.cache_ok = true;
+              q.cached = own;
+              q.cache_key = ty;
+              q.ver[0] = ty->dict->version;
+              q.ver[1] = ~std::uint64_t{0};
             }
             push(out);
             break;
@@ -2714,7 +2815,39 @@ St VM::run() {
         case STORE_ATTR: {
           Value o = pop(), v = pop();
           drop_slot(o, vobj(code->names[in.arg]));
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: a plain instance whose type derives directly from object, with no property for the
+          // name in either dict. Guarded by both dict versions, so a property added later deopts. The
+          // store is then just the instance-dict write setattr would do after its chain walk.
+          if (q.aux == Q_STORE_INST && q.cache_ok && is_kind(o, K_INST)) {
+            Inst* x = static_cast<Inst*>(o.o);
+            if (static_cast<Type*>(q.cache_key) == x->type && !x->type->is_exc && x->type->base == I->t_object &&
+                q.ver[0] == x->type->dict->version && q.ver[1] == I->t_object->dict->version) {
+              if (!x->dict) x->dict = I->new_dict();
+              I->dict_set_str(x->dict, code->names[in.arg], v);
+              break;
+            }
+          }
           if (!I->setattr(o, code->names[in.arg], v)) ERR;
+          if (is_kind(o, K_INST)) {
+            Inst* x = static_cast<Inst*>(o.o);
+            bool cacheable = !x->type->is_exc && x->type->base == I->t_object;
+            if (cacheable) {
+              Value own = I->dict_get_str(x->type->dict, code->names[in.arg]);
+              Value base = I->dict_get_str(I->t_object->dict, code->names[in.arg]);
+              cacheable = !((is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) ||
+                            (is_kind(base, K_WRAP) && static_cast<Wrap*>(base.o)->wk == W_PROPERTY));
+            }
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (attr_profile(q, cacheable, q.aux == Q_STORE_INST)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_STORE_INST;
+              q.cache_ok = true;
+              q.cache_key = x->type;
+              q.ver[0] = x->type->dict->version;
+              q.ver[1] = I->t_object->dict->version;
+            }
+          }
           break;
         }
         case DELETE_ATTR: {
@@ -2765,23 +2898,17 @@ St VM::run() {
             break;
           }
           St cs = call(fn, f->r.data() + base + 1, n, nullptr, nullptr, 0, R_NORMAL);
-          if (cs == ST_OK && is_kind(fn, K_FUNC)) {
-            Func* fu = static_cast<Func*>(fn.o);
-            if (call_eligible(fu, n)) {
-              if (q.aux == Q_CALL && q.cache_ok) I->S->stats.deopts++;
-              else if (q.aux == Q_NONE) I->S->stats.quickened++;
-              q.aux = Q_CALL;
+          if (cs == ST_OK) {
+            int kind = -1;
+            if (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) kind = 0;
+            else if (is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC) &&
+                     call_eligible(static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o), n + 1)) kind = 1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_CALL || q.aux == Q_CALL_BOUND)) {
+              if (was_profile) I->S->stats.quickened++;
+              if (kind == 0) { q.aux = Q_CALL; q.cached = fn; }
+              else { q.aux = Q_CALL_BOUND; q.cached = static_cast<Bound*>(fn.o)->fn; }
               q.cache_ok = true;
-              q.cached = fn;
-            }
-          } else if (cs == ST_OK && is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC)) {
-            Func* fu = static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o);
-            if (call_eligible(fu, n + 1)) {
-              if (q.aux == Q_CALL_BOUND && q.cache_ok) I->S->stats.deopts++;
-              else if (q.aux == Q_NONE) I->S->stats.quickened++;
-              q.aux = Q_CALL_BOUND;
-              q.cache_ok = true;
-              q.cached = static_cast<Bound*>(fn.o)->fn;
             }
           }
           CHECK(cs);
@@ -2832,13 +2959,16 @@ St VM::run() {
             }
           }
           St cs = call(fn, f->r.data() + base + 1, npos, nv.data(), f->r.data() + base + 1 + npos, nkw, R_NORMAL);
-          if (cs == ST_OK && is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) {
-            if (q.aux == Q_CALL_KW && q.cache_ok) I->S->stats.deopts++;
-            else if (q.aux == Q_NONE) I->S->stats.quickened++;
-            q.aux = Q_CALL_KW;
-            q.cache_ok = true;
-            q.cached = fn;
-            q.cache_key = names.o;
+          if (cs == ST_OK) {
+            int kind = (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) ? 0 : -1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_CALL_KW)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_CALL_KW;
+              q.cache_ok = true;
+              q.cached = fn;
+              q.cache_key = names.o;
+            }
           }
           CHECK(cs);
           break;
@@ -2848,6 +2978,50 @@ St VM::run() {
           Value args = pop();
           Value fn = pop();
           std::vector<Value> pos = static_cast<Tuple*>(args.o)->v;
+          int npos = static_cast<int>(pos.size());
+          int nkw = 0;
+          if (!kw.is_null()) for (DEntry& e : static_cast<Dict*>(kw.o)->e) if (!e.k.is_null()) nkw++;
+          Instr& q = code->code[f->pc - 1];
+          // Fast path: the same eligible Func, with keyword keys (from the freshly built ** dict) validated
+          // against the remaining parameter slots. The args tuple and kwargs dict are rebuilt on every
+          // execution, so the cache is keyed on the Func alone; any mismatch falls through to the generic call.
+          if (q.aux == Q_CALL_EX && q.cache_ok && is_kind(fn, K_FUNC) && fn.o == q.cached.o &&
+              call_eligible(static_cast<Func*>(fn.o), npos + nkw)) {
+            Func* fu = static_cast<Func*>(fn.o);
+            std::vector<int> slots;
+            slots.reserve(static_cast<std::size_t>(nkw));
+            bool ok = true;
+            if (!kw.is_null()) {
+              for (DEntry& e : static_cast<Dict*>(kw.o)->e) {
+                if (e.k.is_null()) continue;
+                if (!is_kind(e.k, K_STR)) { ok = false; break; }
+                Str* nm = as_str(e.k);
+                int slot = -1;
+                for (int j = npos; j < fu->code->argcount; j++)
+                  if (fu->code->varnames[static_cast<std::size_t>(j)] == nm ||
+                      fu->code->varnames[static_cast<std::size_t>(j)]->s == nm->s) { slot = j; break; }
+                if (slot < 0) { ok = false; break; }
+                for (int s : slots) if (s == slot) { ok = false; break; }
+                if (!ok) break;
+                slots.push_back(slot);
+              }
+            }
+            if (ok) {
+              Frame* nf = new_frame(fu->code, fu, fu->globals);
+              for (int k = 0; k < npos; k++) nf->r[static_cast<std::size_t>(k)] = pos[static_cast<std::size_t>(k)];
+              int ki = 0;
+              if (!kw.is_null())
+                for (DEntry& e : static_cast<Dict*>(kw.o)->e)
+                  if (!e.k.is_null()) nf->r[static_cast<std::size_t>(slots[static_cast<std::size_t>(ki++)])] = e.v;
+              for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+                if (fu->code->cell2arg[k] >= 0) {
+                  nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+                  nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+                }
+              CHECK(enter(nf, R_NORMAL, Value()));
+              break;
+            }
+          }
           std::vector<Value> kn, kv;
           if (!kw.is_null()) {
             for (DEntry& e : static_cast<Dict*>(kw.o)->e)
@@ -2856,7 +3030,19 @@ St VM::run() {
                 kv.push_back(e.v);
               }
           }
-          CHECK(call(fn, pos.data(), static_cast<int>(pos.size()), kn.data(), kv.data(), static_cast<int>(kn.size()), R_NORMAL));
+          St cs = call(fn, pos.data(), npos, kn.data(), kv.data(), static_cast<int>(kn.size()), R_NORMAL);
+          if (cs == ST_OK) {
+            int kind = (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), npos + static_cast<int>(kn.size())))
+                           ? 0 : -1;
+            bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
+            if (call_profile(q, kind, q.aux == Q_CALL_EX)) {
+              if (was_profile) I->S->stats.quickened++;
+              q.aux = Q_CALL_EX;
+              q.cache_ok = true;
+              q.cached = fn;
+            }
+          }
+          CHECK(cs);
           break;
         }
         case MAKE_FUNCTION: {

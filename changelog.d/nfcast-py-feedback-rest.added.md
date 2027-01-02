@@ -1,0 +1,1 @@
+nfcast-py: feedback before taking STORE_ATTR, BINARY_SUBSCR and FOR_ITER quickened forms (profile cacheability/iterator kind, re-profile on guard failure). LOAD_GLOBAL remains first-sight: its dict-version guard already invalidates on change.

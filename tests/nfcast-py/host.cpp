@@ -339,6 +339,30 @@ static void test_roots() {
   std::uint64_t q0 = S.stats.quickened;
   r = S.exec("s = 0\nfor i in range(1000):\n    s = s + i\nwhile s > 0:\n    s = s - 1000\n", "<quick>");
   CHECK(r.ok() && S.stats.quickened > q0, "quickened instructions: %llu", static_cast<unsigned long long>(S.stats.quickened - q0));
+  // call feedback: one call site profiles a function, specializes, then re-profiles when the callee changes;
+  // a site that only ever calls a native gives up to the generic form
+  {
+    State C;
+    r = C.exec("def f(x):\n    return x + 1\ndef g(x):\n    return x * 2\nfn = f\ns = 0\nfor i in range(20):\n    if i == 10:\n        fn = g\n    s = fn(i)\n", "<call-feedback>");
+    CHECK(r.ok() && C.stats.feedback_records >= 3 && C.stats.reprofiles >= 1,
+          "call feedback: records=%llu reprofiles=%llu", static_cast<unsigned long long>(C.stats.feedback_records),
+          static_cast<unsigned long long>(C.stats.reprofiles));
+    State N;
+    r = N.exec("s = 0\nfor i in range(10):\n    s += len(str(i))\n", "<native-feedback>");
+    CHECK(r.ok() && N.stats.feedback_generic >= 1, "native call site gives up: feedback_generic=%llu",
+          static_cast<unsigned long long>(N.stats.feedback_generic));
+  }
+  // attribute feedback: a cacheable str method profiles before quickening; a property-only site gives up
+  {
+    State A;
+    r = A.exec("def run():\n    s = \"hello\"\n    t = 0\n    for i in range(20):\n        t += len(s.upper())\nrun()\n", "<attr-feedback>");
+    CHECK(r.ok() && A.stats.feedback_records >= 2, "attribute feedback records: %llu",
+          static_cast<unsigned long long>(A.stats.feedback_records));
+    State P;
+    r = P.exec("class C:\n    @property\n    def v(self):\n        return 1\nc = C()\nfor i in range(3):\n    print(c.v)\n", "<attr-property>");
+    CHECK(r.ok() && P.stats.feedback_generic >= 1, "property site gives up: feedback_generic=%llu",
+          static_cast<unsigned long long>(P.stats.feedback_generic));
+  }
   // feedback before speculation: one call site profiles ints, specializes, then re-profiles on floats
   {
     State F;

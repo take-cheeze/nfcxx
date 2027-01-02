@@ -1,0 +1,1 @@
+nfcast-py: feedback before taking LOAD_ATTR caches (profile cacheability for `State::feedback_warm` agreeing observations, re-profile on a guard failure, give up on properties/base-class attributes). Host checks for a cacheable and a property-only site.

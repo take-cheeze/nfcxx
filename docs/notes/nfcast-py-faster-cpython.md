@@ -84,12 +84,10 @@ changes, dropped generators), `callkw.py`, `attrcache.py`.
 
 ### Not done in Stage 1
 
-- **Feedback for calls, methods and assignments.** Only arithmetic and comparison
-  profile; the caches above specialize on first sight. `ast.md` says the same of
-  its own engine ("no feedback for calls, methods or assignments to them").
-- **Feedback for the other quickened forms** (`BINARY_SUBSCR`, `FOR_ITER`, the
-  attribute and call caches): they deopt on a guard failure and re-take the cache
-  on the next generic pass, rather than profiling.
+- **Feedback for the remaining quickened forms.** All of them profile now: `CALL`/`CALL_KW`/`CALL_EX`
+  record callee kind, `LOAD_ATTR`/`STORE_ATTR`/`BINARY_SUBSCR` record cacheability, `FOR_ITER` records
+  iterator kind (range/sequence/other). `LOAD_GLOBAL` is the exception: its dict-version guard already
+  invalidates on the change, so profiling would only delay the cache.
 - **A Tier 0/1 split.** There is one tier: module and class bodies run in the same
   loop as functions, and cold code (module bodies, error handlers) pays the same
   dispatch as hot code.
@@ -122,17 +120,19 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   counted in bytes (`obj_size`) for `heap_limit`, but allocation never collects
   and collection is a single mark-and-sweep at safe points — no generational or
   incremental collector.
-- **Calls and returns beyond the fast paths.** `CALL_EX` still unpacks into
-  vectors and goes through the generic binder; native, host, type and generator
+- **Calls and returns beyond the fast paths.** `CALL_EX` has a fast path (above);
+  native, host, type and generator
   calls, `__init__` (`R_INIT`) and `yield from` (`SEND`) are generic. There is no
   call inlining.
-- **Binary operators beyond int/float.** String concatenation and repetition,
-  mixed int/float with bools outside the classed forms, and `BINARY_OP` on
-  instances (dunder dispatch) are generic.
+- **Binary operators beyond int/float.** String concatenation is specialized
+  (the `Q_STR` feedback class); string repetition and `%`, mixed types and
+  `BINARY_OP` on instances (dunder dispatch) are generic.
 - **Stores.** `STORE_GLOBAL` is a versioned `dict_set_str` (the version bump is
-  what invalidates `LOAD_GLOBAL` caches); `STORE_ATTR` goes through `setattr`,
-  which walks the type chain looking for a property on every store; dict and
-  string `BINARY_SUBSCR`/`STORE_SUBSCR` are generic.
+  what invalidates `LOAD_GLOBAL` caches). `STORE_ATTR` has a fast path for plain
+  direct subclasses of `object` with no property for the name in either dict,
+  guarded by both dict versions; other instances go through `setattr`, which
+  walks the type chain looking for a property on every store. Dict subscripts
+  already hit `dict_find` directly; string subscripts are generic.
 - **Bigints.** The int tag's overflow paths raise `OverflowError` instead of
   widening to an arbitrary-precision integer (see `nfcast-py.md`, Next, item 2).
   This is the remainder of the plan's "improved performance for integers".
@@ -192,11 +192,11 @@ eligible for anything longer than a single call.
 - [x] Adaptive specializing interpreter: quickening, feedback, inline caches
 - [x] Small ints as tagged immediates; exception tables; heap frames
 - [ ] Generational/incremental GC; small-dict/small-list inline forms
-- [ ] `CALL_EX`, native/host/type/generator calls, `__init__`, `yield from` fast paths; call inlining
-- [ ] Feedback for calls, methods, assignments and the other quickened forms
-- [ ] String/mixed binary ops, `STORE_GLOBAL`/`STORE_ATTR`, dict/string subscripts
+- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
+- [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
+- [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
 - [ ] Bigints behind the int overflow paths
 - [ ] Tier 0/1 split
 - [ ] Precompiled tier via nfcxx (the Stage 3/4 replacement)
 - [ ] Tier -1 profiling hook in quickening
-- [ ] Benchmark suite
+- [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp` (not in `run.sh`, so CI timing cannot flake)
