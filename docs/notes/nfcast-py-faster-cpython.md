@@ -200,4 +200,5 @@ eligible for anything longer than a single call.
 - [ ] Tier 0/1 split
 - [ ] Precompiled tier via nfcxx (the Stage 3/4 replacement)
 - [ ] Tier -1 profiling hook in quickening
-- [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp` (not in `run.sh`, so CI timing cannot flake)
+- [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp`, plus `bench.py` running the same
+      bodies under CPython/PyPy when present (not in `run.sh`, so CI timing cannot flake)

@@ -11,4 +11,13 @@ for f in lib/ast/py/*.cpp; do
   "$CXX" "${flags[@]}" -c "$f" -o "$tmp/$(basename "$f" .cpp).o" || exit 1
 done
 "$CXX" "${flags[@]}" tests/nfcast-py/bench.cpp "$tmp"/nfcast_py_*.o -o "$tmp/bench" || exit 1
+echo "== nfcast-py =="
 "$tmp/bench"
+# The same 12 bodies under any real interpreter found on PATH (CPython, PyPy, ...), in the same
+# shape, so the engine's numbers can be compared against one. Missing interpreters are skipped.
+for interp in python3 pypy3; do
+  if command -v "$interp" >/dev/null 2>&1; then
+    echo "== $interp =="
+    "$interp" tests/nfcast-py/bench.py || exit 1
+  fi
+done
