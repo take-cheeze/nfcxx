@@ -94,9 +94,11 @@ program was rejected.
 - Socket filters do not allow `data` and `data_end` on this kernel (both 4- and 8-byte reads are `invalid bpf_context
   access`), so packet reads need `sched_cls`. The kernel's test run of a tc program passes all 64 bytes (no header is
   stripped): `data_end - data` is 64.
-- The program type is `BPF_PROG_TYPE_SOCKET_FILTER` by default and `sched_cls` with `; PROG-TYPE: sched_cls`. Both have
-  `struct __sk_buff`; the C++ tests declare the fields they use, and the verifier checks the offsets. An XDP or kprobe
-  program has a different context layout, and the C++ struct must match it. On a socket filter the kernel's test run
+- The program type is `BPF_PROG_TYPE_SOCKET_FILTER` by default, `sched_cls` with `; PROG-TYPE: sched_cls`, or `xdp`
+  with `; PROG-TYPE: xdp`. The socket filter and tc contexts are `struct __sk_buff`; an XDP context is `struct xdp_md`
+  (data at 0, data_end at 4). The C++ tests declare the fields they use, and the verifier checks the offsets. An XDP
+  verdict test (`cpp_xdp_verdict`, `cpp_xdp_drop`) returns XDP_PASS (2) or XDP_DROP (1) from a packet byte. A kprobe
+  program has a different context again (`pt_regs`), and the kernel's test run does not take it. On a socket filter the kernel's test run
   strips a 14-byte Ethernet header (len = data size - 14), which `cpp_ctx_len` depends on.
 - mrbbc: `mrbbc_lower` output calls the runtime (`tests/mrbbc/runtime/mrbrt.c`: heap, strings, symbols, printing),
   which is refused. A Ruby program reaches this emitter only where it is integer-only, e.g. a fixed-state integer

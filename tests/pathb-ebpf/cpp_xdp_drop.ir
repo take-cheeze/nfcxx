@@ -1,0 +1,47 @@
+; EXPECT: 1
+; ENTRY: xdp_prog
+; PROG-TYPE: xdp
+; DATA: 00 22 33 44
+; Front end: tests/pathb-ebpf/cpp_xdp_verdict.cpp. First byte 0x00 is dropped (XDP_DROP = 1).
+(ir-module "cpp_xdp_verdict.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "xdp_prog"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "XdpMd")))))
+  (slot "ctx" (ptr (const (struct "XdpMd"))) 8 8)
+  (slot "d" (ptr (const unsigned_char)) 8 8)
+  (slot "e" (ptr (const unsigned_char)) 8 8)
+  (store (ptr (const (struct "XdpMd"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "XdpMd"))) (load (ptr (const (struct "XdpMd"))) $"ctx"))
+  (nonnull %1)
+  (let %2 unsigned_int (load unsigned_int %1))
+  (let %3 unsigned_long (iconv unsigned_long %2))
+  (let %4 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %3))
+  (store (ptr (const unsigned_char)) $"d" %4)
+  (let %5 (ptr (const (struct "XdpMd"))) (load (ptr (const (struct "XdpMd"))) $"ctx"))
+  (nonnull %5)
+  (let %6 (ptr unsigned_int) (offset %5 4))
+  (let %7 unsigned_int (load unsigned_int %6))
+  (let %8 unsigned_long (iconv unsigned_long %7))
+  (let %9 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %8))
+  (store (ptr (const unsigned_char)) $"e" %9)
+  (let %10 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+  (let %11 (ptr (const unsigned_char)) (index %10 (const int 1) 1))
+  (let %12 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"e"))
+  (let %13 bool (lt.u (ptr (const unsigned_char)) %12 %11))
+  (if %13
+    (then
+      (block
+        (return (const int 1)))))
+  (let %14 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+  (let %15 (ptr unsigned_char) (index %14 (const int 0) 1))
+  (let %16 unsigned_char (load unsigned_char %15))
+  (let %17 int (iconv int %16))
+  (let %18 bool (eq int %17 (const int 0x11)))
+  (let %19 int (const int 0))
+  (if %18
+    (then
+      (set %19 (const int 2)))
+    (else
+      (set %19 (const int 1))))
+  (return %19))

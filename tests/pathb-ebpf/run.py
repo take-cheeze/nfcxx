@@ -9,8 +9,9 @@ For each tests/pathb-ebpf/*.ir:
                        context. The test run passes 64 bytes. On a socket filter the kernel strips the 14-byte Ethernet
                        header (len 50); on sched_cls (tc) nothing is stripped (len 64, the packet starts at byte 0).
   - `; DATA: HEX ...`  the 64 bytes the test run passes, as hex byte pairs from the start (default all zero).
-  - `; PROG-TYPE: socket_filter|sched_cls`  the program type (default socket_filter). Direct packet access (data,
-                       data_end) needs sched_cls here: the socket filter's context rejects those fields on this kernel.
+  - `; PROG-TYPE: socket_filter|sched_cls|xdp`  the program type (default socket_filter). Direct packet access (data,
+                       data_end) needs sched_cls or xdp here: the socket filter's context rejects those fields on this kernel.
+                       An xdp program's context is struct xdp_md (data at 0, data_end at 4).
   - `; VERIFIER-REJECT: TEXT`  the emitter and clang accept it, and the kernel verifier rejects the program, with
                        TEXT in its log. A program that loads is a failure.
 
@@ -35,7 +36,8 @@ BPF_PROG_LOAD = 5
 BPF_PROG_TEST_RUN = 10
 BPF_PROG_TYPE_SOCKET_FILTER = 1
 BPF_PROG_TYPE_SCHED_CLS = 3  # tc: the one that allows direct packet access (data, data_end) on this kernel
-PROG_TYPES = {'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS}
+BPF_PROG_TYPE_XDP = 6  # the context is struct xdp_md: data at 0, data_end at 4 (u32 each)
+PROG_TYPES = {'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS, 'xdp': BPF_PROG_TYPE_XDP}
 LOG_SIZE = 1 << 24  # the verifier returns ENOSPC when its log overflows, even for an accepted program
 
 libc = ctypes.CDLL(None, use_errno=True)
