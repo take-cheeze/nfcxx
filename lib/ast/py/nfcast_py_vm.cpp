@@ -17,7 +17,7 @@ int str_to_int_code(std::string_view s, int base, std::int64_t& out);
 
 namespace {
 
-enum St { ST_OK, ST_ERR, ST_SUSPEND };
+
 
 inline bool both_int(Value a, Value b) { return (a.t == T_INT || a.t == T_BOOL) && (b.t == T_INT || b.t == T_BOOL); }
 inline bool is_num(Value a) { return a.t == T_INT || a.t == T_BOOL || a.t == T_FLOAT; }
@@ -3641,6 +3641,150 @@ bool StateImpl::call_method_nested(Value self, Str* name, const std::vector<Valu
 }
 
 Frame* StateImpl::code_frame(Code* c) { return VM::make_frame(this, c, nullptr, globals); }
+
+Frame* StateImpl::call_frame(Func* fn, const std::vector<Value>& args) {
+  Frame* nf = VM::make_frame(this, fn->code, fn, globals);
+  VM vm{this, nullptr, nf};
+  vm.bind_args(nf, fn, args.data(), static_cast<int>(args.size()), nullptr, nullptr, 0);
+  return nf;
+}
+
+// ---- the Lowered codegen API (generated C++ for hot code objects) ----
+void Lowered::push(Frame* f, Value v) { f->r[f->sp++] = v; }
+Value Lowered::pop(Frame* f) { return f->r[--f->sp]; }
+bool Lowered::binop(StateImpl* I, Frame* f, int op, Value a, Value b, bool inplace) {
+  VM vm{I, nullptr, f};
+  return vm.binary(op, a, b, inplace) == ST_OK;
+}
+bool Lowered::compare(StateImpl* I, Frame* f, int op, Value a, Value b) {
+  VM vm{I, nullptr, f};
+  return vm.compare(op, a, b) == ST_OK;
+}
+bool Lowered::unary(StateImpl* I, Frame* f, int op, Value a) {
+  switch (op) {
+    case UNARY_NEG:
+      if (a.t == T_INT || a.t == T_BOOL) {
+        push(f, a.i == INT64_MIN ? make_big(I, false, std::vector<std::uint32_t>{0, 0x80000000u}) : Value::integer(-a.i));
+        return true;
+      }
+      if (is_big(a)) {
+        Big* bg = static_cast<Big*>(a.o);
+        push(f, make_big(I, !bg->neg, bg->limbs));
+        return true;
+      }
+      if (a.t == T_FLOAT) { push(f, Value::number(-a.d)); return true; }
+      break;
+    case UNARY_POS:
+      if (a.t == T_INT || a.t == T_BOOL) { push(f, Value::integer(a.i)); return true; }
+      if (a.t == T_FLOAT) { push(f, a); return true; }
+      break;
+    case UNARY_NOT: {
+      bool ok, tr = I->truthy(a, ok);
+      if (!ok) return false;
+      push(f, Value::boolean(!tr));
+      return true;
+    }
+    case UNARY_INVERT:
+      if (a.t == T_INT || a.t == T_BOOL) { push(f, Value::integer(~a.i)); return true; }
+      break;
+  }
+  if (is_kind(a, K_INST) && op != UNARY_INVERT) {  // __neg__/__pos__ through the VM's dunder dispatch
+    VM vm{I, nullptr, f};
+    bool found = false;
+    if (vm.call_dunder(a, op == UNARY_NEG ? I->s_neg : I->s_pos, {}, found) == ST_OK && found) return true;
+  }
+  I->raise_fmt(I->e_type, "bad operand type for unary %s: '%s'", op == UNARY_NEG ? "-" : op == UNARY_POS ? "+" : "~", I->tname(a));
+  return false;
+}
+bool Lowered::truthy(StateImpl* I, Value v, bool& out) {
+  bool ok;
+  out = I->truthy(v, ok);
+  return ok;
+}
+bool Lowered::get_iter(StateImpl* I, Frame* f, Value v) {
+  VM vm{I, nullptr, f};
+  return vm.get_iter(v) == ST_OK;
+}
+bool Lowered::range_iter(StateImpl* I, Frame* f, int n) {
+  std::int64_t args[3] = {0, 0, 1};
+  for (int k = n - 1; k >= 0; k--) {
+    Value v = pop(f);
+    if (!v.is_int()) {
+      I->raise_fmt(I->e_type, "'%s' object cannot be interpreted as an integer", I->tname(v));
+      return false;
+    }
+    args[k] = v.i;
+  }
+  std::int64_t start = n == 1 ? 0 : args[0], stop = n == 1 ? args[0] : args[1], step = n == 3 ? args[2] : 1;
+  if (step == 0) {
+    I->raise(I->e_value, "range() arg 3 must not be zero");
+    return false;
+  }
+  Range* r = I->alloc<Range>(K_RANGE);
+  r->start = start;
+  r->stop = stop;
+  r->step = step;
+  Iter* it = I->alloc<Iter>(K_ITER);
+  it->ik = I_RANGE;
+  it->src = vobj(r);
+  it->i = start;
+  it->aux = r->len();
+  it->snap = 0;
+  push(f, vobj(it));
+  return true;
+}
+bool Lowered::for_iter(StateImpl* I, Frame* f, Value& out) {
+  Value it = f->r[f->sp - 1];
+  if (is_kind(it, K_ITER)) {
+    Iter* itr = static_cast<Iter*>(it.o);
+    if (itr->ik == I_RANGE && is_kind(itr->src, K_RANGE)) {
+      if (itr->aux <= 0) { f->sp--; return false; }
+      out = Value::integer(itr->i);
+      itr->i += static_cast<Range*>(itr->src.o)->step;
+      itr->aux--;
+      return true;
+    }
+    if (itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE))) {
+      auto& xs = is_kind(itr->src, K_LIST) ? static_cast<List*>(itr->src.o)->v : static_cast<Tuple*>(itr->src.o)->v;
+      if (itr->i >= static_cast<std::int64_t>(xs.size())) { f->sp--; return false; }
+      out = xs[static_cast<std::size_t>(itr->i++)];
+      return true;
+    }
+  }
+  Value nxt;
+  bool done;
+  if (!I->iter_native(it, nxt, done)) return false;
+  if (done) { f->sp--; return false; }
+  out = nxt;
+  return true;
+}
+bool Lowered::build_list(StateImpl* I, Frame* f, int n) {
+  List* l = I->new_list();
+  l->v.assign(f->r.begin() + f->sp - n, f->r.begin() + f->sp);
+  f->sp -= n;
+  push(f, vobj(l));
+  return true;
+}
+bool Lowered::build_tuple(StateImpl* I, Frame* f, int n) {
+  Tuple* t = I->new_tuple();
+  t->v.assign(f->r.begin() + f->sp - n, f->r.begin() + f->sp);
+  f->sp -= n;
+  push(f, vobj(t));
+  return true;
+}
+St Lowered::finish(StateImpl* I, Frame* f, Value v) {
+  Frame* caller = f->back;
+  RetKind rk = f->ret;
+  Value aux = f->ret_aux;
+  f->back = nullptr;
+  if (!caller) {
+    I->lowered_result = v;
+    return ST_OK;
+  }
+  VM vm{I, nullptr, caller};
+  vm.drop_frame(f);
+  return vm.deliver(rk, aux, v);
+}
 
 void StateImpl::run_finalizers() {
   if (close_queue.empty() || nest > 0) return;

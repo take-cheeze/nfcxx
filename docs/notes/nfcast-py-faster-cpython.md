@@ -148,11 +148,16 @@ The plan: a simple JIT for small regions first, then larger regions with better
 machine code. `tiers.md` calls these tiers 2 (small, hot regions) and 3 (larger,
 hottest regions, derived from tier 2).
 
-**Not started, and not possible as written.** Runtime code generation needs
-executable memory, which the wasm and PSP targets do not have, and a compiled
-region would have to stop at every suspension point and at every GC safe point,
-with the heap frame as its entry and exit state — a compiled region that can
-suspend is not a small region anymore.
+**Not possible as written.** Runtime code generation needs executable memory,
+which the wasm and PSP targets do not have, and a compiled region would have to
+stop at every suspension point and at every GC safe point, with the heap frame
+as its entry and exit state — a compiled region that can suspend is not a small
+region anymore. What exists is the first slice of the precompiled tier below:
+`tools/nfcast-py-lower` generates C++ for suspension-free code objects (the
+`Lowered` codegen API in `nfcast_py_impl.hpp`/`nfcast_py_vm.cpp`) and
+`tests/nfcast-py/lower_test.cpp` checks the generated code against the
+interpreter. The runtime dispatch hook (a `Code::lowered_fn` consulted on entry)
+and the remaining instruction set are still open.
 
 The nfcast-py route, recorded in `nfcast-py.md` under Specialization and Next,
 item 4, is a **precompiled tier**:

@@ -51,6 +51,13 @@ done
   (cd tests/nfcast-py/cases && "${runner[@]}" "$tmp/driver$exe" --image "$tmp/quickening.nfpyc" > "$tmp/quickening.image.out" 2> "$tmp/quickening.image.err") &&
   cmp -s "$tmp/quickening.image.out" tests/nfcast-py/cases/quickening.out &&
   echo "ok   nfcast-py precompiled image (tools/nfcast-py-compile + driver --image)" || { echo "FAIL nfcast-py precompiled image"; head -5 "$tmp/quickening.image.err"; fail=1; }
+# Hot-code lowering: tools/nfcast-py-lower generates C++ for tests/nfcast-py/hot.py; lower_test runs the
+# generated entry points and checks them against the interpreter.
+"$CXX" "${flags[@]}" "${engine[@]}" tools/nfcast-py-lower/nfcast_py_lower.cpp -o "$tmp/nfcast-py-lower$exe" &&
+  "$tmp/nfcast-py-lower$exe" tests/nfcast-py/hot.py -o "$tmp/hot.cpp" &&
+  "$CXX" "${flags[@]}" "${engine[@]}" tests/nfcast-py/lower_test.cpp "$tmp/hot.cpp" -o "$tmp/lower_test$exe" &&
+  "${runner[@]}" "$tmp/lower_test$exe" tests/nfcast-py/hot.py &&
+  echo "ok   nfcast-py hot-code lowering (tools/nfcast-py-lower)" || { echo "FAIL nfcast-py hot-code lowering"; fail=1; }
 for stress in 0 1; do
   if NFCAST_PY_GC_STRESS=$stress "${runner[@]}" "$tmp/host$exe" > "$tmp/host.$stress.out" 2>&1; then
     echo "ok   nfcast-py host (gc stress $stress): $(tail -1 "$tmp/host.$stress.out")"
