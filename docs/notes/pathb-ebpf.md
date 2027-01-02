@@ -16,16 +16,18 @@ python3 tests/pathb-ebpf/run.py                                  # the whole sui
 The IR is the contract, so the emitter does not depend on the producer. C and C++ come from EDG (`back_end()`,
 `be/nfcxx_ir.c`). Rust comes from mrustc's monomorphized MIR through `scripts/monomir-to-pathb.rb` (`docs/notes/mrustc-monomir.md`). mrbbc's lowering
 (`tools/mrbbc`, `mrbbc_lower`) writes the same form. Any of these can feed this emitter, for the forms it covers.
-Producers that the prototype was checked against: the hand-written IR cases in `tests/pathb-ebpf/`. No EDG or mrustc
-build was available in this container (`3rd/edg` is empty), so the C++ and Rust front ends were not run through it.
+Checked producers: the C++ front end (`cpfe` from `scripts/setup-pathb.sh`, IR from `scripts/pathb-dump.rb --ir`) and
+hand-written IR. The C++ cases are `tests/pathb-ebpf/cpp_*.cpp` with their IR goldens `cpp_*.ir`. The Rust route (mrustc)
+has not been run through the emitter.
 
 ## Subset
 
 - Types: integers of 1 to 8 bytes, `bool`. Other types are refused (pointers, floats, aggregates).
 - Registers become C locals. Slots (`(slot ...)`) become stack arrays of at most 512 bytes in total (the eBPF stack
   limit), accessed with `__builtin_memcpy` of constant size, so no pointer arithmetic reaches the verifier.
-- Operations: `const`, `wadd wsub wmul wneg and or xor not`, `eq ne lt.s lt.u le.s le.u`, `iconv`, `load`, `store`,
-  `set`, `let`, `if`, `block`, `goto`, `label`, `return`, `eval`, direct `call`.
+- Operations: `const` (decimal or hex), `wadd wsub wmul wneg and or xor not`, `eq ne lt.s lt.u le.s le.u`, `iconv`, `load`,
+  `store`, `set`, `let`, `if`, `block`, `loop` (with `break` and `continue`), `goto`, `label`, `return`, `eval`, direct `call`.
+  A `continue` label is emitted only when a `continue` targets it.
 - Calls: every function the entry reaches is emitted `static __attribute__((always_inline))`. The object has no calls and
   no relocations, so it is one program. Recursion is refused.
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
@@ -37,16 +39,25 @@ The entry function takes no parameters and returns an integer. It becomes `int n
 
 ## What is checked
 
-`tests/pathb-ebpf/` holds 8 cases: integer arithmetic through a call, 8-bit wraparound, truncation of a 64-bit
-constant, unsigned comparison of `0xFFFFFFFF`, a loop with a label and a backward `goto`, and three refusals (a
-checked add, a recursive call, a pointer parameter). All 8 pass on this container's kernel (6.18): the five
-programs are accepted by the verifier and return the expected values.
+`tests/pathb-ebpf/run.py` runs 10 cases. Hand-written IR covers integer arithmetic through a call, 8-bit wraparound,
+truncation of a 64-bit constant, unsigned comparison of `0xFFFFFFFF`, a loop with a label and a backward `goto`, and three
+refusals (a checked add, a recursive call, a pointer parameter). Two C++ cases come through `cpfe`:
+
+- `cpp_triangle`: a `for` loop summing 1..10, returns 55 (the front end folds it to a constant, so it is 2 instructions).
+- `cpp_lcg_loop`: a 200-step LCG with a data-dependent branch, returns 73 (`g++ -O0` agrees). clang keeps the loop, so the
+  program is 17 instructions with a backward jump, and the verifier walks it to `exit`.
+
+All 10 pass on this container's kernel (6.18).
+
+The verifier's log is large for a loop, and the kernel returns ENOSPC when the log overflows, even for an accepted
+program. The runner therefore uses a 16 MB log buffer. A load that fails with ENOSPC and a 64 KB buffer does not mean the
+program was rejected.
 
 ## Limits and open points
 
-- The loop case passes, but clang constant-folds it to `return 55`, so the verifier does not see a real loop. Whether
-  a loop with a runtime bound passes the verifier (bounded loops, kernel 5.3 and later) is not tested yet. The subset
-  has no way to give the entry a runtime value: it takes no parameters, and the context is not in the IR.
+- The verifier has now accepted a real loop (`cpp_lcg_loop`), with a constant trip count. A runtime-bounded loop is not
+  tested: the entry takes no parameters and the context is not in the IR, so no runtime value reaches the loop.
+- `%` (`crem`) and shifts are refused, so the C++ cases avoid them.
 - The context argument is ignored. A program that reads packets or tracing arguments needs the context and its
   helpers, which are not in the IR.
 - Only `BPF_PROG_TYPE_SOCKET_FILTER` was tried (the test driver loads it). A real XDP or kprobe program needs its
@@ -54,4 +65,4 @@ programs are accepted by the verifier and return the expected values.
 - mrbbc: `mrbbc_lower` output calls the runtime (`tests/mrbbc/runtime/mrbrt.c`: heap, strings, symbols, printing),
   which is refused. A Ruby program reaches this emitter only where it is integer-only, e.g. a fixed-state integer
   kernel that the lowering already compiles to plain IR.
-- Nothing is committed yet.
+

@@ -237,6 +237,8 @@ class Emitter
     @entry = entry
     @cname = {}
     @labels = {}
+    @loop_conts = []
+    @loop_count = 0
   end
 
   def run
@@ -322,6 +324,14 @@ class Emitter
     when 'eval'
       raise Malformed, 'eval form' unless x.size == 2
       ["#{ind}(void)(#{rvalue(fn, x[1])});"]
+    when 'loop'
+      loop_stmt(fn, x, ind)
+    when 'break'
+      raise Malformed, 'break outside a loop' if @loop_conts.empty?
+      ["#{ind}break;"]
+    when 'continue'
+      raise Malformed, 'continue outside a loop' if @loop_conts.empty?
+      ["#{ind}goto #{@loop_conts.last};"]
     when 'if'
       branches(fn, x, ind)
     when 'block'
@@ -343,6 +353,33 @@ class Emitter
     else
       raise Refuse, "statement form #{x.first}"
     end
+  end
+
+  # (loop (body S...) (step S...)): repeat { body; cont: step }. break leaves the C loop, continue jumps to cont.
+  def loop_stmt(fn, x, ind)
+    raise Malformed, 'loop form' unless x.size == 3
+    body = x[1]
+    step = x[2]
+    raise Malformed, 'loop body' unless body.is_a?(Array) && body.first == 'body'
+    raise Malformed, 'loop step' unless step.is_a?(Array) && step.first == 'step'
+    @loop_count += 1
+    cont = "cont#{@loop_count}"
+    @loop_conts.push(cont)
+    lines = ["#{ind}for (;;) {"]
+    body[1..].each { |s| lines.concat(stmt(fn, s, ind + '  ')) }
+    lines << "#{ind}  #{cont}: ;" if continues_to_here?(body)
+    step[1..].each { |s| lines.concat(stmt(fn, s, ind + '  ')) }
+    lines << "#{ind}}"
+    @loop_conts.pop
+    lines
+  end
+
+  # Does a continue in this body target the loop being emitted? A continue in a nested loop does not.
+  def continues_to_here?(x)
+    return false unless x.is_a?(Array)
+    return true if x.first == 'continue'
+    return false if x.first == 'loop'
+    x.any? { |y| continues_to_here?(y) }
   end
 
   def branches(fn, x, ind)
@@ -448,8 +485,8 @@ class Emitter
     if x.is_a?(Array) && x.first == 'const' && x.size == 3
       t = Ty.of(x[1])
       v = x[2]
-      raise Refuse, "constant #{v.inspect[0, 30]} (integers only)" unless v.is_a?(String) && v.match?(/\A-?\d+\z/)
-      i = v.to_i
+      raise Refuse, "constant #{v.inspect[0, 30]} (integers only)" unless v.is_a?(String) && v.match?(/\A-?(0x[0-9a-fA-F]+|\d+)\z/)
+      i = Integer(v, 10, exception: false) || Integer(v, 16, exception: false) || Integer(v, exception: false)
       lit = i > 2**63 - 1 ? "#{i}ULL" : "#{i}LL"
       return "((#{t[:c]})(#{lit}))"
     end

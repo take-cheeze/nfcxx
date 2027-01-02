@@ -26,7 +26,7 @@ SYS_BPF = 321  # x86-64
 BPF_PROG_LOAD = 5
 BPF_PROG_TEST_RUN = 10
 BPF_PROG_TYPE_SOCKET_FILTER = 1
-LOG_SIZE = 1 << 16
+LOG_SIZE = 1 << 24  # the verifier returns ENOSPC when its log overflows, even for an accepted program
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long

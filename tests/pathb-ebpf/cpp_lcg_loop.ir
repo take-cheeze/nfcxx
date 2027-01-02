@@ -1,0 +1,48 @@
+; EXPECT: 73
+; Front end: tests/pathb-ebpf/cpp_lcg_loop.cpp (g++ -O0 gives 73). Its loop is kept in the BPF code.
+(ir-module "lcg.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "_Z3lcgji"
+  (ret unsigned_int)
+  (params (param %0 "x" unsigned_int) (param %1 "n" int))
+  (slot "x" unsigned_int 4 4)
+  (slot "n" int 4 4)
+  (slot "i" int 4 4)
+  (store unsigned_int $"x" %0)
+  (store int $"n" %1)
+  (block
+    (store int $"i" (const int 0))
+    (loop
+      (body
+        (let %2 int (load int $"i"))
+        (let %3 int (load int $"n"))
+        (let %4 bool (lt.s int %2 %3))
+        (if %4 (then) (else (break)))
+        (block
+          (let %5 unsigned_int (load unsigned_int $"x"))
+          (let %6 unsigned_int (wmul unsigned_int %5 (const unsigned_int 1664525)))
+          (let %7 unsigned_int (wadd unsigned_int %6 (const unsigned_int 1013904223)))
+          (store unsigned_int $"x" %7)
+          (let %8 unsigned_int (load unsigned_int $"x"))
+          (let %9 unsigned_int (and unsigned_int %8 (const unsigned_int 0x100)))
+          (let %10 bool (ne unsigned_int %9 (const unsigned_int 0)))
+          (if %10
+            (then
+              (block
+                (let %11 unsigned_int (load unsigned_int $"x"))
+                (let %12 unsigned_int (xor unsigned_int %11 (const unsigned_int 0x5a5a5a5a)))
+                (store unsigned_int $"x" %12))))))
+      (step
+        (let %13 int (load int $"i"))
+        (let %14 int (wadd int %13 (const int 1)))
+        (store int $"i" %14))))
+  (let %15 unsigned_int (load unsigned_int $"x"))
+  (return %15))
+
+(function "main"
+  (ret int)
+  (params)
+  (let %0 unsigned_int (call unsigned_int &"_Z3lcgji" (const unsigned_int 1) (const int 200)))
+  (let %1 unsigned_int (and unsigned_int %0 (const unsigned_int 0xff)))
+  (let %2 int (iconv int %1))
+  (return %2))
