@@ -261,7 +261,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
       if (op == B_MUL && b.is_int()) return seq_repeat(I, a, b.i, out);
       if (op == B_MOD) {
         std::string r;
-        if (!percent_format(I, as_str(a)->s, b, r)) return 1;
+        if (!percent_format(I, as_str(a), b, r)) return 1;
         out = vobj(I->new_str(r));
         return 0;
       }

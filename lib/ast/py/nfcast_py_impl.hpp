@@ -71,6 +71,7 @@ struct Dict;
 struct Code;
 struct Frame;
 struct Gen;
+struct FmtPart;
 struct Func;
 
 struct Str : Obj {
@@ -421,6 +422,7 @@ struct StateImpl {
   // collection are the prefix above young_limit (the head at that collection). A minor collection traces
   // the roots as usual but sweeps only that prefix and never finalizes generators; a major collection
   // sweeps everything and resets the watermark. young_count counts the prefix (survivors after a minor).
+  std::unordered_map<Str*, std::vector<FmtPart>> fmt_cache;  // parsed %-format strings, keyed by identity
   Obj* young_limit = nullptr;
   std::size_t young_count = 0;
   bool minor_wanted = false;
@@ -596,7 +598,22 @@ struct StateImpl {
 // number and string helpers (nfcast_py_obj.cpp)
 std::string float_repr(double d);
 bool format_spec(StateImpl* I, Value v, std::string_view spec, std::string& out);
+// One parsed piece of a %-format string (nfcast_py_obj.cpp): a literal run, or a conversion. Parsing is
+// cached per Str* in StateImpl::fmt_cache; rendering is runtime-dependent (argument count, mapping).
+struct FmtPart {
+  bool literal = false;
+  std::string text;  // literal run
+  bool mapping = false;
+  std::string key;
+  std::string flags;
+  int width = -1, prec = -1;
+  bool star_width = false, star_prec = false;
+  char conv = 0;
+  int index = 0;  // position of the conversion character in the format string
+};
 bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string& out);
+bool percent_format(StateImpl* I, Str* fmt_str, Value args, std::string& out);  // cached parse
+
 bool str_to_int(std::string_view s, int base, std::int64_t& out);
 bool str_to_float(std::string_view s, double& out);
 std::uint32_t hash_bytes(std::string_view s);

@@ -1,0 +1,1 @@
+nfcast-py: % formatting parsed once and cached per format string (StateImpl::fmt_cache), rendered per call; %a ASCII-escapes non-ASCII. CI: PRIu32 in big_repr and a K_BIG case in the GC trace switch (32-bit -Werror).

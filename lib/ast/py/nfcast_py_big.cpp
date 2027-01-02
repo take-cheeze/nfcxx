@@ -270,7 +270,7 @@ std::string big_repr(Value v) {
   out += std::to_string(chunks.back());
   char buf[16];
   for (std::size_t i = chunks.size() - 1; i-- > 0;) {
-    std::snprintf(buf, sizeof buf, "%09u", chunks[i]);
+    std::snprintf(buf, sizeof buf, "%09" PRIu32, chunks[i]);
     out += buf;
   }
   return out;

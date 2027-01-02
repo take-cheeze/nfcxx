@@ -195,7 +195,7 @@ eligible for anything longer than a single call.
 - [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
 - [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`. `CALL` now has profiled fast paths for plain Native/Host callees and for Native behind a `K_BOUND` (no vector building); `__init__` enters an eligible Func directly. Still generic: type constructors beyond that, `yield from` (already resumes generators directly), and method inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
-- [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string `%`, mixed types, `STORE_GLOBAL`
+- [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: mixed types, `STORE_GLOBAL`
 - [x] Bigints behind the int overflow paths (K_BIG: sign + base-2^32 limbs; arithmetic, shifts,
       bitwise, floor div/mod, pow, comparisons, hash, repr, big literals and int() past int64; results
       that fit shrink back to tagged ints; serialized in bytecode images)
