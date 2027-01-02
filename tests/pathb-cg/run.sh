@@ -378,7 +378,7 @@ int main(void) {
 }
 EOF
 if "$cg" -o "$work/reduce.s" "$work/reduce.il" && cc -o "$work/reduce" "$work/reduce.c" "$work/reduce.s" && "$work/reduce" &&
-   [ "$(awk '/^\.Lxbb/ { l = 1 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
+   [ "$(awk '/^\.Lxbb/ { l = 1 } /^\.text/ || /^\.globl/ { l = 0 } l && /imul|shlq|leaq.*, [248]\)/ { n++ } /^\tj[a-z]+ \.Lxbb/ { l = 0 } END { print n + 0 }' "$work/reduce.s")" = 0 ]; then echo "ok counts for products in loops"
 else echo "FAIL counts for products in loops"; fail=1; fi
 
 # jump threading (jumpthread, opt.cpp): redirects unconditional predecessors through pure Jnz blocks

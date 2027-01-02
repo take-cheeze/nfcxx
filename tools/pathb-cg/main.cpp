@@ -86,6 +86,7 @@ void usage(FILE *f) {
         "  -z           optimize for code size\n"
         "  --unroll=N   the scalar pointer-end unroll, a power of two 2..16 (default: 4)\n"
         "  --no-unroll  no scalar unroll\n"
+        "  --no-schedule  no instruction scheduling\n"
         "  -f           each function in a section of its own (ELF)\n"
         "  -B           no endbr64 at the start of a function\n"
         "  -j N         worker threads for large inputs (default: auto, up to 8)\n"
@@ -303,6 +304,7 @@ int main(int argc, char **argv) {
         return fprintf(stderr, "pathb-cg: --unroll needs a power of two 2..16\n"), 1;
       m.opt.unroll = (int)n;
     } else if (a == "--no-unroll") m.opt.unroll = 0;
+    else if (a == "--no-schedule") m.opt.schedule = false;
     else if (a == "-h") return usage(stdout), 0;
     else if (a == "-U") m.opt.unwind = false;
     else if (a == "-p") m.opt.pic = true;

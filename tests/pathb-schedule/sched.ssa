@@ -1,0 +1,9 @@
+export function l $f(l %n, l %d, l %p) {
+@start
+	%b =l mul %n, %n
+	%a =l div %b, %d
+	%c =l loadl %p
+	%e =l mul %c, 2
+	%r =l add %a, %e
+	ret %r
+}

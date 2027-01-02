@@ -108,11 +108,17 @@ vectorizer at all. Many loops stay scalar (calls, second exits, alias uncertaint
 mul/shift, conditional stores under SSE2). FMA contraction (scalar and vector) is done (see
 "Done: FMA contraction" below).
 
-### 7. No instruction scheduling
+### 7. Instruction scheduling (basic, in pathb-cg)
 
-No target/latency-aware scheduling or macro-op fusion; `-fschedule-*` is silently accepted as a
-no-op (`scripts/pathb-options.rb:OK`). The e-graph cost model ignores latency and register
-pressure (`docs/notes/pathb-egraph.md:308-317`).
+`opt.cpp`'s `schedule` runs as the last pass of `optimize()`: a per-block list scheduler over
+pure scalar instructions (cls <= D), respecting data dependences (including `Fma`'s `aux`
+addend) and keeping loads, stores and calls in order, prioritized by critical-path height
+with rough latencies and a per-architecture issue width (4 on x86-64/arm64, 2 elsewhere).
+Independent work floats above long-latency instructions (a load above an `idivq`). It is on
+by default (`--no-schedule` in `tools/pathb-cg`, `-fno-schedule-insns` via `scripts/pathb-cc.rb`)
+and covered by `tests/pathb-schedule/run.sh`. Still missing: macro-op fusion, scheduling
+across basic blocks, and vector-instruction scheduling (vector ops keep their order). The
+e-graph cost model still ignores latency and register pressure (`docs/notes/pathb-egraph.md:308-317`).
 
 ### 8. Smaller items
 
@@ -128,4 +134,4 @@ e-graph (`multiply_to_shift` via the wrapping `wshl` op); the note at
 On the gcc backend, `-O3` now reaches GCC/Clang as given (with `-fwrapv -fno-strict-aliasing`,
 which the generated C needs). On Path B, expect roughly a QBE-like `-O2` with a good but limited
 vectorizer: the missing `-O3`-class items are general unrolling, PRE, IPA specialization, PGO,
-arm64 vectorization, and instruction scheduling.
+and arm64 vectorization.

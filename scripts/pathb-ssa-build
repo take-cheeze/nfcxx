@@ -1350,6 +1350,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--vec-report=missed" then $qbe_flags << "-R"; $vec_report = /: loop not vectorized/
   when "--vec-report=all" then $qbe_flags << "-R"; $vec_report = /: loop /
   when "--fma" then $qbe_flags << "--fma"
+  when "--no-schedule" then $qbe_flags << "--no-schedule"
   when /\A--unroll=(\d+)\z/ then $qbe_flags << "--unroll=#{$1}"
   when "--no-unroll" then $qbe_flags << "--no-unroll"
   when "--optsize" then $qbe_flags << "-z"
