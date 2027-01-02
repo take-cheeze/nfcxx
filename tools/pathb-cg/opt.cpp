@@ -2,6 +2,7 @@
 // twice, multiplications and divisions by constants, and small branches as conditional moves. (scripts/pathb-egraph.rb has done most of what
 // can be done on the program's own operations; what is here is mainly what the emitter's IL adds: address arithmetic, extensions, copies.)
 #include <algorithm>
+#include <map>
 #include <unordered_map>
 
 #include "ir.h"
@@ -5357,6 +5358,113 @@ static bool sink_pure(Fn &f) {
   return any;
 }
 
+// Partial redundancy elimination: a pure scalar computation made in every predecessor of a join, whose operands all
+// dominate the join and whose results are used only in the join or blocks it dominates, is made once at the top of
+// the join instead. GVN already removes a computation repeated along one path; this removes the one repeated along
+// the paths to a join, where neither predecessor dominates the other.
+static bool pre(Fn &f) {
+  auto dom = [&](int32_t a, int32_t b) { return f.blk[a].dpre <= f.blk[b].dpre && f.blk[b].dpre < f.blk[a].dpost; };
+  auto domref = [&](Ref r, int32_t b) { return r <= 0 || (f.tmp[r].blk >= 0 && dom(f.tmp[r].blk, b)); };
+  auto movable = [](const Ins &i) {
+    if (i.to <= 0 || i.cls > D) return false;
+    switch (i.op) {
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel:
+      case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1:
+      case Maskload: case Maskstore: case Alloc: case Tlv: case Vec: return false;
+      default: return true;
+    }
+  };
+  auto key = [](const Ins &i) {
+    return std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, Ref, Ref, Ref>{
+      i.op, i.cls, i.cc, i.acls, i.size, i.sign, i.a, i.b, i.op == Select ? (Ref)i.aux : 0};
+  };
+  bool any = false;
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    if (b.eh >= 0 || b.pad >= 0 || b.pred.size() < 2) continue;
+    // One expression at a time, re-scanning after each insertion: the uses being replaced change the picture.
+    for (;;) {
+      std::map<std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, Ref, Ref, Ref>,
+               std::vector<std::pair<int32_t, size_t>>> seen;
+      for (int32_t p : b.pred) {
+        if (p == bi) continue;
+        std::map<std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, Ref, Ref, Ref>, size_t> last;
+        for (size_t k = 0; k < f.blk[p].ins.size(); k++)
+          if (movable(f.blk[p].ins[k])) last[key(f.blk[p].ins[k])] = k;
+        for (auto &[k, at] : last) seen[k].push_back({p, at});
+      }
+      bool done = false;
+      for (auto &[k, defs] : seen) {
+        if (defs.size() != b.pred.size() || !std::all_of(defs.begin(), defs.end(), [&](auto &d) { return d.first != bi; })) continue;
+        const Ins &proto = f.blk[defs[0].first].ins[defs[0].second];
+        if (!domref(proto.a, bi) || !domref(proto.b, bi) ||
+            (proto.op == Select && !domref((Ref)proto.aux, bi))) continue;
+        // A use may be replaced only in the join or a block it dominates. A phi in the join whose every
+        // arg is one of the defs is the expression itself: drop the phi and use the inserted value instead
+        // (a phi is evaluated on entry, before the inserted instruction, so its args may not be replaced).
+        // Any other phi arg, and any other use outside the join's dominance, bails.
+        std::vector<Ref> deftos;
+        for (auto &[p, at] : defs) deftos.push_back(f.blk[p].ins[at].to);
+        auto isdef = [&](Ref r) { return std::any_of(deftos.begin(), deftos.end(), [&](Ref d) { return d == r; }); };
+        std::vector<size_t> drop;
+        for (size_t k = 0; k < b.phi.size(); k++)
+          if (!b.phi[k].arg.empty() && std::all_of(b.phi[k].arg.begin(), b.phi[k].arg.end(), isdef)) drop.push_back(k);
+        auto isdrop = [&](Ref r) { return std::any_of(drop.begin(), drop.end(), [&](size_t k) { return b.phi[k].to == r; }); };
+        bool ok = true;
+        for (int32_t u : f.order) {
+          Blk &ub = f.blk[u];
+          for (size_t k = 0; k < ub.phi.size(); k++)
+            for (Ref a : ub.phi[k].arg)
+              if (isdrop(a) || (isdef(a) && !(u == bi && std::any_of(drop.begin(), drop.end(), [&](size_t d) { return d == k; })))) ok = false;
+          for (const Ins &i : ub.ins) {
+            if ((isdef(i.a) || isdef(i.b) || (i.op == Select && isdef((Ref)i.aux)) || isdrop(i.a) || isdrop(i.b) ||
+                (i.op == Call && (isdef(f.calls[i.aux].env) || isdrop(f.calls[i.aux].env) ||
+                                 std::any_of(f.calls[i.aux].args.begin(), f.calls[i.aux].args.end(), [&](Arg &a) { return isdef(a.r) || isdrop(a.r); })))) &&
+                u != bi && !dom(bi, u)) ok = false;
+          }
+          if ((isdef(ub.jarg) || isdrop(ub.jarg)) && u != bi && !dom(bi, u)) ok = false;
+        }
+        if (!ok) continue;
+        Ins ins = proto;
+        ins.to = f.newtmp(ins.cls);
+        b.ins.insert(b.ins.begin(), ins);
+        auto suball = [&](Ref old) {
+          for (int32_t u : f.order) {
+            Blk &ub = f.blk[u];
+            if (u != bi && !dom(bi, u)) continue;
+            auto s = [&](Ref &x) { if (x == old) x = ins.to; };
+            for (Ins &i : ub.ins) {
+              s(i.a); s(i.b);
+              if (i.op == Select) s((Ref &)(i.aux));
+              if (i.op == Call) {
+                CallInfo &c = f.calls[i.aux];
+                s(c.env);
+                for (Arg &a : c.args) s(a.r);
+              }
+            }
+            s(ub.jarg);
+          }
+        };
+        std::vector<Ref> droptos;
+        for (size_t k : drop) droptos.push_back(b.phi[k].to);
+        for (Ref old : droptos) suball(old);
+        for (size_t j = drop.size(); j-- > 0;) b.phi.erase(b.phi.begin() + drop[j]);
+        for (auto &[p, at] : defs) {
+          const Ref old = f.blk[p].ins[at].to;
+          f.blk[p].ins[at].op = Nop;
+          f.blk[p].ins[at].to = 0;
+          suball(old);
+        }
+        place(f);
+        any = done = true;
+        break;
+      }
+      if (!done) break;
+    }
+  }
+  return any;
+}
+
 // a * b + c into one fused instruction, rounded once: `vfmadd213sd` (Fma, aux the addend). Only where the target has
 // FMA and the compile asked for contraction (-ffp-contract=fast, -mfma): a separate mul and add round twice, and the
 // contraction changes the result. Run after vectorization, so a loop that vectorized keeps its vectors; the mul's
@@ -5486,6 +5594,7 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
+  if (f.order.size() > 1 && pre(f)) place(f);
   if (f.order.size() > 1) sink_pure(f);
   // (a merged block may be one that a jump can go around: `a || (b && c)` is two phis, one behind the other)
   for (int round = 0; round < 5; round++) {

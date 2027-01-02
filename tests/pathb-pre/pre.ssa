@@ -1,0 +1,33 @@
+export function l $joiner(l %a, l %b, l %p, l %q, w %c) {
+@start
+	%t =w csltw %c, 0
+	jnz %t, @left, @right
+@left
+	%v =l mul %a, %b
+	storew %c, %p
+	jmp @join
+@right
+	%u =l mul %a, %b
+	storew %c, %q
+	jmp @join
+@join
+	%r =l phi @left %v, @right %u
+	ret %r
+}
+export function l $armuse(l %a, l %b, l %p, l %q, w %c) {
+@start
+	%t =w csltw %c, 0
+	jnz %t, @left, @right
+@left
+	%v =l mul %a, %b
+	storew %c, %p
+	%w =l add %v, 1
+	ret %w
+@right
+	%u =l mul %a, %b
+	storew %c, %q
+	jmp @join
+@join
+	%s =l add %u, 1
+	ret %s
+}

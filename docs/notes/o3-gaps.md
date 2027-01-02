@@ -78,12 +78,14 @@ runtime trip-count peeling, software pipelining, loop distribution/interchange/t
 prefetching beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot
 loops by default.
 
-### 3. No PRE (pure-computation insertion at joins)
+### 3. PRE (done: pure-computation insertion at joins)
 
-`opt.cpp`'s GVN is dominance-aware across blocks and forwards loads from dominating stores,
-including diamond joins via materialized phis. What is missing is partial redundancy elimination:
-inserting a redundant pure computation at a join so both arms can use it. The e-graph pass still
-resets memory state per block (`docs/notes/pathb-egraph-ssa-status.md:18`). `docs/notes/pathb-rejected-optimizations.md`
+`opt.cpp`'s `pre()` inserts a pure scalar computation made in every predecessor of a join, whose
+operands dominate the join and whose results are used only in the join or blocks it dominates,
+once at the top of the join; a join phi whose every arg is one of the predecessor copies is dropped
+for the inserted value. GVN is dominance-aware across blocks and forwards loads from dominating
+stores, including diamond joins via materialized phis. The e-graph pass still resets memory state
+per block (`docs/notes/pathb-egraph-ssa-status.md:18`). `docs/notes/pathb-rejected-optimizations.md`
 measured straight-line dead-store elimination at 0.1% and rejected it; the path-sensitive version is still open.
 
 ### 4. IPA is partial LTO only
@@ -133,5 +135,5 @@ e-graph (`multiply_to_shift` via the wrapping `wshl` op); the note at
 
 On the gcc backend, `-O3` now reaches GCC/Clang as given (with `-fwrapv -fno-strict-aliasing`,
 which the generated C needs). On Path B, expect roughly a QBE-like `-O2` with a good but limited
-vectorizer: the missing `-O3`-class items are general unrolling, PRE, IPA specialization, PGO,
+vectorizer: the missing `-O3`-class items are general unrolling, IPA specialization, PGO,
 and arm64 vectorization.
