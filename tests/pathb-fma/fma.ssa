@@ -1,0 +1,33 @@
+export function d $dot(d %a, d %b, d %c) {
+@start
+	%p =d mul %a, %b
+	%r =d add %p, %c
+	ret %r
+}
+export function s $dotf(s %a, s %b, s %c) {
+@start
+	%p =s mul %a, %b
+	%r =s add %p, %c
+	ret %r
+}
+export function d $acc(d %a, d %b, d %c, w %n) {
+@start
+	jmp @test
+@test
+	%i =w phi @start 0, @body %i1
+	%s =d phi @start %c, @body %s1
+	%cc =w csltw %i, %n
+	jnz %cc, @body, @end
+@body
+	%t0 =d mul %a, %b
+	%t1 =d mul %a, %c
+	%t2 =d mul %b, %c
+	%t3 =d mul %s, %a
+	%t4 =d add %t0, %t1
+	%t5 =d add %t2, %t3
+	%s1 =d add %t4, %t5
+	%i1 =w add %i, 1
+	jmp @test
+@end
+	ret %s
+}

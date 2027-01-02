@@ -33,7 +33,7 @@ module NfcxxBody
   SCALARS = %w[std out outset emit_c emit_hip backend backend_explicit path_b ir_opt ir_opt_set eh_unwind_on eh_shim_on
                cache_dir cache_log_file keep_intermediates time_log instantiate promote_slots unroll struct_slots pathb_c
                ld_name obfuscate dialect dialect_asked gnu gnu_user freestanding cosmo target trace moddir asan safeptr optlvl
-               sanitize shared pic rdynamic compile_only pthread preprocess xlang stdin_src depmode dfile dtarget depphony
+               sanitize shared pic rdynamic compile_only asm pthread preprocess xlang stdin_src depmode dfile dtarget depphony
                ncpp nobj system_paths vec_assoc vec_pb].freeze
   ARRAYS = %w[files cflags cfiles cu_inputs cpp2_inputs srcs ppflags pie_opts preinc sysdirs isa diag_opts asanopts].freeze
 
@@ -1014,7 +1014,7 @@ module NfcxxBody
     a("files").each do |f|
       next if f.start_with?("-I", "-D", "-U", "-") || f.end_with?(".o", ".a") || f.match?(/\.so(?:\.[0-9]+)*\z/)
       b = File.basename(f)
-      dst = b.sub(/\.[^.]*\z/, ".o")
+      dst = b.sub(/\.[^.]*\z/, flag?("asm") ? ".s" : ".o")
       dst = v("out") if v("outset") == "1"
       next if patched(f, dst)
       prc = pathb_cc(pathb_unit_args + [f, "-o", dst])
@@ -1046,7 +1046,9 @@ module NfcxxBody
   end
 
   def pathb_unit_args
-    pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts")]
+    args = pb_flags + ["-std=#{v("std").delete_prefix("--")}", *a("cflags"), *pb_pre, *a("cuda_opts"), *a("modopts")]
+    args << "--asm" if flag?("asm")
+    args
   end
 
   def pathb_preprocess

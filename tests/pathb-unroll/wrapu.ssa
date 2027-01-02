@@ -1,0 +1,19 @@
+export function $u(l %p, w %f, w %n) {
+@start
+	jmp @head
+@head
+	%i =w phi @start %f, @latch %i2
+	%c =w cultw %i, %n
+	jnz %c, @body, @end
+@body
+	%ax =l extuw %i
+	%ao =l mul %ax, 4
+	%a =l add %p, %ao
+	storew %i, %a
+	jmp @latch
+@latch
+	%i2 =w add %i, 1
+	jmp @head
+@end
+	ret
+}

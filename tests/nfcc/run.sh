@@ -381,13 +381,16 @@ if ! pb -c "$tmp/vec.c" -o "$tmp/x.o" >/dev/null 2>&1; then
   NFCXX_PATHB_FALLBACK=gcc pb -c "$tmp/vec.c" -o "$tmp/fb.o" >/dev/null 2>&1 && tail -1 "$tmp/log" | grep -q '^gcc .*Path B refused' &&
     ok "NFCXX_PATHB_FALLBACK=gcc: gcc builds it, the log says why" || bad "NFCXX_PATHB_FALLBACK=gcc" "$(tail -1 "$tmp/log")"
 else bad "vec.c is refused by Path B (the fallback test's input)" "it builds now: use another unit"; fi
-# -ffp-contract is honoured by Path B itself (it fuses no product and sum), not handed to gcc
+# -ffp-contract is honoured by Path B itself, not handed to gcc: only fast fuses a product and a sum
 printf 'double f(double a, double b, double c) { return a * b + c; }\n' > "$tmp/fc.c"
-for c in off on fast; do
+for c in off on; do
   : > "$tmp/log"
   if pb -c -O3 -march=haswell -ffp-contract=$c "$tmp/fc.c" -o "$tmp/fc.o" >/dev/null 2>&1 && tail -1 "$tmp/log" | grep -q '^pathb ' &&
      ! objdump -d "$tmp/fc.o" | grep -q vfmadd; then ok "-ffp-contract=$c"; else bad "-ffp-contract=$c" "$(tail -1 "$tmp/log")"; fi
 done
+: > "$tmp/log"
+if pb -c -O3 -march=haswell -ffp-contract=fast "$tmp/fc.c" -o "$tmp/fc.o" >/dev/null 2>&1 && tail -1 "$tmp/log" | grep -q '^pathb ' &&
+   objdump -d "$tmp/fc.o" | grep -q vfmadd213sd; then ok "-ffp-contract=fast"; else bad "-ffp-contract=fast" "$(tail -1 "$tmp/log")"; fi
 # the instrumentation options stay refused: gcc would instrument, QBE's output would not
 refuses "-fsanitize=address refused" "fsanitize" pb -c -fsanitize=address "$tmp/a.c" -o "$tmp/x.o"
 refuses "C++ refused" "C++" pb -c -x c++ "$tmp/a.c" -o "$tmp/x.o"

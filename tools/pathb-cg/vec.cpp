@@ -1199,6 +1199,23 @@ struct Vectorizer {
   // -Yw: can a loop of integers whose largest values have 1, 2 or 4 bytes be built with vectors of 64 bytes? Not one with floats or values
   // of 8 bytes, a sum or the like, a gather, a mask load or store, elements that are not next to each other in order, or a counter that is a
   // lane's operand. (Floats measured no faster in 64 bytes, and one filter slower.)
+  // 64-byte vectors of doubles: unit-stride loads and stores of 8 bytes only, no reductions or
+  // conditional accesses (those stay at 32 bytes, where doubled() and the masked paths handle them).
+  bool zmm_doubles() const {
+    if (!opt.zmm || !red.empty()) return false;
+    for (const Item &t : items) {
+      const Ins &i = t.i;
+      if (t.skip || (i.to > 0 && info[i.to].k == Lin)) continue;
+      if (t.gather) return false;
+      if (t.acc >= 0) {
+        const Acc &a = acc[(size_t)t.acc];
+        // doubles only: an int64 loop (most == 8 too) keeps 32 bytes, as before
+        if (a.size != 8 || a.coef != 8 || a.g > 0 || i.cls != D) return false;
+      }
+      if (i.to > 0 && info[i.to].k == Lane && i.cls == L) return false;   // 64-bit integer arithmetic
+    }
+    return true;
+  }
   bool straight() const {
     if (!opt.zmmbw || !red.empty()) return false;
     for (const Item &t : items) {
@@ -1251,6 +1268,7 @@ struct Vectorizer {
     vf = vs / most;
     if (size == 64) {
       if (most == 8 && doubled()) vf *= 2;
+      else if (most == 8 && zmm_doubles()) vs = 64, vf = 8;
       else if (most <= 4 && straight()) vs = 64, vf = 64 / most;
       else return false;
     }

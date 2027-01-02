@@ -612,7 +612,12 @@ struct Opt {
       case Ext: {
         uint64_t x = bits(i.a), m = (1ull << (8 * i.size)) - 1;
         if (i.size == 4 && i.cls == W) return width(i, i.a);
-        if (i.sign ? (x & ~(m >> 1)) == 0 : (x & ~m) == 0) return i.a;
+        // A W value is sign-extended in its register, and bits() caps such a source at
+        // 0xffffffff, so the no-high-bits test below would fold a zero-extension that is
+        // not a no-op: only fold it when the sign bit is known clear (then the two
+        // extensions agree) or the source is not a W value.
+        if (i.sign ? (x & ~(m >> 1)) == 0
+                   : (x & ~m) == 0 && (i.a < 0 || f.tmp[i.a].cls != W || !(x & (1ull << (8 * i.size - 1))))) return i.a;
         // the extension of a load that nothing else reads is the load's own
         return 0;
       }
@@ -3571,12 +3576,16 @@ static bool unroll(Fn &f, const Options &opt) {
       const Ins &i = f.blk[h].ins[j];
       if (i.op == Nop) continue;
       hnonnop++;
-      if (i.op == Cmp && i.to == f.blk[h].jarg && i.acls == L && (i.cc == CcNE || i.cc == CcE)) hcmp_idx = (int)j;
+      if (i.op == Cmp && i.to == f.blk[h].jarg && (i.acls == L || i.acls == W) &&
+          (i.cc == CcNE || i.cc == CcE || i.cc == CcL || i.cc == CcGE || i.cc == CcB || i.cc == CcAE)) hcmp_idx = (int)j;
     }
     if (hnonnop != 1 || hcmp_idx < 0) continue;
     const Ins &hc = f.blk[h].ins[(size_t)hcmp_idx];
+    // CcNE / CcL / CcB: the body is on the true edge; CcE / CcGE / CcAE: on the false edge.
+    // A CcL / CcGE / CcB / CcAE test is a counter loop (init < bound by sc); CcNE / CcE a pointer-end one.
+    const bool is_counter = hc.cc == CcL || hc.cc == CcGE || hc.cc == CcB || hc.cc == CcAE;
     int32_t first_body = -1, exit_blk = -1;
-    if (hc.cc == CcNE) { first_body = f.blk[h].s1; exit_blk = f.blk[h].s2; }
+    if (hc.cc == CcNE || hc.cc == CcL || hc.cc == CcB) { first_body = f.blk[h].s1; exit_blk = f.blk[h].s2; }
     else { first_body = f.blk[h].s2; exit_blk = f.blk[h].s1; }
     if (first_body < 0 || first_body == h || exit_blk == first_body || exit_blk == h) continue;
 
@@ -3594,15 +3603,21 @@ static bool unroll(Fn &f, const Options &opt) {
     if (chain.empty() || chain.back() != latch) continue;
     auto in_chain = [&](int32_t b) { return std::find(chain.begin(), chain.end(), b) != chain.end(); };
 
-    // Identify the induction pointer phi `pv` and loop-invariant `end`.
+    // Identify the induction phi `pv` and loop-invariant `end`.
     int p_phi = -1;
     Ref end = 0;
     for (size_t pi = 0; pi < f.blk[h].phi.size(); pi++) {
       Ref t = f.blk[h].phi[pi].to;
-      if (t == hc.a && f.blk[h].phi[pi].cls == L) { p_phi = (int)pi; end = hc.b; break; }
-      if (t == hc.b && f.blk[h].phi[pi].cls == L) { p_phi = (int)pi; end = hc.a; break; }
+      if (t == hc.a && f.blk[h].phi[pi].cls == hc.acls) { p_phi = (int)pi; end = hc.b; break; }
+      if (t == hc.b && f.blk[h].phi[pi].cls == hc.acls) { p_phi = (int)pi; end = hc.a; break; }
     }
-    if (p_phi < 0 || end <= 0 || f.tmp[end].blk != pre || f.tmp[end].ins < 0) continue;
+    if (p_phi < 0 || end <= 0) continue;
+    // A pointer-end loop needs `end` built in pre (see below); a counter's bound may be any value
+    // defined before pre (an argument, a constant, or an earlier block) -- the guard arithmetic
+    // below only reads it in pre.
+    auto before_pre = [&](Ref r) { return r <= 0 || f.isnum(r) || f.tmp[r].blk < 0 || f.tmp[r].blk == pre || dom(f.tmp[r].blk, pre); };
+    if (!is_counter && (f.tmp[end].blk != pre || f.tmp[end].ins < 0)) continue;
+    if (is_counter && !before_pre(end)) continue;
 
     // Check p_next = Add(L, pv, sc) in chain with positive power-of-2 sc <= 64.
     const Phi &pp = f.blk[h].phi[(size_t)p_phi];
@@ -3610,18 +3625,24 @@ static bool unroll(Fn &f, const Options &opt) {
     Ref p_init = pp.arg[(size_t)pre_i], p_next = pp.arg[(size_t)lat_i];
     if (p_next <= 0 || !in_chain(f.tmp[p_next].blk) || f.tmp[p_next].ins < 0) continue;
     const Ins &pinc = f.blk[f.tmp[p_next].blk].ins[(size_t)f.tmp[p_next].ins];
-    if (pinc.op != Add || pinc.cls != L) continue;
+    if (pinc.op != Add || pinc.cls != hc.acls) continue;
     int64_t sc = 0;
     if (pinc.a == pp.to && f.isnum(pinc.b)) sc = f.num(pinc.b);
     else if (pinc.b == pp.to && f.isnum(pinc.a)) sc = f.num(pinc.a);
     else continue;
-    if (sc <= 0 || sc > 64 || (sc & (sc - 1)) != 0) continue;
+    // A power of two only for the pointer mask below; a counter's guard divides instead (see below).
+    if (sc <= 0 || sc > 64 || (!is_counter && (sc & (sc - 1)) != 0)) continue;
 
+    // A counter loop needs only p_init defined before pre; the guard arithmetic below proves the
+    // unrolled range in 64 bits, so the bound's form does not matter.
+    Ref off = 0;
+    if (is_counter) {
+      if (!before_pre(p_init)) continue;
+    } else {
     // Verify `end` in preheader is `Add(p_init, off)` with non-negative multiple of `sc`
     // (guarantees non-wrapping pointer range and exact divisibility by `sc`, e.g. from ivsr).
     const Ins &eadd = f.blk[pre].ins[(size_t)f.tmp[end].ins];
     if (eadd.op != Add || eadd.cls != L) continue;
-    Ref off = 0;
     if (eadd.a == p_init) off = eadd.b;
     else if (eadd.b == p_init) off = eadd.a;
     else continue;
@@ -3644,6 +3665,7 @@ static bool unroll(Fn &f, const Options &opt) {
       }
     }
     if (!safe_off) continue;
+    }  // !is_counter
 
     // Check body size and safety (no calls, allocs, atomics, blits, or vector ops).
     int nbins = 0;
@@ -3678,16 +3700,36 @@ static bool unroll(Fn &f, const Options &opt) {
     // Preheader: compute aligned & uend; branch to UB if aligned != 0, else H.
     Ref aligned = f.newtmp(L), uend = f.newtmp(L), has_u = f.newtmp(W);
     {
-      Ins a0, a1, c0;
-      a0.op = And; a0.cls = L; a0.to = aligned; a0.a = off; a0.b = f.number(-(int64_t)(U * sc));
-      a1.op = Add; a1.cls = L; a1.to = uend; a1.a = p_init; a1.b = aligned;
-      c0.op = Cmp; c0.cls = W; c0.acls = L; c0.cc = CcNE; c0.to = has_u; c0.a = aligned; c0.b = f.number(0);
-      f.blk[pre].ins.push_back(a0);
-      f.blk[pre].ins.push_back(a1);
-      f.blk[pre].ins.push_back(c0);
-      f.tmp[aligned].blk = pre;
-      f.tmp[uend].blk = pre;
-      f.tmp[has_u].blk = pre;
+      auto emit = [&](Ins i) { f.blk[pre].ins.push_back(i); f.tmp[i.to].blk = pre; };
+      if (is_counter) {
+        // In 64 bits: d = end - init, aligned = d rounded down to a multiple of U*sc,
+        // uend = init + aligned. UB runs only when d >= U*sc (at least one whole copy),
+        // so uend never passes end and cur never wraps, whatever the bound's form.
+        const bool sgn = hc.cc == CcL || hc.cc == CcGE;
+        auto ext64 = [&](Ref r) -> Ref {
+          if (f.isnum(r)) return f.number(f.num(r));
+          if (f.tmp[r].cls == L) return r;
+          Ref e = f.newtmp(L);
+          Ins x; x.op = Ext; x.cls = L; x.size = 4; x.sign = sgn; x.to = e; x.a = r;
+          emit(x);
+          return e;
+        };
+        Ref init64 = ext64(p_init), end64 = ext64(end), d = f.newtmp(L);
+        Ins s0; s0.op = Sub; s0.cls = L; s0.to = d; s0.a = end64; s0.b = init64; emit(s0);
+        // aligned = d rounded down to a multiple of U*sc, by division (any sc, not only powers of
+        // two). d < U*sc (including negative) makes has_u false, so UB never runs on a bad uend.
+        Ref nfull = f.newtmp(L);
+        Ins dv; dv.op = Div; dv.cls = L; dv.to = nfull; dv.a = d; dv.b = f.number((int64_t)U * sc); emit(dv);
+        Ins a0; a0.op = Mul; a0.cls = L; a0.to = aligned; a0.a = nfull; a0.b = f.number((int64_t)U * sc); emit(a0);
+        Ins a1; a1.op = Add; a1.cls = L; a1.to = uend; a1.a = init64; a1.b = aligned; emit(a1);
+        Ins c0; c0.op = Cmp; c0.cls = W; c0.acls = L; c0.cc = CcGE; c0.to = has_u; c0.a = d; c0.b = f.number((int64_t)U * sc); emit(c0);
+      } else {
+        Ins a0, a1, c0;
+        a0.op = And; a0.cls = L; a0.to = aligned; a0.a = off; a0.b = f.number(-(int64_t)(U * sc));
+        a1.op = Add; a1.cls = L; a1.to = uend; a1.a = p_init; a1.b = aligned;
+        c0.op = Cmp; c0.cls = W; c0.acls = L; c0.cc = CcNE; c0.to = has_u; c0.a = aligned; c0.b = f.number(0);
+        emit(a0); emit(a1); emit(c0);
+      }
       f.blk[pre].jt = Jnz; f.blk[pre].jarg = has_u; f.blk[pre].s1 = ub; f.blk[pre].s2 = h;
     }
 
@@ -3733,9 +3775,18 @@ static bool unroll(Fn &f, const Options &opt) {
     for (size_t pi = 0; pi < nphi; pi++) f.blk[ub].phi[pi].arg[1] = cur[pi];
 
     // Bottom-tested branch at end of UB: if cur_p != uend -> UB, else H (remainder).
+    // uend is a 64-bit value; a W counter is extended to L (signedness of the header test) first.
+    Ref bottom_a = cur[(size_t)p_phi];
+    if (is_counter && hc.acls == W) {
+      Ref ex = f.newtmp(L);
+      Ins e; e.op = Ext; e.cls = L; e.size = 4; e.sign = hc.cc == CcL || hc.cc == CcGE; e.to = ex; e.a = bottom_a;
+      f.tmp[ex].blk = ub;
+      f.blk[ub].ins.push_back(e);
+      bottom_a = ex;
+    }
     Ref uc = f.newtmp(W);
     Ins cmp;
-    cmp.op = Cmp; cmp.cls = W; cmp.acls = L; cmp.cc = CcNE; cmp.to = uc; cmp.a = cur[(size_t)p_phi]; cmp.b = uend;
+    cmp.op = Cmp; cmp.cls = W; cmp.acls = L; cmp.cc = CcNE; cmp.to = uc; cmp.a = bottom_a; cmp.b = uend;
     f.blk[ub].ins.push_back(cmp);
     f.tmp[uc].blk = ub;
     f.blk[ub].jt = Jnz; f.blk[ub].jarg = uc; f.blk[ub].s1 = ub; f.blk[ub].s2 = h;
@@ -5181,6 +5232,66 @@ static bool sink_pure(Fn &f) {
   return any;
 }
 
+// a * b + c into one fused instruction, rounded once: `vfmadd213sd` (Fma, aux the addend). Only where the target has
+// FMA and the compile asked for contraction (-ffp-contract=fast, -mfma): a separate mul and add round twice, and the
+// contraction changes the result. Run after vectorization, so a loop that vectorized keeps its vectors; the mul's
+// other uses, if any, keep the mul. Only an add: a subtraction would need the addend negated first.
+static bool contract_fma(Fn &f, const Options &opt) {
+  if (!opt.fma || opt.arch != X64 || opt.ia32 || opt.words()) return false;
+  auto def = [&](Ref r) -> const Ins * {
+    if (r <= 0 || (size_t)r >= f.tmp.size() || f.tmp[r].blk < 0 || f.tmp[r].ins < 0) return nullptr;
+    return &f.blk[f.tmp[r].blk].ins[(size_t)f.tmp[r].ins];
+  };
+  bool any = false;
+  for (int32_t bi : f.order)
+    for (Ins &i : f.blk[bi].ins) {
+      if (i.op != Add || !isfp(i.cls)) continue;
+      const Ins *m = def(i.a);
+      Ref addend = i.b;
+      if (!m || m->op != Mul || m->cls != i.cls) {
+        m = def(i.b);
+        addend = i.a;
+      }
+      if (!m || m->op != Mul || m->cls != i.cls) continue;
+      i.op = Fma;
+      i.a = m->a;
+      i.b = m->b;
+      i.aux = addend;
+      any = true;
+    }
+  return any;
+}
+
+// The vector form of contract_fma: a VAdd of a VMul (float lanes only) into one VFma (vfmadd213ps/pd, rounded once),
+// in a wide block only, so the instruction is VEX. The same -ffp-contract=fast gate as the scalar one.
+static bool contract_vec_fma(Fn &f, const Options &opt) {
+  if (!opt.fma || opt.arch != X64 || opt.ia32 || opt.words()) return false;
+  auto def = [&](Ref r) -> const Ins * {
+    if (r <= 0 || (size_t)r >= f.tmp.size() || f.tmp[r].blk < 0 || f.tmp[r].ins < 0) return nullptr;
+    return &f.blk[f.tmp[r].blk].ins[(size_t)f.tmp[r].ins];
+  };
+  bool any = false;
+  for (int32_t bi : f.order) {
+    if (!f.blk[bi].wide) continue;
+    for (Ins &i : f.blk[bi].ins) {
+      if (i.op != Vec || i.cc != VAdd || (i.acls != S && i.acls != D)) continue;
+      const Ins *m = def(i.a);
+      Ref addend = i.b;
+      if (!m || m->op != Vec || m->cc != VMul || m->acls != i.acls) {
+        m = def(i.b);
+        addend = i.a;
+      }
+      if (!m || m->op != Vec || m->cc != VMul || m->acls != i.acls) continue;
+      i.cc = VFma;
+      i.a = m->a;
+      i.b = m->b;
+      i.aux = addend;
+      any = true;
+    }
+  }
+  return any;
+}
+
 void optimize(Module &m, Fn &f) {
   {
     const auto &sizes = m.sizes ? *m.sizes : m.symsize;
@@ -5337,6 +5448,17 @@ void optimize(Module &m, Fn &f) {
       repair(f);
       loops = has_loops(f);
     }
+  }
+  bool contracted = contract_fma(f, opt);
+  contracted = contract_vec_fma(f, opt) || contracted;
+  if (contracted) {
+    Opt o(f, opt.ptr(), &m);
+    o.gvn();
+    if (o.changed) {
+      prune_edges(f);
+      repair(f);
+    }
+    place(f);
   }
   if (opt.arch == R64 && !opt.rv32) {
     place(f);

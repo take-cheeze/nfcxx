@@ -127,6 +127,10 @@ module PathbOptions
     elsif last.call(%w[-fno-math-errno -ffast-math], %w[-fmath-errno -fno-fast-math]) then out << "--math=noerrno"
     end
     out << "--vectorize-assoc" if last.call(%w[-ffast-math -funsafe-math-optimizations], %w[-fno-fast-math -fno-unsafe-math-optimizations -fno-associative-math])
+    # -ffp-contract=fast (or -ffast-math, which implies it): pathb-cc.rb contracts a product and a sum into one FMA.
+    # The last of the two settings wins, as with gcc; forward it verbatim (pathb-cc clears it on any other setting).
+    contract = options.reverse.find { |x| x.start_with?("-ffp-contract=") || x == "-ffast-math" || x == "-fno-fast-math" }
+    out << "-ffp-contract=fast" if contract == "-ffp-contract=fast" || contract == "-ffast-math"
     out
   end
 
@@ -190,17 +194,32 @@ module PathbOptions
     name == "native" ? host_flags.include?("avx512dq") && host_flags.include?("avx512vl") : match?(AVX512_ARCH, name)
   end
 
+  # Do the -m options of a compile let the code generator contract a * b + c into one FMA instruction? As with GCC,
+  # -mfma (which implies AVX) wins over any -march=, and every -march= name with AVX2 has FMA in it.
+  def fma?(isa)
+    said = isa.reverse.find { |x| x == "-mfma" || x == "-mno-fma" }
+    return said == "-mfma" if said
+
+    arch = isa.reverse.find { |x| x.start_with?("-march=") }
+    return false unless arch
+
+    name = arch.delete_prefix("-march=")
+    name == "native" ? host_flags.include?("fma") : match?(AVX2_ARCH, name)
+  end
+
   # scripts/pathb-cc.rb's options for the -m options
   def machine_flags(isa)
-    return [] unless avx2?(isa)
+    out = []
+    out << "--fma" if fma?(isa)
+    return out unless avx2?(isa)
 
-    return ["--avx2"] unless avx512?(isa)
+    return out + ["--avx2"] unless avx512?(isa)
 
     # zmm registers only where asked for, as GCC's default for the processors that have them is 32 bytes
     wide = isa.reverse.find { |x| x.start_with?("-mprefer-vector-width=") } == "-mprefer-vector-width=512"
-    return ["--avx2", "--avx512"] unless wide
+    return out + ["--avx2", "--avx512"] unless wide
 
-    ["--avx2", "--avx512", avx512bw?(isa) ? "--zmmbw" : "--zmm"]
+    out + ["--avx2", "--avx512", avx512bw?(isa) ? "--zmmbw" : "--zmm"]
   end
 
   # And instructions on bytes and halves at 64 bytes (AVX-512 BW), where avx512? says yes: -mavx512bw, or a -march= name of AVX512_ARCH

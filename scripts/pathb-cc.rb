@@ -181,7 +181,7 @@ LTO = { on: false, ir: nil, flags: [], off: nil, slim: false, emit: nil, part: n
 # under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
 # unit belongs to its device unit.
 LTO_SAME = ["--target=mingw64", "--target=csky", "--target=rv32", "--target=rv32i", "--target=rv32f", "--target=rv32d", "--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
-            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--math=lib", "--math=noerrno", "--optsize", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz", "--no-null-faults", "-ffunction-sections",
+            "--no-fp", "--no-unwind", "--no-sibling-calls", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "--avx512", "--zmm", "--zmmbw", "--fma", "--math=lib", "--math=noerrno", "--optsize", "-O0", "-O1", "-O2", "-O3", "-O4", "-Os", "-Og", "-Oz", "--no-null-faults", "--asm", "-ffunction-sections",
             "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
             "--safe-pointers", "--profile"].freeze
 LTO_SAME_PREFIX = ["--sanitize=", "--csky-cpu=", "--csky-float-abi=", "--stack-protector=", "--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
@@ -534,6 +534,7 @@ out = ""
 safe_on = ENV["NFCXX_SAFE_POINTERS"] == "1" ? 1 : 0
 asan_on = ENV["NFCXX_PATHB_ASAN"] == "1" ? 1 : 0
 prof_on = 0   # --profile
+asm_on = 0    # --asm (-S): the assembly is the output
 passes = "inline,hoist-pure"   # the default; --ir-opt=LIST changes it (--ir-opt=inline turns hoist-pure off, --ir-opt=none the passes)
 optlvl = "-O2"   # -O* (last wins): -O0/-Og keep inline only and take vectorizing off, -O0/-O1/-Og/-Os/-Oz take unrolling off, -O3/-O4 widen the inliner, -Os/-Oz size; --ir-opt=, --vectorize and -funroll= win over it
 ir_opt_max = ENV["NFCXX_IR_OPT_MAX"].to_s.empty? ? "268435456" : ENV["NFCXX_IR_OPT_MAX"]
@@ -562,6 +563,8 @@ avx2 = 0
 avx512 = 0
 zmm = 0
 zmmbw = 0
+fma = 0      # --fma (-mfma / -march= with FMA): only contracts with -ffp-contract=fast
+contract = 0 # -ffp-contract=fast
 math = nil
 vec_report = nil
 trapchk = 0
@@ -666,6 +669,7 @@ while !args.empty?
   when /\A-O/ then die("pathb-cc: #{x}: only -O, -O0, -O1, -O2, -O3, -O4, -Os, -Og, -Oz")
   when "--vectorize" then vectorize = 1; vectorize_given = 1
   when "--no-vectorize" then vectorize = 0; vectorize_given = 1
+  when "--asm" then asm_on = 1   # -S: the assembly is the output, not assembled
   when "--vectorize-assoc" then assoc = 1
   when "--null-faults" then nullfaults = nil   # the default where the target has them
   when "--no-null-faults" then nullfaults = 0
@@ -673,6 +677,9 @@ while !args.empty?
   when "--avx512" then avx512 = 1
   when "--zmm" then zmm = 1
   when "--zmmbw" then zmmbw = 1
+  when "--fma" then fma = 1
+  when "-ffp-contract=fast" then contract = 1
+  when /\A-ffp-contract=/ then contract = 0
   when "--math=lib", "--math=noerrno" then math = x   # sqrt, fmin, fmax: calls; instructions that set no errno (without one: where no errno is due)
   when /\A--vec-report=(optimized|missed|all)\z/ then vec_report = x
   when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
@@ -718,7 +725,7 @@ if i386 == 1
 else
   die("pathb-cc: --regparm and --m16 need --i386") unless regparm == 0 && m16 == 0
 end
-out = "#{stem_of(src)}.o" if out.empty?
+out = "#{stem_of(src)}#{asm_on == 1 ? ".s" : ".o"}" if out.empty?
 # C-SKY CK803 (docs/notes/pathb-csky.md): the front end's linux_csky target, QBE's csky, and the toolchain's gcc to assemble.
 # Plain char is unsigned; C has no unwind tables, as under csky-elf-gcc.
 csky_prefix = ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]
@@ -1049,7 +1056,7 @@ uname_s = HostSys.uname("-s")
 uname_m = HostSys.uname("-m")
 # Whether the code of a large unit is generated in parts, and the least function text of such a unit (see "A large unit" below)
 parts_min = mrbbc_max("NFCXX_PARTS_MIN_IR", 1024 * 1024)
-in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && !rv32 && mingw == 0 && i386 == 0 &&
+in_parts = parts_min > 0 && emitter == "ssa" && (!LTO[:ir] || File.exist?("#{LTO[:ir]}.imported")) && !LTO[:part] && csky == 0 && !rv32 && mingw == 0 && i386 == 0 && asm_on == 0 &&
            ENV["NFCXX_PATHB_IL"] != "1" && keep.empty? && ir_count.nil? && asan_on == 0 && safe_on == 0 && prof_on == 0 &&
            ENV["NFCXX_GCC"].to_s.empty? && lto_elf
 cut = 0   # the number of parts that the IR passes wrote themselves (tmp/parts/u.p0.ir ...), in place of the module
@@ -1198,6 +1205,7 @@ ldopt << "--avx2" if avx2 != 0 && vectorize != 0
 ldopt << "--avx512" if avx512 != 0 && vectorize != 0
 ldopt << "--zmm" if zmm != 0 && vectorize != 0
 ldopt << "--zmmbw" if zmmbw != 0 && vectorize != 0
+ldopt << "--fma" if fma != 0 && contract != 0 && emitter == "ssa"
 math = "--math=lib" if opts.include?("-ffreestanding")
 ldopt << math if math && emitter == "ssa"
 ldopt << vec_report if vec_report && vectorize != 0
@@ -1243,6 +1251,7 @@ if il_only
   ldopt.delete("--avx512")
   ldopt.delete("--zmm")
   ldopt.delete("--zmmbw")
+  ldopt.delete("--fma")
   ldopt.delete(math)
   ldopt.delete(vec_report)
   ldopt.delete("--null-faults")
@@ -1278,7 +1287,7 @@ end
 # fits. Only the default limit grows; an explicit --timeout or NFCXX_PATHB_TIMEOUT stands for every stage.
 ssa_timeout = timeout_given || timeout_s == "0" ? timeout_s : [timeout_s.to_i, (File.size(ir) / 25_000.0).ceil].max.to_s
 direct_obj_target = rv32 || (cc32.empty? ? qbe_target : "i386")
-direct_obj = emitter == "ssa" && !LTO[:parted] && !il_only &&
+direct_obj = emitter == "ssa" && !LTO[:parted] && !il_only && asm_on == 0 &&
              csky == 0 && mingw == 0 &&
              ENV["NFCXX_GCC"].to_s.empty? &&
              ENV["NFCXX_QBE"].to_s.empty? &&
@@ -1400,7 +1409,10 @@ elsif lto_macho && LTO[:ir] && File.size?("#{LTO[:ir]}.hidden")
   File.open(s_path, "a") { |f| f.write(names.map { |s| "\t.globl #{s}\n\t.private_extern #{s}\n" }.join) }
 end
 
-if LTO[:parted] || direct_obj_done
+if asm_on == 1
+  FileUtils.mv(s_path, out)   # -S: the assembly is the output (no assembler, no vector-helper join)
+  exit 0
+elsif LTO[:parted] || direct_obj_done
   nil   # the object is written already
 elsif csky == 1
   # NFCXX_CSKY_MERGER: scripts/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)

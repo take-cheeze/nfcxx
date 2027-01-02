@@ -315,6 +315,7 @@ int main(int argc, char **argv) {
     else if (a == "-F") m.opt.assoc = true;
     else if (a == "-M" || a == "-Me") m.opt.math = true, m.opt.noerrno = m.opt.noerrno || a.size() > 2;
     else if (a == "-z") m.opt.optsize = true;
+    else if (a == "--fma") m.opt.fma = true;
     else if (a == "-f") m.opt.fnsec = true;
     else if (a == "-B") m.opt.nocet = true;
     else if (a == "-R") m.opt.report = true;

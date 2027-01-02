@@ -342,7 +342,10 @@ def pathb_option(state, arg)
   elsif arg == "-fno-associative-math"
     nil
   elsif arg.start_with?("-ffp-contract=")
-    # Path B never makes one instruction of a product and a sum, which every setting allows; gcc still gets it
+    # Path B contracts a product and a sum into one FMA instruction under -ffp-contract=fast (pathb-cc.rb); the last
+    # setting wins, as with gcc. gcc still gets it too
+    state.pbf.reject! { |x| x.start_with?("-ffp-contract=") }
+    state.pbf << arg
     gccplain(state, arg)
   elsif %w[-fmath-errno -fno-math-errno -fno-builtin -fbuiltin].include?(arg) || PathbOptions::NO_BUILTIN.include?(arg) || PathbOptions::VEC_REPORT.key?(arg)
     # sqrt, fmin, fmax, and the report on loops (scripts/pathb-options.rb): the last of each group
