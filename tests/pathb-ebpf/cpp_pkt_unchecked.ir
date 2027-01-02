@@ -1,0 +1,24 @@
+; VERIFIER-REJECT: invalid access to packet
+; ENTRY: pkt_prog
+; PROG-TYPE: sched_cls
+; Front end: cpp_pkt_unchecked.cpp. The read is not bounds-checked, so the kernel verifier rejects the program.
+(ir-module "cpp_pkt_unchecked.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "pkt_prog"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "SkBuff")))))
+  (slot "ctx" (ptr (const (struct "SkBuff"))) 8 8)
+  (slot "d" (ptr (const unsigned_char)) 8 8)
+  (store (ptr (const (struct "SkBuff"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %1)
+  (let %2 (ptr unsigned_int) (offset %1 76))
+  (let %3 unsigned_int (load unsigned_int %2))
+  (let %4 unsigned_long (iconv unsigned_long %3))
+  (let %5 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %4))
+  (store (ptr (const unsigned_char)) $"d" %5)
+  (let %6 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+  (let %7 (ptr unsigned_char) (index %6 (const int 0) 1))
+  (let %8 unsigned_char (load unsigned_char %7))
+  (let %9 int (iconv int %8))
+  (return %9))

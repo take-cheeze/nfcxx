@@ -5,9 +5,14 @@ For each tests/pathb-ebpf/*.ir:
   - `; EXPECT: N`      the emitter accepts it; clang builds it for bpf; the kernel verifier accepts the program;
                        BPF_PROG_TEST_RUN returns N (as a signed 32-bit value).
   - `; REFUSE: TEXT`   the emitter refuses it (exit 3) with TEXT in its message.
-  - `; ENTRY: NAME`    the entry function (default main). An entry with one pointer parameter gets the socket
-                       filter's context. The test run passes 64 bytes; the kernel strips the 14-byte Ethernet header,
-                       so the context's len is 50.
+  - `; ENTRY: NAME`    the entry function (default main). An entry with one pointer parameter gets the program type's
+                       context. The test run passes 64 bytes. On a socket filter the kernel strips the 14-byte Ethernet
+                       header (len 50); on sched_cls (tc) nothing is stripped (len 64, the packet starts at byte 0).
+  - `; DATA: HEX ...`  the 64 bytes the test run passes, as hex byte pairs from the start (default all zero).
+  - `; PROG-TYPE: socket_filter|sched_cls`  the program type (default socket_filter). Direct packet access (data,
+                       data_end) needs sched_cls here: the socket filter's context rejects those fields on this kernel.
+  - `; VERIFIER-REJECT: TEXT`  the emitter and clang accept it, and the kernel verifier rejects the program, with
+                       TEXT in its log. A program that loads is a failure.
 
 Needs ruby, clang with the bpf target, llvm-objcopy and a Linux kernel that allows bpf(2) for this user (root,
 or unprivileged_bpf_disabled=0). Exits 77 (skip) when a tool or the syscall is missing.
@@ -29,6 +34,8 @@ SYS_BPF = 321  # x86-64
 BPF_PROG_LOAD = 5
 BPF_PROG_TEST_RUN = 10
 BPF_PROG_TYPE_SOCKET_FILTER = 1
+BPF_PROG_TYPE_SCHED_CLS = 3  # tc: the one that allows direct packet access (data, data_end) on this kernel
+PROG_TYPES = {'socket_filter': BPF_PROG_TYPE_SOCKET_FILTER, 'sched_cls': BPF_PROG_TYPE_SCHED_CLS}
 LOG_SIZE = 1 << 24  # the verifier returns ENOSPC when its log overflows, even for an accepted program
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -41,12 +48,12 @@ def bpf(cmd, attr):
     return r, ctypes.get_errno(), buf
 
 
-def load_prog(insns, log):
+def load_prog(insns, log, prog_type=BPF_PROG_TYPE_SOCKET_FILTER):
     logbuf = ctypes.create_string_buffer(LOG_SIZE)
     license_ = ctypes.create_string_buffer(b'GPL')
     insn_buf = ctypes.create_string_buffer(insns, len(insns))
     attr = bytearray(128)
-    struct.pack_into('<II', attr, 0, BPF_PROG_TYPE_SOCKET_FILTER, len(insns) // 8)
+    struct.pack_into('<II', attr, 0, prog_type, len(insns) // 8)
     struct.pack_into('<QQ', attr, 8, ctypes.addressof(insn_buf), ctypes.addressof(license_))
     struct.pack_into('<II', attr, 24, 1, LOG_SIZE)
     struct.pack_into('<Q', attr, 32, ctypes.addressof(logbuf))
@@ -55,8 +62,8 @@ def load_prog(insns, log):
     return fd, err
 
 
-def test_run(fd):
-    data = ctypes.create_string_buffer(64)
+def test_run(fd, payload):
+    data = ctypes.create_string_buffer(bytes(payload), 64)
     attr = bytearray(128)
     struct.pack_into('<I', attr, 0, fd)
     struct.pack_into('<II', attr, 8, 64, 0)
@@ -72,16 +79,29 @@ def run_case(path, tmp):
     name = os.path.basename(path)
     with open(path) as f:
         text = f.read()
-    expect = refuse = None
+    expect = refuse = reject = None
     entry = 'main'
+    payload = bytes(64)
+    prog_type = 'socket_filter'
     for line in text.splitlines():
         s = line.strip()
         if s.startswith('; EXPECT:'):
             expect = int(s.split(':', 1)[1])
         elif s.startswith('; REFUSE:'):
             refuse = s.split(':', 1)[1].strip()
+        elif s.startswith('; VERIFIER-REJECT:'):
+            reject = s.split(':', 1)[1].strip()
         elif s.startswith('; ENTRY:'):
             entry = s.split(':', 1)[1].strip()
+        elif s.startswith('; PROG-TYPE:'):
+            prog_type = s.split(':', 1)[1].strip()
+            if prog_type not in PROG_TYPES:
+                return 'FAIL', f'unknown PROG-TYPE {prog_type!r}'
+        elif s.startswith('; DATA:'):
+            payload = bytes.fromhex(s.split(':', 1)[1].replace(' ', ''))
+            if len(payload) > 64:
+                return 'FAIL', 'DATA longer than the 64-byte test run'
+            payload = payload + bytes(64 - len(payload))
 
     cfile = os.path.join(tmp, name + '.c')
     proc = subprocess.run(['ruby', EMIT, f'--entry={entry}', path], capture_output=True, text=True)
@@ -108,10 +128,17 @@ def run_case(path, tmp):
         insns = f.read()
 
     log = []
-    fd, err = load_prog(insns, log)
+    fd, err = load_prog(insns, log, PROG_TYPES[prog_type])
+    if reject is not None:
+        if fd >= 0:
+            os.close(fd)
+            return 'FAIL', 'verifier accepted a program expected to be rejected'
+        if reject in log[0]:
+            return 'ok', f'verifier rejected as expected (errno {err}): {reject}'
+        return 'FAIL', f'expected verifier rejection {reject!r}, got errno {err}:\n{log[0].strip()}'
     if fd < 0:
         return 'FAIL', f'verifier rejected (errno {err}):\n{log[0].strip()}'
-    got, err = test_run(fd)
+    got, err = test_run(fd, payload)
     os.close(fd)
     if got is None:
         return 'FAIL', f'test run failed (errno {err})'

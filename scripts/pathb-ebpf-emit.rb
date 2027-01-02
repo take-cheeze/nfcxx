@@ -18,6 +18,8 @@
 # stack; const; wadd wsub wmul wneg and or xor not eq ne lt.s lt.u le.s le.u iconv load store set let; if, block,
 # goto, label, return, eval; direct calls to functions of the module, without recursion. Pointers, floats,
 # aggregates, checked arithmetic, division, shifts, globals, traps and indirect or variadic calls are refused.
+# Pointers: the entry's context, and packet pointers from it: offset (constant), index (constant), i2p of an integer
+# read through a pointer (a context field such as tc's data and data_end), pointer eq ne lt.u le.u and nonnull.
 
 class Refuse < StandardError; end
 class Malformed < StandardError; end
@@ -46,12 +48,17 @@ module Ty
     }
   end
 
-  # A pointer parameter: the eBPF context of the entry (loads through it are the verifier's checked context reads).
+  # A pointer: the eBPF context of the entry, or a packet pointer derived from it (loads through it are the verifier's
+  # checked context or packet reads).
   PTR = { name: 'ptr', bytes: 8, signed: false, bool: false, ptr: true, c: 'void *', u: 'u64', s: 'i64' }.freeze
+
+  def self.ptr_type?(x)
+    x.is_a?(Array) && x.first == 'ptr' && x.size == 2
+  end
 
   # The type of a let, load or store: a pointer type, or an integer scalar.
   def self.of_type(x)
-    return PTR if x.is_a?(Array) && x.first == 'ptr' && x.size == 2
+    return PTR if ptr_type?(x)
     of(x)
   end
 
@@ -133,7 +140,7 @@ def walk(x, &blk)
 end
 
 class Func
-  attr_reader :name, :ret, :params, :slots, :regs, :body
+  attr_reader :name, :ret, :params, :slots, :regs, :body, :defs
 
   def initialize(form)
     raise Malformed, 'function without a quoted name' unless form[1].is_a?(Str)
@@ -143,6 +150,7 @@ class Func
     @body = []
     @slots = {}
     @regs = {}
+    @defs = Hash.new { |h, k| h[k] = [] }   # register number -> the rvalue forms assigned to it (let and set)
     form[2..].each do |s|
       raise Refuse, "function #{@name}: #{s.inspect[0, 50]}" unless s.is_a?(Array) && s.first.is_a?(String)
       case s.first
@@ -177,6 +185,9 @@ class Func
         case f.first
         when 'let'
           declare(f[1], f[2])
+          @defs[Ty.regnum(f[1])] << f[3] if f.size == 4 && Ty.regnum(f[1])
+        when 'set'
+          @defs[Ty.regnum(f[1])] << f[2] if f.size == 3 && Ty.regnum(f[1])
         when 'slot'
           raise Malformed, 'slot form' unless f.size == 5 && f[1].is_a?(Str)
           bytes = Integer(f[3], exception: false)
@@ -440,7 +451,39 @@ class Emitter
     n = Ty.regnum(rstr)
     raise Malformed, "assignment to #{rstr.inspect[0, 30]}" if n.nil?
     t = fn.regs[n] or raise Refuse, "register %#{n} is never declared"
+    # A pointer register copied from another one (both are C locals).
+    return ["#{ind}r#{n} = #{pointer(fn, rv)};"] if t[:ptr] && Ty.regnum(rv)
     ["#{ind}r#{n} = #{cast(t, rvalue(fn, rv))};"]
+  end
+
+  # An integer constant operand ((const T K) or a bare literal K in a form that takes one), or nil.
+  def const_int(x)
+    return nil unless x.is_a?(Array) && x.first == 'const' && x.size == 3 && x[2].is_a?(String)
+    return nil unless x[2].match?(/\A-?(0x[0-9a-fA-F]+|\d+)\z/)
+    Integer(x[2], exception: false)
+  end
+
+  # Is x an integer read from memory through a pointer: a register whose only definition is such a load, possibly
+  # converted with iconv? Only such an integer may become a pointer (i2p): the context fields data and data_end are
+  # read this way, and the verifier then types the result as a packet pointer. Any other integer is refused.
+  def ctx_int?(fn, x, depth = 0)
+    n = Ty.regnum(x)
+    return false if n.nil? || depth > 8
+    defs = fn.defs[n]
+    return false unless defs.size == 1 && defs[0].is_a?(Array)
+    d = defs[0]
+    case d.first
+    when 'iconv'
+      d.size == 3 && ctx_int?(fn, d[2], depth + 1)
+    when 'load'
+      return false unless d.size == 3 && !Ty.ptr_type?(d[1])
+      base = d[2]
+      base = base[1] if base.is_a?(Array) && base.first == 'offset'
+      b = Ty.regnum(base)
+      !b.nil? && fn.regs[b] && fn.regs[b][:ptr]
+    else
+      false
+    end
   end
 
   def slot_of(fn, x)
@@ -492,6 +535,9 @@ class Emitter
       return ptr_slot(fn, x[2]) if t[:ptr]
       expr, avail = address(fn, x[2])
       raise Refuse, "load of #{t[:bytes]} bytes with #{avail} left in a slot" if avail && t[:bytes] > avail
+      # A slot is aligned (its declared alignment), so memcpy is one load. A context or packet address has no known
+      # alignment: memcpy from it becomes byte loads the verifier sees at offsets that are no field. A typed load is one ldx.
+      return "(*(const #{t[:c]} *)(#{expr}))" if avail.nil?
       "({ #{t[:c]} tmp; __builtin_memcpy(&tmp, #{expr}, sizeof tmp); tmp; })"
     when *BINOPS.keys
       raise Malformed, "#{x.first} form" unless x.size == 4
@@ -507,8 +553,34 @@ class Emitter
       a = operand(fn, x[2])
       op = x.first == 'wneg' ? '-' : '~'
       cast(t, "(#{op}(#{t[:u]})(#{a}))")
+    when 'offset'
+      # A pointer into the context or a packet: base plus a constant byte offset.
+      raise Malformed, 'offset form' unless x.size == 3
+      raise Refuse, "offset #{x[2].inspect[0, 30]} is not a constant" unless x[2].is_a?(String) && x[2].match?(/\A\d+\z/)
+      "((void *)((char *)#{pointer(fn, x[1])} + #{x[2].to_i}))"
+    when 'index'
+      # A pointer to element k (a constant) of an array of elements of esz bytes: base plus k * esz.
+      raise Malformed, 'index form' unless x.size == 4
+      k = const_int(x[2])
+      raise Refuse, "index #{x[2].inspect[0, 30]} is not a constant (variable indices into a packet are not emitted)" if k.nil?
+      esz = Integer(x[3], exception: false)
+      raise Malformed, 'index element size' if esz.nil?
+      raise Refuse, "index element size #{esz} (1 to 8 supported)" unless esz.between?(1, 8)
+      "((void *)((char *)#{pointer(fn, x[1])} + #{k * esz}))"
+    when 'i2p'
+      raise Malformed, 'i2p form' unless x.size == 3
+      raise Refuse, 'i2p to a type that is not a pointer' unless Ty.ptr_type?(x[1])
+      unless ctx_int?(fn, x[2])
+        raise Refuse, "i2p of #{x[2].inspect[0, 30]}: only an integer read through a pointer (a context field) can become a pointer"
+      end
+      "((void *)(u64)#{operand(fn, x[2])})"
     when *CMPS.keys
       raise Malformed, "#{x.first} form" unless x.size == 4
+      if Ty.ptr_type?(x[1])
+        # Pointer comparisons are unsigned, and only the equality and unsigned orders are meaningful.
+        raise Refuse, "#{x.first} of pointers (only eq ne lt.u le.u)" unless %w[eq ne lt.u le.u].include?(x.first)
+        return "((char *)#{pointer(fn, x[2])} #{CMPS[x.first][1]} (char *)#{pointer(fn, x[3])})"
+      end
       t = Ty.of(x[1])
       kind, op = CMPS[x.first]
       ct = kind == 's' ? t[:s] : t[:u]
