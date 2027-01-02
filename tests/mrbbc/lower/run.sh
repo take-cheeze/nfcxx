@@ -2386,6 +2386,32 @@ branch|none|_ = 1|    a, @x = f ? [1, 2] : [3, "s"]
 TABLE
 fi
 
+# UNPACK1_KINDS, INT_ITER_DROP, ARRAY_NEW, INIT_FREE_BLOCKS and a Struct method that reads a constant: what each gives a
+# kind (the program's Arrays with known elements, then the instance variables of H with a kind and how many of those may be
+# nil), what a program that breaks its assumption gets, and what the rule's switch leaves.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_doom_rules == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want off switch defs body; do
+    printf "%b\nclass H\n  def initialize(v, s)\n%b\n  end\n  def go = @x.tag\nend\nH.new(2, \"ab\").go\nH.new(H, 1).go\n" \
+      "$defs" "$body" > "$work/type_flow_doom_rules.rb"
+    mrbc -o "$work/type_flow_doom_rules.rite" "$work/type_flow_doom_rules.rb" > /dev/null 2>&1
+    for flags in "" "$switch"; do
+      got=$(MRBBC_FLOW_STATS=1 "$work/lower" --value="$VALUE" $flags "$work/type_flow_doom_rules.rite" 2>&1 > /dev/null |
+        sed -n 's/^type_flow: H: [0-9]* instance variables, \([0-9]*\) with a kind (\([0-9]*\) .*/\1,\2/p; s/^type_flow: .* with elements known \([0-9]*\)$/\1/p' | tr '\n' ' ')
+      expect=$want
+      [ -n "$flags" ] && expect=$off
+      # (STRUCT_FLOW needs closed constants, which the 16-byte layout has none of)
+      [ "$label" = struct_const ] && [ "$VALUE" = 16 ] && continue
+      if [ "$got" != "$expect " ]; then
+        echo "FAIL type_flow_doom_rules $label $flags: '$got' ('$expect ' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+struct_const|0 1,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = a + K[0]\nend|@x = S.new(3).a
+struct_self|0 0,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = [K[0], self]\nend|@x = S.new(3).a
+TABLE
+fi
+
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_require == $MRBBC_LOWER_ONLY ]]; then
   while read -r want closed loader; do
     cat > "$work/type_flow_require.rb" <<RUBY
