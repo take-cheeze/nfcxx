@@ -37,6 +37,19 @@ cc -c "$work/s4.s" -o "$work/s4.o" && cc "$here/stride-main.c" "$work/s4.o" -o "
 "$cg" -t amd64_sysv -o "$work/w4.s" "$here/wrapu.ssa"; check "unsigned counter compiles" $?
 [ "$(grep -c 'movl.*%esi' "$work/w4.s")" -ge 1 ]; check "unsigned counter bottom test extends" $?
 cc -c "$work/w4.s" -o "$work/w4.o" && cc "$here/wrapu-main.c" "$work/w4.o" -o "$work/w4-test" && "$work/w4-test"; check "unsigned counter unroll computes right" $?
+# Downward counters (i > end, by sub or add -k, signed or unsigned, on either edge of the
+# test) unroll too: the guard measures end - init in 64 bits instead of init - end.
+"$cg" -t amd64_sysv -o "$work/d4.s" "$here/down.ssa"; check "downward counters compile" $?
+[ "$(grep -c 'idivq' "$work/d4.s")" -ge 3 ]; check "downward counters unroll" $?
+cc -c "$work/d4.s" -o "$work/d4.o" && cc "$here/down-main.c" "$work/d4.o" -o "$work/d4-test" && "$work/d4-test"; check "downward unroll computes right" $?
+# Header pass-throughs: the test on extsw of a w counter against an l bound (and a bound
+# reached through a Copy) unrolls too; the pass-throughs are re-emitted per unrolled copy.
+"$cg" -t amd64_sysv -o "$work/m4.s" "$here/mixcls.ssa"; check "mixed-class counter compiles" $?
+[ "$(grep -c 'imulq' "$work/m4.s")" = 5 ]; check "mixed-class counter is 4x unrolled plus remainder" $?
+cc -c "$work/m4.s" -o "$work/m4.o" && cc "$here/mixcls-main.c" "$work/m4.o" -o "$work/m4-test" && "$work/m4-test"; check "mixed-class unroll computes right" $?
+"$cg" -t amd64_sysv -o "$work/x4.s" "$here/mix2.ssa"; check "pass-through bound compiles" $?
+[ "$(grep -c 'imulq' "$work/x4.s")" = 10 ]; check "pass-through and constant bounds unroll" $?
+cc -c "$work/x4.s" -o "$work/x4.o" && cc "$here/mix2-main.c" "$work/x4.o" -o "$work/x4-test" && "$work/x4-test"; check "pass-through unroll computes right" $?
 # pathb-cc: -funroll=3 refused, -funroll=8 accepted (it needs a front end to compile, so check the refusal only)
 ruby "$repo/scripts/pathb-cc.rb" -funroll=3 -c x.cc -o "$work/x.o" 2>"$work/err"; [ $? = 2 ] && grep -q 'power of two' "$work/err"
 check "pathb-cc -funroll=3 refused" $?

@@ -68,12 +68,14 @@ yet change vectorization aggressiveness beyond on/off. `tests/pathb-optlvl/run.s
 
 ### 2. Unrolling: pointer-end and counter loops only
 
-`opt.cpp` unrolls small pointer-end loops and counter loops (`i < bound` / `i >= bound`, signed or
-unsigned, `w` or `l`, any step up to 64), by a factor of 4 by default (`--unroll=N`, a power of
-two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps `-funroll=N`/`-fno-unroll-loops`
-and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). The counter form proves the unrolled
-range in 64-bit preheader arithmetic (guard: at least one whole copy) and leaves the remainder to
-the original loop. Still missing: peeling, loop rotation (beyond the existing `rotate_ivsr`),
+`opt.cpp` unrolls small pointer-end loops and counter loops (`i < bound` / `i >= bound` upward
+and `i > bound` / `i <= bound` downward, signed or unsigned, `w` or `l`, any step up to 64, by
+`sub` or `add` of a constant, with `Copy`/`Ext` pass-throughs between the phi and the header
+test -- e.g. `extsw` of a `w` counter against an `l` bound), by a factor of 4 by default
+(`--unroll=N`, a power of two 2..16, or `--no-unroll` in `tools/pathb-cg`; `pathb-cc` maps
+`-funroll=N`/`-fno-unroll-loops` and takes unrolling off at `-O0`/`-O1`/`-Og`/`-Os`/`-Oz`). The
+counter form proves the unrolled range in 64-bit preheader arithmetic (guard: at least one whole
+copy) and leaves the remainder to the original loop. Still missing: peeling, loop rotation (beyond the existing `rotate_ivsr`),
 runtime trip-count peeling, software pipelining, loop distribution/interchange/tiling, and
 prefetching beyond the vectorizer's pre-loop range checks. GCC/Clang `-O3` unrolls and peels hot
 loops by default.
@@ -113,14 +115,16 @@ mul/shift, conditional stores under SSE2). FMA contraction (scalar and vector) i
 ### 7. Instruction scheduling (basic, in pathb-cg)
 
 `opt.cpp`'s `schedule` runs as the last pass of `optimize()`: a per-block list scheduler over
-pure scalar instructions (cls <= D), respecting data dependences (including `Fma`'s `aux`
-addend) and keeping loads, stores and calls in order, prioritized by critical-path height
-with rough latencies and a per-architecture issue width (4 on x86-64/arm64, 2 elsewhere).
-Independent work floats above long-latency instructions (a load above an `idivq`). It is on
-by default (`--no-schedule` in `tools/pathb-cg`, `-fno-schedule-insns` via `scripts/pathb-cc.rb`)
-and covered by `tests/pathb-schedule/run.sh`. Still missing: macro-op fusion, scheduling
-across basic blocks, and vector-instruction scheduling (vector ops keep their order). The
-e-graph cost model still ignores latency and register pressure (`docs/notes/pathb-egraph.md:308-317`).
+pure scalar and vector instructions, respecting data dependences (including `Fma`/`VFma`'s
+`aux` addend and a `Maskstore`'s `aux` value) and keeping loads, stores, gathers and calls
+in order, prioritized by critical-path height with rough latencies (a vector divide is 12,
+shifts/broadcasts 1) and a per-architecture issue width (4 on x86-64/arm64, 2 elsewhere).
+Independent work floats above long-latency instructions (a load above an `idivq`, a
+broadcast above a `vdivpd`). It is on by default (`--no-schedule` in `tools/pathb-cg`,
+`-fno-schedule-insns` via `scripts/pathb-cc.rb`) and covered by `tests/pathb-schedule/run.sh`
+and `tests/pathb-vec-schedule/run.sh`. Still missing: macro-op fusion and scheduling across
+basic blocks. The e-graph cost model still ignores latency and register pressure
+(`docs/notes/pathb-egraph.md:308-317`).
 
 ### 8. Smaller items
 
