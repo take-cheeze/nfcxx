@@ -120,6 +120,9 @@ inline void __nanosleep(unsigned int ns) { (void)ns; }
 inline int atomicAdd(int *p, int v) { int o = *p; *p = o + v; return o; }
 inline unsigned int atomicAdd(unsigned int *p, unsigned int v) { unsigned int o = *p; *p = o + v; return o; }
 inline float atomicAdd(float *p, float v) { float o = *p; *p = o + v; return o; }
+inline double atomicAdd(double *p, double v) { double o = *p; *p = o + v; return o; }
+inline unsigned long long atomicAdd(unsigned long long *p, unsigned long long v) { unsigned long long o = *p; *p = o + v; return o; }
+inline unsigned long atomicAdd(unsigned long *p, unsigned long v) { unsigned long o = *p; *p = o + v; return o; }
 inline int atomicMax(int *p, int v) { int o = *p; *p = o > v ? o : v; return o; }
 inline int atomicCAS(int *p, int c, int v) { int o = *p; if (o == c) *p = v; return o; }
 inline unsigned short __hmax(unsigned short a, unsigned short b) { return a > b ? a : b; }
@@ -172,6 +175,11 @@ inline unsigned __vcmpeq4(unsigned a, unsigned b) {
 }
 inline int __shfl_xor_sync(unsigned, int v, int, int = 32) { return v; }
 inline float __shfl_xor_sync(unsigned, float v, int, int = 32) { return v; }
+inline unsigned __shfl_xor_sync(unsigned, unsigned v, int, int = 32) { return v; }
+inline long long __shfl_xor_sync(unsigned, long long v, int, int = 32) { return v; }
+inline unsigned long long __shfl_xor_sync(unsigned, unsigned long long v, int, int = 32) { return v; }
+inline long __shfl_xor_sync(unsigned, long v, int, int = 32) { return v; }
+inline unsigned long __shfl_xor_sync(unsigned, unsigned long v, int, int = 32) { return v; }
 inline int __shfl_down_sync(unsigned, int v, unsigned, int = 32) { return v; }
 inline float __shfl_down_sync(unsigned, float v, unsigned, int = 32) { return v; }
 inline int __shfl_sync(unsigned, int v, int, int = 32) { return v; }

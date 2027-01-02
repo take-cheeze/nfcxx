@@ -938,9 +938,29 @@ static inline double nextafter(double x, double y) { return __nfcxx_nextafter(x,
 static inline float nextafter(float x, float y) { return __nfcxx_nextafterf(x, y); }
 #endif
 )NFCXX"},
+// atan2 for the atan2f, asinf and acosf above the CPU targets (which have the C library's). atan of [0, 1] is a
+// constant plus a series of a smaller argument. Under -use_fast_math, and on Metal, which has no double, in float with
+// Cephes' polynomial of atanf, as fast as nvcc's; otherwise in double, rounded once.
+{"__nfcxx_atan2d", R"NFCXX(#ifndef __NFCXX_CPU__
+#if defined(__USE_FAST_MATH__) || defined(__NFCXX_METAL__)
+static inline bool __nfcxx_signf(float v) { union { float f; unsigned u; } b; b.f = v; return (b.u >> 31) != 0; }
+static inline float __nfcxx_atan2a(float y, float x) { if (x != x || y != y) return x + y; float ax = x < 0.0f ? -x : x, ay = y < 0.0f ? -y : y; if (ax < 1.17549435e-38f) ax = 0.0f; if (ay < 1.17549435e-38f) ay = 0.0f; float hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax; if (hi > 1e37f) { hi *= 5.421010862427522e-20f; lo *= 5.421010862427522e-20f; } float z = hi == 0.0f ? 0.0f : lo == hi ? 1.0f : lo / hi; float base = 0.0f; if (z > 0.41421356f) { z = (z - 1.0f) / (z + 1.0f); base = 0.78539816f; } const float z2 = z * z; float a = base + ((((8.05374449538e-2f * z2 - 1.38776856032e-1f) * z2 + 1.99777106478e-1f) * z2 - 3.33329491539e-1f) * z2 * z + z); if (ay > ax) a = 1.57079632679f - a; if (__nfcxx_signf(x)) a = 3.14159265359f - a; return __nfcxx_signf(y) ? -a : a; }
+#else
+static inline double __nfcxx_atan2d(double y, double x) { if (x != x || y != y) return x + y; const double ax = x < 0.0 ? -x : x, ay = y < 0.0 ? -y : y; const double hi = ax > ay ? ax : ay, lo = ax > ay ? ay : ax; double z = hi == 0.0 ? 0.0 : lo == hi ? 1.0 : lo / hi; double base = 0.0; if (z > 0.2679491924311227) { z = (z * 1.7320508075688772 - 1.0) / (1.7320508075688772 + z); base = 0.5235987755982989; } const double z2 = z * z; double p = z, s = z; for (int i = 1; i <= 13; i++) { p = -p * z2; s += p / (double)(2 * i + 1); } double a = base + s; if (ay > ax) a = 1.5707963267948966 - a; if (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)) a = 3.141592653589793 - a; return y < 0.0 || (y == 0.0 && 1.0 / y < 0.0) ? -a : a; }
+#endif
+#endif
+)NFCXX"},
 {"acosf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
 extern "C" float __nfcxx_acosf(float);
 static inline float acosf(float x) { return __nfcxx_acosf(x); }
+#else
+#if defined(__USE_FAST_MATH__) || defined(__NFCXX_METAL__)
+extern "C" float __nfcxx_sqrtf(float);
+static inline float acosf(float x) { if (x != x) return x; if (x > 1.0f || x < -1.0f) return 0.0f / 0.0f; return __nfcxx_atan2a(__nfcxx_sqrtf((1.0f - x) * (1.0f + x)), x); }
+#else
+extern "C" double __nfcxx_sqrt(double);
+static inline float acosf(float x) { if (x != x) return x; if (x > 1.0f || x < -1.0f) return 0.0f / 0.0f; const double d = (double)x; return (float)__nfcxx_atan2d(__nfcxx_sqrt((1.0 - d) * (1.0 + d)), d); }
+#endif
 #endif
 )NFCXX"},
 {"acoshf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
@@ -951,6 +971,14 @@ static inline float acoshf(float x) { return __nfcxx_acoshf(x); }
 {"asinf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
 extern "C" float __nfcxx_asinf(float);
 static inline float asinf(float x) { return __nfcxx_asinf(x); }
+#else
+#if defined(__USE_FAST_MATH__) || defined(__NFCXX_METAL__)
+extern "C" float __nfcxx_sqrtf(float);
+static inline float asinf(float x) { if (x != x || x == 0.0f) return x; if (x > 1.0f || x < -1.0f) return 0.0f / 0.0f; return __nfcxx_atan2a(x, __nfcxx_sqrtf((1.0f - x) * (1.0f + x))); }
+#else
+extern "C" double __nfcxx_sqrt(double);
+static inline float asinf(float x) { if (x != x || x == 0.0f) return x; if (x > 1.0f || x < -1.0f) return 0.0f / 0.0f; const double d = (double)x; return (float)__nfcxx_atan2d(d, __nfcxx_sqrt((1.0 - d) * (1.0 + d))); }
+#endif
 #endif
 )NFCXX"},
 {"asinhf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
@@ -1006,6 +1034,8 @@ static inline float sinhf(float x) { return __nfcxx_sinhf(x); }
 {"tanf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
 extern "C" float __nfcxx_tanf(float);
 static inline float tanf(float x) { return __nfcxx_tanf(x); }
+#else
+static inline float tanf(float x) { if (x != x || x == 0.0f) return x; if (x - x != 0.0f) return x - x; const double d = (double)x; const double a = d < 0.0 ? -d : d; const int n = (int)(a * 0.63661977236758134 + 0.5); const double fn = (double)n; const double r = (a - fn * 1.57079632673412561417) - fn * 6.07710050650619224932e-11; const double r2 = r * r; double s = r, t = r, c = 1.0, u = 1.0; for (int i = 1; i <= 8; i++) { t = -t * r2 / (double)((2 * i) * (2 * i + 1)); s += t; } for (int i = 1; i <= 8; i++) { u = -u * r2 / (double)((2 * i - 1) * (2 * i)); c += u; } const double v = (n & 1) ? -c / s : s / c; return (float)(d < 0.0 ? -v : v); }
 #endif
 )NFCXX"},
 {"tgammaf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
@@ -1016,6 +1046,12 @@ static inline float tgammaf(float x) { return __nfcxx_tgammaf(x); }
 {"atan2f", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
 extern "C" float __nfcxx_atan2f(float, float);
 static inline float atan2f(float x, float y) { return __nfcxx_atan2f(x, y); }
+#else
+#if defined(__USE_FAST_MATH__) || defined(__NFCXX_METAL__)
+static inline float atan2f(float y, float x) { return __nfcxx_atan2a(y, x); }
+#else
+static inline float atan2f(float y, float x) { return (float)__nfcxx_atan2d((double)y, (double)x); }
+#endif
 #endif
 )NFCXX"},
 {"copysignf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
@@ -1028,9 +1064,13 @@ extern "C" float __nfcxx_fdimf(float, float);
 static inline float fdimf(float x, float y) { return __nfcxx_fdimf(x, y); }
 #endif
 )NFCXX"},
+// fmodf above the CPU targets is on the bits: exact, and no subnormal is flushed by -use_fast_math, which would leave
+// a loop of float doublings at 0 for ever.
 {"fmodf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)
 extern "C" float __nfcxx_fmodf(float, float);
 static inline float fmodf(float x, float y) { return __nfcxx_fmodf(x, y); }
+#else
+static inline float fmodf(float x, float y) { union { float f; unsigned u; } a, b, o; a.f = x; b.f = y; const unsigned ax = a.u & 0x7fffffffu, ay = b.u & 0x7fffffffu, sign = a.u & 0x80000000u; if (ax > 0x7f800000u || ay > 0x7f800000u) return x + y; if (ax == 0x7f800000u || ay == 0u) return 0.0f / 0.0f; if (ax < ay) return x; int ex = (int)(ax >> 23), ey = (int)(ay >> 23); unsigned mx = ax & 0x007fffffu, my = ay & 0x007fffffu; if (ex) mx |= 0x00800000u; else ex = 1; if (ey) my |= 0x00800000u; else ey = 1; while (mx < 0x00800000u) { mx <<= 1; ex--; } while (my < 0x00800000u) { my <<= 1; ey--; } for (; ex > ey; ex--) { if (mx >= my) mx -= my; mx <<= 1; } if (mx >= my) mx -= my; if (mx) { while (mx < 0x00800000u) { mx <<= 1; ex--; } } o.u = sign | (!mx ? 0u : ex > 0 ? (mx - 0x00800000u) | ((unsigned)ex << 23) : mx >> (1 - ex)); return o.f; }
 #endif
 )NFCXX"},
 {"hypotf", R"NFCXX(#ifdef __NFCXX_CPU__   // the C library's, which a processor and a DSP have (lib/cuda/cpu/nfcxx_kernel.h)

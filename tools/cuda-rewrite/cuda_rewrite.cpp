@@ -4023,6 +4023,141 @@ std::string expand_includes(const std::string &text, const std::string &dir, int
                             std::map<std::string, bool> &seen);
 std::string strip_launch_bounds(const std::string &s);
 std::string blank_comments(const std::string &s);
+
+// A launch of one of two kernels, `(c ? a<4> : a<2>)<<<cfg>>>(args);`, becomes a launch in each branch of an `if`, which
+// the launch rewrite and the search for template instances read. Only one branch runs, so cfg and args are evaluated once.
+// The first copy of `<<<cfg>>>(args)` is on one line, so that the lines after keep their numbers. Only a whole statement of
+// this shape is rewritten; any other is left to the launch rewrite, which refuses it.
+std::string split_choice_launches(const std::string &text) {
+  const std::string code = blank_comments(text);
+  const long n = (long)code.size();
+  // The brackets of the file, by the position of either end; the top-level '?' of each '(' and the ':' that answers it.
+  std::map<long, long> open_of, close_of;
+  std::vector<long> open, launches;
+  for (long i = 0; i < n;) {
+    const long e = skip_literal(code, i);
+    if (e >= 0) { i = e; continue; }
+    const char c = code[(size_t)i];
+    if (c == '(' || c == '[' || c == '{') open.push_back(i);
+    else if ((c == ')' || c == ']' || c == '}') && !open.empty()) {
+      open_of[i] = open.back();
+      close_of[open.back()] = i;
+      open.pop_back();
+    }
+    if (code.compare((size_t)i, 3, "<<<") == 0 && !(i + 3 < n && code[(size_t)i + 3] == '<')) launches.push_back(i);
+    i++;
+  }
+  auto back = [&](long j) { while (j >= 0 && white_c(code[(size_t)j])) j--; return j; };
+  auto kernel_name = [](const std::string &k) {
+    size_t i = 0;
+    while (i < k.size() && (ident_c(k[i]) || k[i] == ':')) i++;
+    return i > 0 && (i == k.size() || (k[i] == '<' && k.back() == '>'));
+  };
+  std::string out;
+  long last = 0;
+  for (const long at : launches) {
+    const long close = back(at - 1);
+    if (close < 0 || code[(size_t)close] != ')' || !open_of.count(close)) continue;
+    const long lp = open_of[close];
+    if (lp < last) continue;
+    // The statement starts here: not a call that returns a kernel, `f()<<<`.
+    const long prev = back(lp - 1);
+    long word = prev;
+    while (word >= 0 && ident_c(code[(size_t)word])) word--;
+    const std::string before = prev < 0 ? std::string() : code.substr((size_t)word + 1, (size_t)(prev - word));
+    if (!(prev < 0 || std::string(";{})").find(code[(size_t)prev]) != std::string::npos || before == "else" || before == "do")) continue;
+    long q = -1, colon = -1;
+    int depth = 0;
+    for (long i = lp + 1; i < close; i++) {
+      const long e = skip_literal(code, i);
+      if (e >= 0) { i = e - 1; continue; }
+      const char c = code[(size_t)i];
+      if (close_of.count(i)) { i = close_of[i]; continue; }
+      if (c == ':' && (code[(size_t)i + 1] == ':' || code[(size_t)i - 1] == ':')) continue;
+      if (c == '?') { if (q < 0) q = i; depth++; }
+      else if (c == ':' && depth > 0 && --depth == 0) { colon = i; break; }
+    }
+    if (q < 0 || colon < 0) continue;
+    const std::string cond = text.substr((size_t)lp + 1, (size_t)(q - lp - 1));
+    const std::string a = strip(code.substr((size_t)q + 1, (size_t)(colon - q - 1)));
+    const std::string b = strip(code.substr((size_t)colon + 1, (size_t)(close - colon - 1)));
+    if (!kernel_name(a) || !kernel_name(b)) continue;
+    long end = -1;  // the ')' of the arguments: after the first `>>>` outside brackets
+    for (long i = at + 3; i + 3 <= n; i++) {
+      const long e = skip_literal(code, i);
+      if (e >= 0) { i = e - 1; continue; }
+      if (close_of.count(i)) { i = close_of[i]; continue; }
+      if (code[(size_t)i] == ';') break;
+      if (code.compare((size_t)i, 3, ">>>") == 0) {
+        long j = i + 3;
+        while (j < n && white_c(code[(size_t)j])) j++;
+        if (j < n && code[(size_t)j] == '(' && close_of.count(j)) end = close_of[j];
+        break;
+      }
+    }
+    if (end < 0) continue;
+    long semi = end + 1;
+    while (semi < n && white_c(code[(size_t)semi])) semi++;
+    if (semi >= n || code[(size_t)semi] != ';') continue;
+    std::string call = code.substr((size_t)at, (size_t)(end + 1 - at));
+    if (call.find('#') != std::string::npos) continue;  // a directive inside the launch cannot go on one line
+    for (char &c : call)
+      if (c == '\n' || c == '\\') c = ' ';
+    // The lines of the replaced `(c ? a : b)` are those of cond; the others are made up for.
+    const long lines = std::count(text.begin() + lp, text.begin() + at, '\n') - std::count(cond.begin(), cond.end(), '\n');
+    out += sl(text, last, lp) + "do { if (" + cond + ") " + a + call + "; else " + b + std::string((size_t)lines, '\n') +
+           sl(text, at, end + 1) + "; } while (0)";
+    last = end + 1;
+  }
+  return out + sl(text, last, n);
+}
+
+// A macro that only stands for qualifiers, `#define X_HD __host__ __device__`, hides them from the passes that pick the
+// device unit's functions by those words, so every use of X_HD is replaced by the qualifiers. A definition under an
+// `#if` counts whichever branch it is in (the empty host branch next to it is ignored).
+std::string expand_qualifier_macros(const std::string &text) {
+  std::map<std::string, std::string> macros;
+  const std::vector<Piece> pieces = top_pieces(text);
+  for (const auto &pc : pieces) {
+    if (pc.kind != "pp") continue;
+    std::string d = strip(blank_comments(sl(text, pc.st, pc.en)));
+    d = strip(d.substr(1));
+    if (d.compare(0, 6, "define") != 0) continue;
+    const std::vector<std::string> toks = tokens_of(d.substr(6));
+    if (toks.size() < 2) continue;
+    bool device = false, only = true;
+    std::string body;
+    for (size_t i = 1; i < toks.size(); i++) {
+      const std::string &w = toks[i];
+      if (w == "__device__") device = true;
+      else if (w != "__host__" && w != "__forceinline__" && w != "inline" && w != "static" && w != "constexpr") only = false;
+      body += (i > 1 ? " " : "") + w;
+    }
+    if (only && device) macros[toks[0]] = body;
+  }
+  if (macros.empty()) return text;
+  std::string out;
+  long last = 0;
+  size_t next_pp = 0;
+  const long n = (long)text.size();
+  for (long i = 0; i < n;) {
+    while (next_pp < pieces.size() && (pieces[next_pp].kind != "pp" || pieces[next_pp].en <= i)) next_pp++;
+    if (next_pp < pieces.size() && pieces[next_pp].st <= i) { i = pieces[next_pp].en; continue; }
+    const long e = skip_literal(text, i);
+    if (e >= 0) { i = e; continue; }
+    if (!ident_c(ch(text, i))) { i++; continue; }
+    long j = i;
+    while (j < n && ident_c(ch(text, j))) j++;
+    const auto it = macros.find(sl(text, i, j));
+    if (it != macros.end()) {
+      out += sl(text, last, i) + it->second;
+      last = j;
+    }
+    i = j;
+  }
+  return out + sl(text, last, n);
+}
+
 std::string dynamic_shared_rewrite(const std::string &s);
 bool g_device_mode = false;  // Ruby $device
 bool g_hip_mode = false;     // --hip: included headers keep their text (no launch-bounds or dynamic-shared rewrite)
@@ -6375,6 +6510,7 @@ std::pair<std::string, std::vector<std::string>> device_tu(const std::string &te
   if (needed["sinf"] || needed["cosf"]) needed["__nfcxx_sincosf"] = true;
   if (needed["expm1f"] || needed["tanhf"]) needed["__nfcxx_expm1f"] = true;
   if (needed["log2f"]) needed["__float_as_uint"] = true;
+  if (needed["atan2f"] || needed["asinf"] || needed["acosf"]) needed["__nfcxx_atan2d"] = true;
   // The tiles of cooperative groups shuffle with the idx form (COOP_DEF uses __shfl_sync).
   if (needed["cg"] || needed["cooperative_groups"]) needed["__shfl_sync"] = true;
   // Names that share a text (the bf16 block of several names) emit it once.
@@ -8724,8 +8860,9 @@ int main(int argc, char **argv) {
     seen.clear();
     g_expanded = expand_includes(text, dirname_of(path), 0, seen);
   }
-  if (device) g_expanded = expand_table_macros(g_expanded);
+  if (device) g_expanded = expand_table_macros(expand_qualifier_macros(g_expanded));
   g_expanded = expand_declaration_macros(g_expanded);
+  g_expanded = split_choice_launches(g_expanded);
   if (g_host_instances) {
     refuse_template_launches(g_expanded);
   } else {
