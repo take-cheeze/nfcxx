@@ -118,8 +118,9 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   vector (`Dict` in `nfcast_py_impl.hpp`); strings are `std::string`; there are
   no inline small-dict or small-list forms, and no compacting layout. The heap is
   counted in bytes (`obj_size`) for `heap_limit`, but allocation never collects
-  and collection is a single mark-and-sweep at safe points — no generational or
-  incremental collector.
+  and collection is mark-and-sweep at safe points: a minor collection sweeps only
+  the young prefix since the last major and never finalizes, but marking is still
+  whole-heap and not incremental.
 - **Calls and returns beyond the fast paths.** `CALL_EX` has a fast path (above);
   native, host, type and generator
   calls, `__init__` (`R_INIT`) and `yield from` (`SEND`) are generic. There is no
@@ -132,9 +133,9 @@ The plan's Stage 2 is "lots of tweaks, rather than any headline improvement".
   direct subclasses of `object` with no property for the name in either dict,
   guarded by both dict versions; other instances go through `setattr`, which
   walks the type chain looking for a property on every store. Dict subscripts
-  already hit `dict_find` directly; string subscripts are generic.
-- **Bigints.** The int tag's overflow paths raise `OverflowError` instead of
-  widening to an arbitrary-precision integer (see `nfcast-py.md`, Next, item 2).
+  already hit `dict_find` directly; string subscripts go through the quickened
+  `BINARY_SUBSCR` form (ASCII interned, UTF-8 via `utf8_offset`).
+- **Bigints: done.** See the checklist entry: `K_BIG` widening behind the int64 overflow paths.
   This is the remainder of the plan's "improved performance for integers".
 - **The interpreter loop itself.** One switch over opcodes, with a safe-point
   check (`interrupt`/`gc_stress`) at the top of every iteration. There is no
@@ -147,11 +148,16 @@ The plan: a simple JIT for small regions first, then larger regions with better
 machine code. `tiers.md` calls these tiers 2 (small, hot regions) and 3 (larger,
 hottest regions, derived from tier 2).
 
-**Not started, and not possible as written.** Runtime code generation needs
-executable memory, which the wasm and PSP targets do not have, and a compiled
-region would have to stop at every suspension point and at every GC safe point,
-with the heap frame as its entry and exit state — a compiled region that can
-suspend is not a small region anymore.
+**Not possible as written.** Runtime code generation needs executable memory,
+which the wasm and PSP targets do not have, and a compiled region would have to
+stop at every suspension point and at every GC safe point, with the heap frame
+as its entry and exit state — a compiled region that can suspend is not a small
+region anymore. What exists is the first slice of the precompiled tier below:
+`tools/nfcast-py-lower` generates C++ for suspension-free code objects (the
+`Lowered` codegen API in `nfcast_py_impl.hpp`/`nfcast_py_vm.cpp`) and
+`tests/nfcast-py/lower_test.cpp` checks the generated code against the
+interpreter. The runtime dispatch hook (a `Code::lowered_fn` consulted on entry)
+and the remaining instruction set are still open.
 
 The nfcast-py route, recorded in `nfcast-py.md` under Specialization and Next,
 item 4, is a **precompiled tier**:
@@ -191,12 +197,21 @@ eligible for anything longer than a single call.
 
 - [x] Adaptive specializing interpreter: quickening, feedback, inline caches
 - [x] Small ints as tagged immediates; exception tables; heap frames
-- [ ] Generational/incremental GC; small-dict/small-list inline forms
-- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). Still generic: native/host/type/generator calls, `__init__`, `yield from`; no call inlining
+- [x] Generational GC (young-prefix minor collections; still whole-heap tracing, no incremental marking). Still open: small-dict/small-list inline forms
+- [x] `CALL_EX` fast path (Func-keyed, keyword keys validated against remaining slots). `LOAD_ATTR` caches the bound method for one exact `self`. `CALL` now has profiled fast paths for plain Native/Host callees and for Native behind a `K_BOUND` (no vector building); `__init__` enters an eligible Func directly. Still generic: type constructors beyond that, `yield from` (already resumes generators directly), and method inlining
 - [x] Feedback for all quickened forms except `LOAD_GLOBAL` (whose version guard already invalidates)
-- [x] String concatenation (`Q_STR`) and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: string repetition/`%`, mixed types, `STORE_GLOBAL`, string subscripts
-- [ ] Bigints behind the int overflow paths
-- [ ] Tier 0/1 split
-- [ ] Precompiled tier via nfcxx (the Stage 3/4 replacement)
-- [ ] Tier -1 profiling hook in quickening
-- [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp` (not in `run.sh`, so CI timing cannot flake)
+- [x] String concatenation (`Q_STR`), sequence repetition (`Q_REPEAT`), string subscripts and `STORE_ATTR` for plain instances (dict-version guarded). Still generic: mixed types, `STORE_GLOBAL` (already a bare dict_set_str)
+- [x] Bigints behind the int overflow paths (K_BIG: sign + base-2^32 limbs; arithmetic, shifts,
+      bitwise, floor div/mod, pow, comparisons, hash, repr, big literals and int() past int64; results
+      that fit shrink back to tagged ints; serialized in bytecode images)
+- [x] Tier 0/1 split: `Code::entries`/`tier` — feedback only until `State::tier_warm` (default 2)
+      entries, then promotion (stats.tier_promotions) allows cache installs at every quickening site
+- [x] Precompiled-tier seed, two parts: (1) compile-time inlining of pure leaf functions (no calls,
+      yields, cells or try blocks; names rebound at module level or decorated are excluded) — `nested-call`
+      went from ~5M to ~16M ops/s; (2) a build-time compiler, `tools/nfcast-py-compile`, writing checksummed
+      bytecode images for `State::exec_bytes`, so runtimes need not ship the parser/compiler. The full nfcxx
+      lowering of hot code objects to native C++ is still open
+- [x] Tier -1 profiling hook: `State::profile_counts` counts executions per instruction (`Code::counts`),
+      read back with `State::instruction_counts(fn)`; off by default, one flag check per dispatch
+- [x] Benchmark suite: `tests/nfcast-py/bench.sh` / `bench.cpp`, plus `bench.py` running the same
+      bodies under CPython/PyPy when present (not in `run.sh`, so CI timing cannot flake)

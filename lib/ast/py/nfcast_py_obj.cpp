@@ -273,6 +273,7 @@ static void trace(StateImpl* I, Obj* o) {
   switch (o->kind) {
     case K_STR:
     case K_RANGE:
+    case K_BIG:  // no heap children
       break;
     case K_LIST:
       for (Value& v : static_cast<List*>(o)->v) m(v);
@@ -424,6 +425,7 @@ void StateImpl::free_obj(Obj* o) {
     }
     case K_TASK: delete static_cast<Task*>(o); break;
     case K_VIEW: delete static_cast<View*>(o); break;
+    case K_BIG: delete static_cast<Big*>(o); break;
     case K_WRAP: delete static_cast<Wrap*>(o); break;
     case K_SUPER: delete static_cast<Super*>(o); break;
   }
@@ -463,7 +465,8 @@ std::size_t StateImpl::obj_size(Obj* o) {
     }
     case K_CODE: {
       Code* c = static_cast<Code*>(o);
-      return sizeof(Code) + cap_bytes(c->code) + cap_bytes(c->lines) + cap_bytes(c->consts) + cap_bytes(c->names) +
+      return sizeof(Code) + cap_bytes(c->code) + cap_bytes(c->lines) + cap_bytes(c->consts) + cap_bytes(c->counts) +
+             cap_bytes(c->names) +
              cap_bytes(c->varnames) + cap_bytes(c->cellvars) + cap_bytes(c->freevars) + cap_bytes(c->cell2arg) + cap_bytes(c->excs);
     }
     case K_CELL: return sizeof(Cell);
@@ -475,6 +478,7 @@ std::size_t StateImpl::obj_size(Obj* o) {
     case K_HOST: return sizeof(Host);
     case K_TASK: return sizeof(Task);
     case K_VIEW: return sizeof(View);
+    case K_BIG: return sizeof(Big) + cap_bytes(static_cast<Big*>(o)->limbs);
     case K_WRAP: return sizeof(Wrap);
     case K_SUPER: return sizeof(Super);
   }
@@ -515,7 +519,7 @@ void StateImpl::out_of_memory() {
   raise(e_memory, "");
 }
 
-void StateImpl::collect(bool finalize) {
+void StateImpl::collect(bool finalize, bool minor) {
   // Inline caches (Instr::cached) hold values, but they are not roots: a LOAD_GLOBAL cache must not keep a value
   // alive after the dict that held it drops it (that would defeat finalization of dropped generators). Clear every
   // cache before marking, so a cache is only ever used between two collections, while its versions still guard it.
@@ -525,8 +529,11 @@ void StateImpl::collect(bool finalize) {
         in.cache_ok = false;
         in.cached = Value();
         in.cache_key = nullptr;
+        in.cached_bound = Value();
+        in.bound_self = nullptr;
       }
-  S->stats.collections++;
+  if (minor) S->stats.minor_collections++;
+  else S->stats.collections++;
   auto drain = [this]() {
     while (!gray.empty()) {
       Obj* o = gray.back();
@@ -583,6 +590,38 @@ void StateImpl::collect(bool finalize) {
       close_queue.push_back(g);
     }
   }
+  if (minor) {
+    // A minor collection never finalizes: mark every listed generator (and its frame through the frame
+    // trace) so the young sweep cannot free one awaiting its close, then sweep only the young prefix.
+    for (Gen* g : fin_gens) mark_obj(g);
+    drain();
+    Obj** pp = &heap;
+    std::size_t kept = 0, freed = 0;
+    while (*pp && *pp != young_limit) {
+      Obj* o = *pp;
+      if (o->marked) {
+        o->marked = 0;
+        pp = &o->gcnext;
+        kept++;
+      } else {
+        *pp = o->gcnext;
+        bytes -= obj_size(o);
+        free_obj(o);
+        S->stats.frees++;
+        freed++;
+      }
+    }
+    for (Obj* o = *pp; o; o = o->gcnext) o->marked = 0;  // old segment: clear marks, free nothing
+    nobj -= freed;
+    // Restart the count from zero: counting survivors would re-trigger a minor on the next allocation
+    // whenever most young objects survive (deep recursion), tracing every root O(n^2) times.
+    (void)kept;
+    young_count = 0;
+    minor_wanted = false;
+    measured = heap;
+    interrupt = gc_wanted || drop_wanted || !close_queue.empty();
+    return;
+  }
   for (Gen* g : keep) mark_obj(g);
   for (Gen* g : close_queue) mark_obj(g);
   drain();
@@ -613,6 +652,9 @@ void StateImpl::collect(bool finalize) {
   gc_bytes = bytes * 2 > kGcMinBytes ? bytes * 2 : kGcMinBytes;
   if (S->heap_limit && gc_bytes > mem_ceiling()) gc_bytes = mem_ceiling();
   gc_wanted = false;
+  young_limit = heap;
+  young_count = 0;
+  minor_wanted = false;
   interrupt = !close_queue.empty() || drop_wanted;
 }
 
@@ -647,6 +689,7 @@ Type* StateImpl::type_of(Value v) {
     case K_HOST: return t_host;
     case K_TASK: return t_object;
     case K_VIEW: return t_view;
+    case K_BIG: return t_int;
     case K_WRAP: {
       WrapKind w = static_cast<Wrap*>(v.o)->wk;
       return w == W_STATIC ? t_staticmethod : w == W_CLASS ? t_classmethod : t_property;
@@ -745,6 +788,7 @@ bool StateImpl::hash(Value v, std::uint32_t& h) {
     case T_OBJ: break;
   }
   switch (v.o->kind) {
+    case K_BIG: h = static_cast<std::uint32_t>(big_hash(v)); return true;
     case K_STR: {
       Str* s = as_str(v);
       if (!s->hashed) {
@@ -786,6 +830,8 @@ static bool num_eq(Value a, Value b) {
 
 // Equality without user code (dict keys, `is`-like containers): instances compare by identity.
 static bool raw_eq(Value a, Value b) {
+  auto int_like = [](Value v) { return v.t == T_BOOL || v.t == T_INT || is_big(v); };
+  if (int_like(a) && int_like(b)) return big_cmp(a, b) == 0;
   bool an = a.t == T_BOOL || a.t == T_INT || a.t == T_FLOAT, bn = b.t == T_BOOL || b.t == T_INT || b.t == T_FLOAT;
   if (an || bn) return an && bn && num_eq(a, b);
   if (a.t != b.t) return false;
@@ -811,6 +857,8 @@ static bool raw_eq(Value a, Value b) {
 
 bool StateImpl::eq(Value a, Value b, bool& ok) {
   ok = true;
+  auto int_like = [](Value v) { return v.t == T_BOOL || v.t == T_INT || is_big(v); };
+  if (int_like(a) && int_like(b)) return big_cmp(a, b) == 0;
   bool an = a.t == T_BOOL || a.t == T_INT || a.t == T_FLOAT, bn = b.t == T_BOOL || b.t == T_INT || b.t == T_FLOAT;
   if (an || bn) return an && bn && num_eq(a, b);
   if (a.t != b.t) return false;
@@ -904,6 +952,7 @@ bool StateImpl::truthy(Value v, bool& ok) {
     case T_OBJ: break;
   }
   switch (v.o->kind) {
+    case K_BIG: return !static_cast<Big*>(v.o)->limbs.empty();
     case K_STR: return !as_str(v)->s.empty();
     case K_LIST: return !static_cast<List*>(v.o)->v.empty();
     case K_TUPLE: return !static_cast<Tuple*>(v.o)->v.empty();
@@ -1147,11 +1196,22 @@ bool StateImpl::contains(Value c, Value x, bool& ok) {
 }
 
 // ---- repr and str ---------------------------------------------------------------------------------------------------------
-static void repr_str(std::string_view s, std::string& out) {
+static void repr_str(std::string_view s, std::string& out, bool ascii = false) {
   bool sq = s.find('\'') != std::string_view::npos, dq = s.find('"') != std::string_view::npos;
   char q = sq && !dq ? '"' : '\'';
   out += q;
-  for (std::size_t k = 0; k < s.size(); k++) {
+  for (std::size_t k = 0; k < s.size();) {
+    if (ascii && static_cast<unsigned char>(s[k]) >= 0x80) {
+      std::size_t e = k;
+      std::uint32_t cp = utf8_get(s, e);
+      char b[16];
+      if (cp < 0x100) snprintf(b, sizeof b, "\\x%02x", cp);
+      else if (cp < 0x10000) snprintf(b, sizeof b, "\\u%04x", cp);
+      else snprintf(b, sizeof b, "\\U%08x", cp);
+      out += b;
+      k = e;
+      continue;
+    }
     unsigned char c = s[k];
     if (c == static_cast<unsigned char>(q) || c == '\\') {
       out += '\\';
@@ -1169,6 +1229,7 @@ static void repr_str(std::string_view s, std::string& out) {
     } else {
       out += static_cast<char>(c);
     }
+    k++;
   }
   out += q;
 }
@@ -1212,6 +1273,7 @@ bool StateImpl::repr(Value v, std::string& out) {
   }
   Obj* o = v.o;
   switch (o->kind) {
+    case K_BIG: out += big_repr(v); return true;
     case K_STR: repr_str(as_str(v)->s, out); return true;
     case K_LIST:
     case K_TUPLE: {
@@ -1661,7 +1723,82 @@ bool format_spec(StateImpl* I, Value v, std::string_view spec, std::string& out)
 }
 
 // ---- % formatting -------------------------------------------------------------------------------------------------------------
-bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string& out) {
+// Parse a %-format string into parts. Syntax only: argument-count and mapping errors are raised at
+// render time, since they depend on the runtime argument value.
+static bool parse_format(StateImpl* I, std::string_view fmt, std::vector<FmtPart>& parts) {
+  std::string literal;
+  auto flush = [&]() {
+    if (!literal.empty()) {
+      FmtPart p;
+      p.literal = true;
+      p.text = literal;
+      parts.push_back(std::move(p));
+      literal.clear();
+    }
+  };
+  for (std::size_t p = 0; p < fmt.size();) {
+    if (fmt[p] != '%') {
+      literal += fmt[p++];
+      continue;
+    }
+    flush();
+    p++;
+    if (p >= fmt.size()) {
+      I->raise(I->e_value, "incomplete format");
+      return false;
+    }
+    FmtPart part;
+    if (fmt[p] == '(') {
+      std::size_t e = fmt.find(')', p);
+      if (e == std::string_view::npos) {
+        I->raise(I->e_value, "incomplete format");
+        return false;
+      }
+      part.mapping = true;
+      part.key = fmt.substr(p + 1, e - p - 1);
+      p = e + 1;
+    }
+    while (p < fmt.size() && strchr("-+ #0", fmt[p])) part.flags += fmt[p++];
+    if (p < fmt.size() && fmt[p] == '*') {
+      part.star_width = true;
+      p++;
+    } else {
+      while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p])))
+        part.width = add_digit(part.width < 0 ? 0 : part.width, fmt[p++]);
+    }
+    if (p < fmt.size() && fmt[p] == '.') {
+      p++;
+      part.prec = 0;
+      if (p < fmt.size() && fmt[p] == '*') {
+        part.star_prec = true;
+        p++;
+      } else {
+        while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) part.prec = add_digit(part.prec, fmt[p++]);
+      }
+    }
+    while (p < fmt.size() && strchr("hlL", fmt[p])) p++;
+    if (p >= fmt.size()) {
+      I->raise(I->e_value, "incomplete format");
+      return false;
+    }
+    char t = fmt[p];
+    part.index = static_cast<int>(p);
+    p++;
+    if (t == '%') {
+      FmtPart pct;
+      pct.literal = true;
+      pct.text = "%";
+      parts.push_back(std::move(pct));
+      continue;
+    }
+    part.conv = t;
+    parts.push_back(std::move(part));
+  }
+  flush();
+  return true;
+}
+
+static bool render_format(StateImpl* I, const std::vector<FmtPart>& parts, Value args, std::string& out) {
   std::vector<Value> items;
   Dict* mapping = nullptr;
   if (is_kind(args, K_TUPLE)) {
@@ -1672,27 +1809,27 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
   }
   std::size_t ai = 0;
   bool used_mapping = false;
-  for (std::size_t p = 0; p < fmt.size();) {
-    char c = fmt[p];
-    if (c != '%') {
-      out += c;
-      p++;
-      continue;
-    }
-    p++;
-    if (p >= fmt.size()) {
-      I->raise(I->e_value, "incomplete format");
+  auto next_arg = [&](Value& out_v) -> bool {
+    if (ai >= items.size()) {
+      I->raise(I->e_type, "not enough arguments for format string");
       return false;
+    }
+    out_v = items[ai++];
+    return true;
+  };
+  for (const FmtPart& part : parts) {
+    if (part.literal) {
+      out += part.text;
+      continue;
     }
     Value arg;
     bool have = false;
-    if (fmt[p] == '(') {
-      std::size_t e = fmt.find(')', p);
-      if (e == std::string_view::npos || !mapping) {
+    if (part.mapping) {
+      if (!mapping) {
         I->raise(I->e_type, "format requires a mapping");
         return false;
       }
-      Value key = vobj(I->new_str(fmt.substr(p + 1, e - p - 1)));
+      Value key = vobj(I->new_str(part.key));
       bool ok;
       if (!I->dict_get(mapping, key, arg, ok)) {
         if (ok) {
@@ -1703,47 +1840,20 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
       }
       have = true;
       used_mapping = true;
-      p = e + 1;
     }
-    std::string flags;
-    while (p < fmt.size() && strchr("-+ #0", fmt[p])) flags += fmt[p++];
-    int width = -1, prec = -1;
-    auto next_arg = [&](Value& out_v) -> bool {
-      if (ai >= items.size()) {
-        I->raise(I->e_type, "not enough arguments for format string");
-        return false;
-      }
-      out_v = items[ai++];
-      return true;
-    };
-    if (p < fmt.size() && fmt[p] == '*') {
+    const std::string& flags = part.flags;
+    int width = part.width, prec = part.prec;
+    if (part.star_width) {
       Value w;
       if (!next_arg(w)) return false;
       width = static_cast<int>(w.i > 100000000 ? 100000000 : w.i < -100000000 ? -100000000 : w.i);
-      p++;
     }
-    while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) width = add_digit(width < 0 ? 0 : width, fmt[p++]);
-    if (p < fmt.size() && fmt[p] == '.') {
-      p++;
-      prec = 0;
-      if (p < fmt.size() && fmt[p] == '*') {
-        Value w;
-        if (!next_arg(w)) return false;
-        prec = static_cast<int>(w.i);
-        p++;
-      }
-      while (p < fmt.size() && isdigit(static_cast<unsigned char>(fmt[p]))) prec = add_digit(prec, fmt[p++]);
+    if (part.star_prec) {
+      Value w;
+      if (!next_arg(w)) return false;
+      prec = static_cast<int>(w.i);
     }
-    while (p < fmt.size() && strchr("hlL", fmt[p])) p++;
-    if (p >= fmt.size()) {
-      I->raise(I->e_value, "incomplete format");
-      return false;
-    }
-    char t = fmt[p++];
-    if (t == '%') {
-      out += '%';
-      continue;
-    }
+    char t = part.conv;
     if (!have && !next_arg(arg)) return false;
     std::string body;
     bool left = flags.find('-') != std::string::npos;
@@ -1756,8 +1866,16 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
         zero = false;
         break;
       case 'r':
-      case 'a':
         if (!I->repr(arg, body)) return false;
+        if (prec >= 0) body = body.substr(0, utf8_offset(body, prec));
+        zero = false;
+        break;
+      case 'a':
+        if (is_kind(arg, K_STR)) {
+          repr_str(as_str(arg)->s, body, true);
+        } else if (!I->repr(arg, body)) {
+          return false;
+        }
         if (prec >= 0) body = body.substr(0, utf8_offset(body, prec));
         zero = false;
         break;
@@ -1824,7 +1942,7 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
         break;
       }
       default:
-        I->raise_fmt(I->e_value, "unsupported format character '%c' (0x%x) at index %d", t, t, static_cast<int>(p - 1));
+        I->raise_fmt(I->e_value, "unsupported format character '%c' (0x%x) at index %d", t, t, part.index);
         return false;
     }
     std::int64_t len = utf8_len(body) + static_cast<std::int64_t>(sign.size());
@@ -1842,6 +1960,20 @@ bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string&
     return false;
   }
   return true;
+}
+
+bool percent_format(StateImpl* I, Str* fmt_str, Value args, std::string& out) {
+  auto it = I->fmt_cache.find(fmt_str);
+  if (it == I->fmt_cache.end()) {
+    std::vector<FmtPart> parts;
+    if (!parse_format(I, fmt_str->s, parts)) return false;
+    it = I->fmt_cache.emplace(fmt_str, std::move(parts)).first;
+  }
+  return render_format(I, it->second, args, out);
+}
+
+bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string& out) {
+  return percent_format(I, I->intern(fmt), args, out);
 }
 
 // ---- the public value API ---------------------------------------------------------------------------------------------------

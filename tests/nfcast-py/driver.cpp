@@ -12,9 +12,10 @@
 
 int main(int argc, char** argv) {
   bool bytes = argc > 2 && std::string(argv[1]) == "--bytes";
-  if (bytes) argv++;
+  bool image = argc > 2 && std::string(argv[1]) == "--image";
+  if (bytes || image) argv++;
   if (argc < 2) {
-    fprintf(stderr, "usage: %s [--bytes] FILE.py\n", argv[0]);
+    fprintf(stderr, "usage: %s [--bytes | --image] FILE\n", argv[0]);
     return 2;
   }
   std::ifstream in(argv[1], std::ios::binary);
@@ -35,6 +36,10 @@ int main(int argc, char** argv) {
       image = C.compile_to_bytes(ss.str(), argv[1], &r);
     }
     if (!image.empty()) r = S.exec_bytes(image.data(), image.size());
+  } else if (image) {
+    std::string text = ss.str();  // one temporary: iterators from two ss.str() calls would not mix
+    std::vector<std::uint8_t> data(text.begin(), text.end());
+    r = S.exec_bytes(data.data(), data.size());
   } else {
     r = S.exec(ss.str(), argv[1]);
   }

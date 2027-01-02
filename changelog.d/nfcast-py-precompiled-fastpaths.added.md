@@ -1,0 +1,1 @@
+nfcast-py: native/Host and bound-native CALL fast paths (profiled, no argument-vector building), a direct-enter __init__ fast path, and tools/nfcast-py-compile: a build-time compiler writing checksummed bytecode images for State::exec_bytes (precompiled tier). Driver gains --image.

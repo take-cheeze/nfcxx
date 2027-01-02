@@ -22,6 +22,18 @@
 namespace nfcast {
 namespace py {
 
+// Bigints (nfcast_py_big.cpp), behind the int64 overflow paths.
+Value parse_big_digits(StateImpl* I, std::string_view digits, int base);
+bool parse_big_str(StateImpl* I, std::string_view s, int base, Value& out);
+Value make_big(StateImpl* I, bool neg, std::vector<std::uint32_t> limbs);  // normalizes; shrinks to int64 when it fits
+bool is_big(Value v);
+int big_binop(StateImpl* I, int op, Value a, Value b, Value& out);  // 0 handled, 1 error raised
+int big_cmp(Value a, Value b);                                      // int/bool/big operands: -1, 0 or 1
+std::uint64_t big_hash(Value v);
+std::string big_repr(Value v);
+double big_to_double(Value v);
+bool big_as_i64(Value v, std::int64_t& out);
+
 enum OKind : std::uint8_t {
   K_STR,
   K_LIST,
@@ -44,7 +56,8 @@ enum OKind : std::uint8_t {
   K_TASK,
   K_VIEW,
   K_WRAP,
-  K_SUPER
+  K_SUPER,
+  K_BIG  // arbitrary-precision int: sign + magnitude, little-endian base 2^32 (nfcast_py_big.cpp)
 };
 
 struct Obj {
@@ -58,6 +71,7 @@ struct Dict;
 struct Code;
 struct Frame;
 struct Gen;
+struct FmtPart;
 struct Func;
 
 struct Str : Obj {
@@ -73,6 +87,11 @@ struct List : Obj {
 };
 struct Tuple : Obj {
   std::vector<Value> v;
+};
+
+struct Big : Obj {
+  bool neg = false;
+  std::vector<std::uint32_t> limbs;  // magnitude, little-endian; empty == zero
 };
 
 // An insertion-ordered hash table (also the set): ENTRIES in order, a removed entry's key is null; INDEX maps a probe
@@ -142,6 +161,11 @@ struct Instr {
   void* cache_key = nullptr;
   std::uint64_t ver[2] = {};
   bool cache_ok = false;
+  // Bound-method cache for the LOAD_ATTR forms: the Bound built by bind() for one exact self object, so a
+  // hot attribute load on the same object does not allocate a fresh Bound per hit (as CPython caches them).
+  // Guarded by the same versions as `cached` plus bound_self identity; cleared with the other caches.
+  Value cached_bound;
+  Obj* bound_self = nullptr;
 };
 
 struct Code : Obj {
@@ -156,6 +180,11 @@ struct Code : Obj {
   int argcount = 0, kwonlycount = 0;
   std::uint32_t flags = 0;
   int stacksize = 0;
+  // Tier 0/1: entries counts frame entries; tier 0 records feedback only, tier 1 may install caches.
+  int entries = 0, tier = 0;
+  // Tier -1: per-instruction execution counts, empty unless State::profile_counts is on (then sized on
+  // first counted execution). Plain counters, not roots: the collector neither marks nor clears them.
+  std::vector<std::uint64_t> counts;
   Str* name = nullptr;
   Str* qualname = nullptr;
   Str* filename = nullptr;
@@ -361,7 +390,8 @@ enum CmpOp : std::uint8_t { C_LT, C_LE, C_EQ, C_NE, C_GT, C_GE, C_IN, C_NOTIN, C
 // CALL, and FOR_ITER inlined over a range or a list.
 enum Quick : std::uint8_t { Q_NONE = 0, Q_INT, Q_FLOAT, Q_GENERIC, Q_GLOBAL, Q_ATTR, Q_CALL, Q_ITER_LIST, Q_ITER_RANGE,
                              Q_PROFILE, Q_CALL_BOUND, Q_SUBSCR_SEQ, Q_CALL_KW, Q_ATTR_GENERIC, Q_CALL_EX, Q_STR,
-                             Q_STORE_INST };
+                             Q_STORE_INST, Q_REPEAT, Q_NATIVE, Q_BOUND_NATIVE };  // Q_REPEAT: sequence * int;
+                             // Q_NATIVE: a cached Native/Host; Q_BOUND_NATIVE: a cached Native behind a K_BOUND
 
 // ---- the state --------------------------------------------------------------------------------------------------------
 struct NamedType {
@@ -390,6 +420,15 @@ struct StateImpl {
   std::deque<Gen*> close_queue;   // unreachable ones to close
   bool interrupt = false;         // the evaluator checks at its safe points
   bool gc_wanted = false;
+  // Generational collection: the heap list is newest-first, so the objects allocated since the last major
+  // collection are the prefix above young_limit (the head at that collection). A minor collection traces
+  // the roots as usual but sweeps only that prefix and never finalizes generators; a major collection
+  // sweeps everything and resets the watermark. young_count counts the prefix (survivors after a minor).
+  std::unordered_map<Str*, std::vector<FmtPart>> fmt_cache;  // parsed %-format strings, keyed by identity
+  Obj* young_limit = nullptr;
+  std::size_t young_count = 0;
+  bool minor_wanted = false;
+  static const std::size_t kMinorYoung = 1024;
   // A value that may have been a generator's last reference was dropped in a frame of depth drop_depth: the collection
   // that finds it waits until control is back at that depth (a call's arguments are dropped before the callee runs).
   bool drop_wanted = false;
@@ -444,6 +483,7 @@ struct StateImpl {
     o->gcnext = heap;
     heap = o;
     if (++nobj > threshold) gc_wanted = true;
+    if (++young_count >= kMinorYoung) minor_wanted = true;
     interrupt = true;  // the safe point measures it
     return o;
   }
@@ -479,7 +519,7 @@ struct StateImpl {
   Value mk_tuple(std::initializer_list<Value> xs);
 
   // GC
-  void collect(bool finalize);
+  void collect(bool finalize, bool minor = false);
   void mark(Value v);
   void mark_obj(Obj* o);
   std::vector<Obj*> gray;
@@ -528,6 +568,8 @@ struct StateImpl {
   Result finish(Task* t);
   Frame* call_frame(Value fn, const std::vector<Value>& args);
   Frame* code_frame(Code* c);  // a module or eval frame over the globals
+  Frame* call_frame(Func* fn, const std::vector<Value>& args);  // a function frame with args bound, for lowered entry points
+  Value lowered_result;  // result of a lowered entry point run without a caller frame
   Value builtin_gen_close(Gen* g, Value& out);
   void run_finalizers();
   Result run_code(Code* c);
@@ -560,7 +602,47 @@ struct StateImpl {
 // number and string helpers (nfcast_py_obj.cpp)
 std::string float_repr(double d);
 bool format_spec(StateImpl* I, Value v, std::string_view spec, std::string& out);
+enum St { ST_OK, ST_ERR, ST_SUSPEND };
+
+// Generated by tools/nfcast-py-lower for a set of hot code objects: dispatch on f->code->qualname;
+// ST_ERR (exc unset) when no lowered form exists. nfcast_py_lowered_names lists the lowered qualnames.
+St nfcast_py_lowered(StateImpl* I, Frame* f);
+const char* const* nfcast_py_lowered_names();
+
+// Codegen API for lowered (generated C++) code objects: generated functions operate on the frame's
+// stack directly and call these for operations the lowering does not inline. Lowered code contains
+// no calls, yields or exception regions, so it never suspends; a helper returning false has raised.
+struct Lowered {
+  static void push(Frame* f, Value v);
+  static Value pop(Frame* f);
+  static bool binop(StateImpl* I, Frame* f, int op, Value a, Value b, bool inplace = false);  // pushes the result
+  static bool compare(StateImpl* I, Frame* f, int op, Value a, Value b);  // pushes a bool
+  static bool unary(StateImpl* I, Frame* f, int op, Value a);             // NEG/POS/NOT/INVERT, pushes
+  static bool truthy(StateImpl* I, Value v, bool& out);
+  static bool get_iter(StateImpl* I, Frame* f, Value v);                  // pushes an iterator
+  static bool range_iter(StateImpl* I, Frame* f, int n);                   // pops n int args (1..3), pushes a range iterator
+  static bool for_iter(StateImpl* I, Frame* f, Value& out);               // top is the iterator: pushes the next item, or pops it and returns false when exhausted
+  static bool build_list(StateImpl* I, Frame* f, int n);                  // pops n values, pushes a list
+  static bool build_tuple(StateImpl* I, Frame* f, int n);                 // pops n values, pushes a tuple
+  static St finish(StateImpl* I, Frame* f, Value v);                      // RETURN_VALUE: deliver to the caller, or record I->lowered_result when there is none
+};
+
+// One parsed piece of a %-format string (nfcast_py_obj.cpp): a literal run, or a conversion. Parsing is
+// cached per Str* in StateImpl::fmt_cache; rendering is runtime-dependent (argument count, mapping).
+struct FmtPart {
+  bool literal = false;
+  std::string text;  // literal run
+  bool mapping = false;
+  std::string key;
+  std::string flags;
+  int width = -1, prec = -1;
+  bool star_width = false, star_prec = false;
+  char conv = 0;
+  int index = 0;  // position of the conversion character in the format string
+};
 bool percent_format(StateImpl* I, std::string_view fmt, Value args, std::string& out);
+bool percent_format(StateImpl* I, Str* fmt_str, Value args, std::string& out);  // cached parse
+
 bool str_to_int(std::string_view s, int base, std::int64_t& out);
 bool str_to_float(std::string_view s, double& out);
 std::uint32_t hash_bytes(std::string_view s);

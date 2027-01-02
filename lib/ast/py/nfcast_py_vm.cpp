@@ -17,11 +17,15 @@ int str_to_int_code(std::string_view s, int base, std::int64_t& out);
 
 namespace {
 
-enum St { ST_OK, ST_ERR, ST_SUSPEND };
+
 
 inline bool both_int(Value a, Value b) { return (a.t == T_INT || a.t == T_BOOL) && (b.t == T_INT || b.t == T_BOOL); }
 inline bool is_num(Value a) { return a.t == T_INT || a.t == T_BOOL || a.t == T_FLOAT; }
-inline double as_dbl(Value a) { return a.t == T_FLOAT ? a.d : static_cast<double>(a.i); }
+inline double as_dbl(Value a) {
+  if (a.t == T_FLOAT) return a.d;
+  if (is_big(a)) return big_to_double(a);
+  return static_cast<double>(a.i);
+}
 
 const char* binop_sym(int op) {
   static const char* s[] = {"+", "-", "*", "/", "//", "%", "** or pow()", "<<", ">>", "&", "|", "^", "@"};
@@ -35,7 +39,7 @@ const char* cmp_sym(int op) {
 }  // namespace
 
 // ---- arithmetic ------------------------------------------------------------------------------------------------------------
-// 0: done, 1: raised, 2: not a built-in combination (an instance may define the operator)
+// 0: done, 1: raised, 2: overflow (caller widens to a bigint); not a built-in combination (an instance may define the operator)
 static int int_pow(StateImpl* I, std::int64_t b, std::int64_t e, Value& out) {
   if (e < 0) {
     if (b == 0) {
@@ -56,8 +60,7 @@ static int int_pow(StateImpl* I, std::int64_t b, std::int64_t e, Value& out) {
   out = Value::integer(r);
   return 0;
 over:
-  I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
-  return 1;
+  return 2;  // overflow: the caller widens to a bigint instead of raising
 }
 
 static void float_divmod(double vx, double wx, double& floordiv, double& mod) {
@@ -116,19 +119,25 @@ static int seq_repeat(StateImpl* I, Value seq, std::int64_t n, Value& out) {
 }
 
 int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inplace) {
+  if (is_big(a) || is_big(b)) {
+    if (is_big(a) && b.t == T_FLOAT) goto numeric;
+    if (is_big(b) && a.t == T_FLOAT) goto numeric;
+    if (a.t == T_INT || a.t == T_BOOL || is_big(a)) return big_binop(I, op, a, b, out);
+    if (b.t == T_INT || b.t == T_BOOL || is_big(b)) return big_binop(I, op, a, b, out);
+  }
   if (both_int(a, b)) {
     std::int64_t x = a.i, y = b.i, r;
     switch (op) {
       case B_ADD:
-        if (__builtin_add_overflow(x, y, &r)) break;
+        if (__builtin_add_overflow(x, y, &r)) return big_binop(I, op, a, b, out);
         out = Value::integer(r);
         return 0;
       case B_SUB:
-        if (__builtin_sub_overflow(x, y, &r)) break;
+        if (__builtin_sub_overflow(x, y, &r)) return big_binop(I, op, a, b, out);
         out = Value::integer(r);
         return 0;
       case B_MUL:
-        if (__builtin_mul_overflow(x, y, &r)) break;
+        if (__builtin_mul_overflow(x, y, &r)) return big_binop(I, op, a, b, out);
         out = Value::integer(r);
         return 0;
       case B_TRUEDIV:
@@ -149,7 +158,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
             out = Value::integer(0);
             return 0;
           }
-          break;
+          return big_binop(I, op, a, b, out);  // 2^63
         }
         std::int64_t q = x / y, m = x % y;
         if (m != 0 && ((m < 0) != (y < 0))) {
@@ -159,8 +168,12 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
         out = Value::integer(op == B_FLOORDIV ? q : m);
         return 0;
       }
-      case B_POW:
-        return int_pow(I, x, y, out);
+      case B_POW: {
+        int pr = int_pow(I, x, y, out);
+        if (pr == 0) return 0;
+        if (pr == 2) return big_binop(I, op, a, b, out);
+        return 1;
+      }
       case B_LSHIFT:
         if (y < 0) {
           I->raise(I->e_value, "negative shift count");
@@ -170,7 +183,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
           out = Value::integer(0);
           return 0;
         }
-        if (y >= 63 || (x > 0 ? x > (INT64_MAX >> y) : x < (INT64_MIN >> y))) break;
+        if (y >= 63 || (x > 0 ? x > (INT64_MAX >> y) : x < (INT64_MIN >> y))) return big_binop(I, op, a, b, out);
         out = Value::integer(static_cast<std::int64_t>(static_cast<std::uint64_t>(x) << y));
         return 0;
       case B_RSHIFT:
@@ -192,9 +205,8 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
       default:
         goto unsupported;
     }
-    I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
-    return 1;
   }
+ numeric:
   if (is_num(a) && is_num(b)) {
     double x = as_dbl(a), y = as_dbl(b);
     switch (op) {
@@ -249,7 +261,7 @@ int binop_builtin(StateImpl* I, int op, Value a, Value b, Value& out, bool inpla
       if (op == B_MUL && b.is_int()) return seq_repeat(I, a, b.i, out);
       if (op == B_MOD) {
         std::string r;
-        if (!percent_format(I, as_str(a)->s, b, r)) return 1;
+        if (!percent_format(I, as_str(a), b, r)) return 1;
         out = vobj(I->new_str(r));
         return 0;
       }
@@ -1332,6 +1344,7 @@ struct VM {
         a2.reserve(n + 1);
         a2.push_back(b->self);
         a2.insert(a2.end(), args, args + n);
+        if (nkw == 0) return call(b->fn, a2.data(), n + 1, nullptr, nullptr, 0, rk, aux);
         std::vector<Value> kn(kwn, kwn + nkw), kv(kwv, kwv + nkw);
         return call(b->fn, a2.data(), n + 1, kn.data(), kv.data(), nkw, rk, aux);
       }
@@ -1369,6 +1382,12 @@ struct VM {
   }
 
   St enter(Frame* nf, RetKind rk, Value aux) {
+    if (nf->code) {
+      if (++nf->code->entries >= I->S->tier_warm && nf->code->tier == 0) {
+        nf->code->tier = 1;
+        I->S->stats.tier_promotions++;
+      }
+    }
     nf->back = f;
     nf->ret = rk;
     nf->ret_aux = aux;
@@ -1410,6 +1429,20 @@ struct VM {
         return ST_ERR;
       }
       return deliver(rk, aux, self);
+    }
+    if (rk == R_NORMAL && nkw == 0 && is_kind(init, K_FUNC) && call_eligible(static_cast<Func*>(init.o), n + 1)) {
+      // __init__ fast path: enter the frame directly, as the CALL fast paths do, instead of building
+      // argument vectors and re-entering through call().
+      Func* fu = static_cast<Func*>(init.o);
+      Frame* nf = new_frame(fu->code, fu, fu->globals);
+      nf->r[0] = self;
+      for (int k = 0; k < n; k++) nf->r[static_cast<std::size_t>(1 + k)] = args[k];
+      for (std::size_t k = 0; k < fu->code->cell2arg.size(); k++)
+        if (fu->code->cell2arg[k] >= 0) {
+          nf->cells[k]->v = nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])];
+          nf->r[static_cast<std::size_t>(fu->code->cell2arg[k])] = Value::null();
+        }
+      return enter(nf, R_INIT, self);
     }
     std::vector<Value> a2;
     a2.push_back(self);
@@ -1683,6 +1716,16 @@ struct VM {
   }
 
   St compare(int op, Value a, Value b) {
+    if (op >= C_LT && op <= C_GE) {  // bigints against ints: compare in arbitrary precision
+      auto int_like = [](Value v) { return v.t == T_INT || v.t == T_BOOL || is_big(v); };
+      if (int_like(a) && int_like(b) && (is_big(a) || is_big(b))) {
+        int c = big_cmp(a, b);
+        bool r = op == C_LT ? c < 0 : op == C_LE ? c <= 0 : op == C_EQ ? c == 0 :
+                 op == C_NE ? c != 0 : op == C_GT ? c > 0 : c >= 0;
+        push(Value::boolean(r));
+        return ST_OK;
+      }
+    }
     switch (op) {
       case C_IS:
       case C_ISNOT: {
@@ -1865,21 +1908,25 @@ struct VM {
 
   // ---- feedback before speculation (docs/notes/ast.md, "Feedback") ----
   // Operand class for a binary op: 0 int (both ints/bools), 1 float (both numbers, a float among them),
-  // 2 str (both strings: only concatenation specializes), -1 other.
+  // 2 str (both strings: only concatenation specializes), 3 sequence repetition (a str/list/tuple and an int,
+  // either order), -1 other.
+  static bool is_intv(Value v) { return v.t == T_INT || v.t == T_BOOL; }
   static int fb_class(Value a, Value b) {
     if (both_int(a, b)) return 0;
     if (is_num(a) && is_num(b) && (a.t == T_FLOAT || b.t == T_FLOAT)) return 1;
     if (is_kind(a, K_STR) && is_kind(b, K_STR)) return 2;
+    auto is_seq = [](Value v) { return is_kind(v, K_STR) || is_kind(v, K_LIST) || is_kind(v, K_TUPLE); };
+    if ((is_seq(a) && is_intv(b)) || (is_intv(a) && is_seq(b))) return 3;
     return -1;
   }
   void fb_install(Instr& q) {
-    q.aux = q.ver[0] == 0 ? Q_INT : q.ver[0] == 1 ? Q_FLOAT : Q_STR;
+    q.aux = q.ver[0] == 0 ? Q_INT : q.ver[0] == 1 ? Q_FLOAT : q.ver[0] == 2 ? Q_STR : Q_REPEAT;
     I->S->stats.quickened++;
     I->S->stats.speculations_installed++;
   }
   // One observation at an unquickened or profiling instruction. Installs the specialized form once
   // feedback_warm observations agree; a non-numeric or disagreeing observation gives up (not a deopt).
-  void fb_record(Instr& q, Value a, Value b) {
+  void fb_record(Instr& q, Value a, Value b, bool tier1) {
     int cls = fb_class(a, b);
     I->S->stats.feedback_records++;
     if (cls < 0) {
@@ -1899,7 +1946,7 @@ struct VM {
     } else {
       q.cache++;
     }
-    if (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm)) fb_install(q);
+    if (tier1 && (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm))) fb_install(q);
   }
   // A guard failure at a specialized instruction: a deopt. Numeric operands of the other class send it back to
   // profiling (at most reprofile_max times); anything else (strings included, as in ast.md), or the bound,
@@ -1909,7 +1956,7 @@ struct VM {
     int cls = fb_class(a, b);
     if (cls < 0 || cls == 2 || I->S->feedback_warm <= 1 || q.ver[1] >= static_cast<std::uint64_t>(I->S->reprofile_max)) {
       q.aux = Q_GENERIC;
-      if (cls == 0 || cls == 1) I->S->stats.feedback_generic++;
+      if (cls == 0 || cls == 1 || cls == 3) I->S->stats.feedback_generic++;
       return;
     }
     q.ver[1]++;
@@ -1937,7 +1984,9 @@ struct VM {
       }
       case B_POW: {
         Value out;
-        return int_pow(I, x, y, out) == 0 ? (push(out), 0) : -1;
+        int pr = int_pow(I, x, y, out);
+        if (pr == 0) { push(out); return 0; }
+        return pr == 2 ? 1 : -1;  // overflow: generic widens to a bigint
       }
       case B_LSHIFT:
         if (y < 0) return 1;  // generic raises ValueError
@@ -1971,7 +2020,7 @@ struct VM {
   // Func...) gives up to Q_GENERIC. cache_form says Q is already a taken cache form, so a generic call
   // reaching here is a guard failure: a deopt, not a first observation. Returns true when the caller
   // should take the cache now (re-taking after a collect-clear is silent, not a deopt).
-  bool call_profile(Instr& q, int kind, bool cache_form) {
+  bool call_profile(Instr& q, int kind, bool cache_form, bool tier1) {
     if (kind < 0) {
       if (q.aux == Q_NONE || q.aux == Q_PROFILE) { q.aux = Q_GENERIC; I->S->stats.feedback_generic++; }
       else if (cache_form && q.cache_ok) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
@@ -2006,13 +2055,13 @@ struct VM {
     } else {
       q.cache++;
     }
-    return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
+    return tier1 && (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm));
   }
   // Feedback for LOAD_ATTR, as call_profile is for calls: profile cacheability (found in the immediate
   // type dict, no property, no instance-dict shadow) for feedback_warm agreeing observations before
   // taking the cache, and re-profile on a guard failure at most reprofile_max times. A non-cacheable
   // observation gives up to Q_GENERIC. Returns true when the caller should take the cache now.
-  bool attr_profile(Instr& q, bool cacheable, bool cache_form) {
+  bool attr_profile(Instr& q, bool cacheable, bool cache_form, bool tier1) {
     if (!cacheable) {
       if (q.aux == Q_NONE || q.aux == Q_PROFILE) { q.aux = Q_GENERIC; I->S->stats.feedback_generic++; }
       else if (cache_form && q.cache_ok) { q.aux = Q_GENERIC; I->S->stats.deopts++; }
@@ -2042,7 +2091,7 @@ struct VM {
     } else {
       q.cache++;
     }
-    return I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm);
+    return tier1 && (I->S->feedback_warm <= 1 || q.cache >= static_cast<std::uint16_t>(I->S->feedback_warm));
   }
   // A CALL cache is sound for a Func whose binding shape is fixed at MAKE_FUNCTION: no *args/**kwargs, no
   // keyword-only or defaults, exact arity, not a generator.
@@ -2050,10 +2099,24 @@ struct VM {
     return !(fu->code->flags & (CO_VARARGS | CO_VARKW | CO_GENERATOR)) && fu->code->kwonlycount == 0 &&
            fu->defaults.empty() && !fu->kwdefaults && fu->code->argcount == argc;
   }
-  // Inline a[i] for a list/tuple at an int index: 0 handled (pushed), 1 not applicable (kind/index type),
-  // -1 out of bounds (generic raises IndexError).
+  // Inline a[i] for a list/tuple/string at an int index: 0 handled (pushed), 1 not applicable (kind/index
+  // type), -1 out of bounds (generic raises IndexError).
   int seq_subscr(Value o, Value k, Value& out) {
     if (k.t != T_INT) return 1;  // bool keys are T_BOOL, not T_INT: generic handles them
+    if (is_kind(o, K_STR)) {
+      Str* s = as_str(o);
+      std::int64_t len = I->str_len(s);
+      std::int64_t i = k.i < 0 ? k.i + len : k.i;
+      if (i < 0 || i >= len) return -1;
+      if (I->str_len(s) == static_cast<std::int64_t>(s->s.size()))
+        out = vobj(I->intern(std::string_view(s->s).substr(static_cast<std::size_t>(i), 1)));
+      else {
+        std::size_t b = utf8_offset(s->s, static_cast<std::size_t>(i)), e = b;
+        utf8_get(s->s, e);
+        out = vobj(I->new_str(std::string_view(s->s).substr(b, e - b)));
+      }
+      return 0;
+    }
     const std::vector<Value>* xs = nullptr;
     if (is_kind(o, K_LIST)) xs = &static_cast<List*>(o.o)->v;
     else if (is_kind(o, K_TUPLE)) xs = &static_cast<Tuple*>(o.o)->v;
@@ -2086,6 +2149,11 @@ St VM::run() {
       if (I->nest == 0 && (I->gc_wanted || I->S->gc_stress || drop_due)) {
         I->collect(true);
         I->drop_wanted = false;
+      } else if (I->nest == 0 && I->minor_wanted) {
+        // A minor collection suffices while the major threshold is not due: it sweeps only the young
+        // prefix and never finalizes, so gc_stress (which must finalize at every safe point) takes the
+        // major path above instead.
+        I->collect(false, true);
       }
       // Past the limit after a collection (or in a nested run, which cannot collect): the next instruction raises.
       if (I->S->heap_limit && I->bytes > I->mem_ceiling() && !t->aborting) {
@@ -2112,6 +2180,10 @@ St VM::run() {
     {
       Code* code = f->code;
       Instr in = code->code[f->pc++];
+      if (I->S->profile_counts) {
+        if (code->counts.size() < code->code.size()) code->counts.assign(code->code.size(), 0);
+        code->counts[f->pc - 1]++;
+      }
       switch (in.op) {
         case NOP:
           break;
@@ -2200,13 +2272,15 @@ St VM::run() {
           }
           Value v;
           if (!load_global(code->names[in.arg], v)) ERR;
-          if (q.aux == Q_GLOBAL && q.cache_ok) I->S->stats.deopts++;  // a cache taken and invalidated (not a collect-clear)
-          else if (q.aux == Q_NONE) I->S->stats.quickened++;
-          q.aux = Q_GLOBAL;
-          q.cache_ok = true;
-          q.cached = v;
-          q.ver[0] = f->globals->version;
-          q.ver[1] = I->builtins->version;
+          if (code->tier >= 1) {  // tier 0: feedback only, no cache until promotion
+            if (q.aux == Q_GLOBAL && q.cache_ok) I->S->stats.deopts++;  // a cache taken and invalidated (not a collect-clear)
+            else if (q.aux == Q_NONE) I->S->stats.quickened++;
+            q.aux = Q_GLOBAL;
+            q.cache_ok = true;
+            q.cached = v;
+            q.ver[0] = f->globals->version;
+            q.ver[1] = I->builtins->version;
+          }
           push(v);
           break;
         }
@@ -2280,12 +2354,22 @@ St VM::run() {
                 push(vobj(I->new_str(as_str(a)->s + as_str(b)->s)));
                 break;
               }
-              // string repetition and % stay generic, as they do at a numeric form
+              // other string ops (%, ...) stay generic, as they do at a numeric form
+            } else {
+              fb_deopt(q, a, b);
+            }
+          } else if (q.aux == Q_REPEAT) {
+            if (fb_class(a, b) == 3 && in.arg == B_MUL) {
+              bool a_is_seq = is_kind(a, K_STR) || is_kind(a, K_LIST) || is_kind(a, K_TUPLE);
+              Value out;
+              int r = seq_repeat(I, a_is_seq ? a : b, a_is_seq ? b.i : a.i, out);
+              if (r == 0) { push(out); break; }
+              if (r == 1) ERR;
             } else {
               fb_deopt(q, a, b);
             }
           } else if (q.aux == Q_NONE || q.aux == Q_PROFILE) {
-            fb_record(q, a, b);  // computed by the generic form this once, as the profile node would
+            fb_record(q, a, b, code->tier >= 1);  // computed by the generic form this once, as the profile node would
           }
           CHECK(binary(in.arg, a, b, in.op == INPLACE_OP));
           break;
@@ -2294,10 +2378,13 @@ St VM::run() {
           Value a = pop();
           if (a.t == T_INT || a.t == T_BOOL) {
             if (a.i == INT64_MIN) {
-              I->raise(I->e_overflow, "integer overflow (bigints are not supported yet)");
-              ERR;
+              push(make_big(I, false, std::vector<std::uint32_t>{0, 0x80000000u}));
+            } else {
+              push(Value::integer(-a.i));
             }
-            push(Value::integer(-a.i));
+          } else if (is_big(a)) {
+            Big* bg = static_cast<Big*>(a.o);
+            push(make_big(I, !bg->neg, bg->limbs));
           } else if (a.t == T_FLOAT) {
             push(Value::number(-a.d));
           } else {
@@ -2383,7 +2470,7 @@ St VM::run() {
             }
             fb_deopt(q, a, b);
           } else if (q.aux == Q_NONE || q.aux == Q_PROFILE) {
-            fb_record(q, a, b);
+            fb_record(q, a, b, code->tier >= 1);
           }
           CHECK(compare(in.arg, a, b));
           break;
@@ -2453,7 +2540,7 @@ St VM::run() {
             int kind = itr->ik == I_RANGE && is_kind(itr->src, K_RANGE) ? 0
                        : itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE)) ? 1 : -1;
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (call_profile(q, kind, q.aux == Q_ITER_RANGE || q.aux == Q_ITER_LIST)) {
+            if (call_profile(q, kind, q.aux == Q_ITER_RANGE || q.aux == Q_ITER_LIST, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               q.aux = kind == 0 ? Q_ITER_RANGE : Q_ITER_LIST;
             }
@@ -2680,12 +2767,12 @@ St VM::run() {
             if (q.aux != Q_SUBSCR_SEQ) {
               // r == -1 (out of bounds: still a sequence) profiles as cacheable; r == 1 gives up.
               bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-              if (attr_profile(q, r != 1, false)) {
+              if (attr_profile(q, r != 1, false, code->tier >= 1)) {
                 if (was_profile) I->S->stats.quickened++;
                 q.aux = Q_SUBSCR_SEQ;
               }
             } else if (r == 1) {
-              attr_profile(q, false, true);  // wrong kind at a specialized site: deopt and re-profile
+              attr_profile(q, false, true, code->tier >= 1);  // wrong kind at a specialized site: deopt and re-profile
             }
             // misses fall through to the generic form
           }
@@ -2745,6 +2832,13 @@ St VM::run() {
             // version guards it), bound per use. Guarded by the type and by both dict versions, and by the
             // instance dict not having gained the name; properties, exception specials and __getattr__ fall
             // through to getattr, as before.
+            if (q.aux == Q_ATTR && q.cache_ok && q.bound_self == o.o && !x->type->is_exc &&
+                q.ver[0] == x->type->dict->version &&
+                (x->dict ? (q.ver[1] == x->dict->version && I->dict_get_str(x->dict, nm).is_null())
+                         : q.ver[1] == ~std::uint64_t{0})) {
+              push(q.cached_bound);
+              break;
+            }
             if (q.aux == Q_ATTR && q.cache_ok && static_cast<Type*>(q.cache_key) == x->type && !x->type->is_exc &&
                 q.ver[0] == x->type->dict->version &&
                 (x->dict ? (q.ver[1] == x->dict->version && I->dict_get_str(x->dict, nm).is_null())
@@ -2765,7 +2859,7 @@ St VM::run() {
                              !(is_kind(own, K_WRAP) && static_cast<Wrap*>(own.o)->wk == W_PROPERTY) &&
                              (x->dict ? I->dict_get_str(x->dict, nm).is_null() : true);
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (attr_profile(q, cacheable, q.aux == Q_ATTR)) {
+            if (attr_profile(q, cacheable, q.aux == Q_ATTR, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               q.aux = Q_ATTR;
               q.cache_ok = true;
@@ -2773,6 +2867,8 @@ St VM::run() {
               q.cache_key = x->type;
               q.ver[0] = x->type->dict->version;
               q.ver[1] = x->dict ? x->dict->version : ~std::uint64_t{0};
+              q.cached_bound = I->bind(own, o, x->type);
+              q.bound_self = o.o;
             }
             push(out);
             break;
@@ -2786,6 +2882,10 @@ St VM::run() {
                                o.o->kind != K_BOUND && o.o->kind != K_GEN && o.o->kind != K_HOST && o.o->kind != K_SUPER &&
                                o.o->kind != K_WRAP)) {
             Type* ty = I->type_of(o);
+            if (q.aux == Q_ATTR_GENERIC && q.cache_ok && q.bound_self == o.o && q.ver[0] == ty->dict->version) {
+              push(q.cached_bound);
+              break;
+            }
             if (q.aux == Q_ATTR_GENERIC && q.cache_ok && static_cast<Type*>(q.cache_key) == ty &&
                 q.ver[0] == ty->dict->version) {
               push(I->bind(q.cached, o, ty));
@@ -2795,7 +2895,7 @@ St VM::run() {
             if (!I->getattr(o, nm, out)) ERR;
             Value own = nm == I->s_doc ? Value::null() : I->dict_get_str(ty->dict, nm);
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (attr_profile(q, !own.is_null(), q.aux == Q_ATTR_GENERIC)) {
+            if (attr_profile(q, !own.is_null(), q.aux == Q_ATTR_GENERIC, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               q.aux = Q_ATTR_GENERIC;
               q.cache_ok = true;
@@ -2803,6 +2903,8 @@ St VM::run() {
               q.cache_key = ty;
               q.ver[0] = ty->dict->version;
               q.ver[1] = ~std::uint64_t{0};
+              q.cached_bound = I->bind(own, o, ty);
+              q.bound_self = o.o;
             }
             push(out);
             break;
@@ -2839,7 +2941,7 @@ St VM::run() {
                             (is_kind(base, K_WRAP) && static_cast<Wrap*>(base.o)->wk == W_PROPERTY));
             }
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (attr_profile(q, cacheable, q.aux == Q_STORE_INST)) {
+            if (attr_profile(q, cacheable, q.aux == Q_STORE_INST, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               q.aux = Q_STORE_INST;
               q.cache_ok = true;
@@ -2864,6 +2966,43 @@ St VM::run() {
           if (!I->fin_gens.empty())
             for (int k = 1; k <= n; k++) drop(f->r[base + k]);
           Instr& q = code->code[f->pc - 1];
+          // Native/Host fast path: the same callee object, invoked directly from the frame stack.
+          if (q.aux == Q_NATIVE && q.cache_ok && fn.t == T_OBJ && fn.o == q.cached.o) {
+            CallArgs ca;
+            ca.pos = f->r.data() + base + 1;
+            ca.npos = n;
+            ca.kwnames = nullptr;
+            ca.kwvals = nullptr;
+            ca.nkw = 0;
+            I->native_depth++;
+            NRes r = fn.o->kind == K_NATIVE
+                         ? static_cast<Native*>(fn.o)->fn(*I->S, ca, static_cast<Native*>(fn.o)->data)
+                         : static_cast<Host*>(fn.o)->cls->call(*I->S, fn, ca);
+            I->native_depth--;
+            CHECK(native_result(r, R_NORMAL, Value()));
+            break;
+          }
+          // Bound-native fast path: the same Native behind a K_BOUND on the same self (e.g. str.upper),
+          // with the receiver prepended onto a small stack buffer.
+          if (q.aux == Q_BOUND_NATIVE && q.cache_ok && is_kind(fn, K_BOUND) &&
+              static_cast<Bound*>(fn.o)->fn.o == q.cached.o && static_cast<Bound*>(fn.o)->self.t == T_OBJ &&
+              static_cast<Bound*>(fn.o)->self.o == q.cache_key && n <= 8) {
+            Value buf[9];
+            buf[0] = static_cast<Bound*>(fn.o)->self;
+            for (int k = 0; k < n; k++) buf[1 + k] = f->r[static_cast<std::size_t>(base + 1 + k)];
+            Native* nat = static_cast<Native*>(q.cached.o);
+            CallArgs ca;
+            ca.pos = buf;
+            ca.npos = n + 1;
+            ca.kwnames = nullptr;
+            ca.kwvals = nullptr;
+            ca.nkw = 0;
+            I->native_depth++;
+            NRes r = nat->fn(*I->S, ca, nat->data);
+            I->native_depth--;
+            CHECK(native_result(r, R_NORMAL, Value()));
+            break;
+          }
           // Fast path: the same Func, exact arity, no defaults or *args/**kwargs/keyword-only. A Func's binding
           // shape is fixed at MAKE_FUNCTION, so a cache taken once stays sound; the generic call below re-checks
           // everything the first time.
@@ -2903,11 +3042,20 @@ St VM::run() {
             if (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) kind = 0;
             else if (is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_FUNC) &&
                      call_eligible(static_cast<Func*>(static_cast<Bound*>(fn.o)->fn.o), n + 1)) kind = 1;
+            else if (is_kind(fn, K_NATIVE) || is_kind(fn, K_HOST)) kind = 2;
+            else if (is_kind(fn, K_BOUND) && is_kind(static_cast<Bound*>(fn.o)->fn, K_NATIVE) &&
+                     static_cast<Bound*>(fn.o)->self.t == T_OBJ) kind = 3;
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (call_profile(q, kind, q.aux == Q_CALL || q.aux == Q_CALL_BOUND)) {
+            if (call_profile(q, kind, q.aux == Q_CALL || q.aux == Q_CALL_BOUND || q.aux == Q_NATIVE || q.aux == Q_BOUND_NATIVE, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               if (kind == 0) { q.aux = Q_CALL; q.cached = fn; }
-              else { q.aux = Q_CALL_BOUND; q.cached = static_cast<Bound*>(fn.o)->fn; }
+              else if (kind == 1) { q.aux = Q_CALL_BOUND; q.cached = static_cast<Bound*>(fn.o)->fn; }
+              else if (kind == 2) { q.aux = Q_NATIVE; q.cached = fn; }
+              else if (kind == 3) {
+                q.aux = Q_BOUND_NATIVE;
+                q.cached = static_cast<Bound*>(fn.o)->fn;
+                q.cache_key = static_cast<Bound*>(fn.o)->self.o;
+              }
               q.cache_ok = true;
             }
           }
@@ -2962,7 +3110,7 @@ St VM::run() {
           if (cs == ST_OK) {
             int kind = (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), n)) ? 0 : -1;
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (call_profile(q, kind, q.aux == Q_CALL_KW)) {
+            if (call_profile(q, kind, q.aux == Q_CALL_KW, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               q.aux = Q_CALL_KW;
               q.cache_ok = true;
@@ -3035,7 +3183,7 @@ St VM::run() {
             int kind = (is_kind(fn, K_FUNC) && call_eligible(static_cast<Func*>(fn.o), npos + static_cast<int>(kn.size())))
                            ? 0 : -1;
             bool was_profile = q.aux == Q_NONE || q.aux == Q_PROFILE;
-            if (call_profile(q, kind, q.aux == Q_CALL_EX)) {
+            if (call_profile(q, kind, q.aux == Q_CALL_EX, code->tier >= 1)) {
               if (was_profile) I->S->stats.quickened++;
               q.aux = Q_CALL_EX;
               q.cache_ok = true;
@@ -3494,6 +3642,150 @@ bool StateImpl::call_method_nested(Value self, Str* name, const std::vector<Valu
 
 Frame* StateImpl::code_frame(Code* c) { return VM::make_frame(this, c, nullptr, globals); }
 
+Frame* StateImpl::call_frame(Func* fn, const std::vector<Value>& args) {
+  Frame* nf = VM::make_frame(this, fn->code, fn, globals);
+  VM vm{this, nullptr, nf};
+  vm.bind_args(nf, fn, args.data(), static_cast<int>(args.size()), nullptr, nullptr, 0);
+  return nf;
+}
+
+// ---- the Lowered codegen API (generated C++ for hot code objects) ----
+void Lowered::push(Frame* f, Value v) { f->r[f->sp++] = v; }
+Value Lowered::pop(Frame* f) { return f->r[--f->sp]; }
+bool Lowered::binop(StateImpl* I, Frame* f, int op, Value a, Value b, bool inplace) {
+  VM vm{I, nullptr, f};
+  return vm.binary(op, a, b, inplace) == ST_OK;
+}
+bool Lowered::compare(StateImpl* I, Frame* f, int op, Value a, Value b) {
+  VM vm{I, nullptr, f};
+  return vm.compare(op, a, b) == ST_OK;
+}
+bool Lowered::unary(StateImpl* I, Frame* f, int op, Value a) {
+  switch (op) {
+    case UNARY_NEG:
+      if (a.t == T_INT || a.t == T_BOOL) {
+        push(f, a.i == INT64_MIN ? make_big(I, false, std::vector<std::uint32_t>{0, 0x80000000u}) : Value::integer(-a.i));
+        return true;
+      }
+      if (is_big(a)) {
+        Big* bg = static_cast<Big*>(a.o);
+        push(f, make_big(I, !bg->neg, bg->limbs));
+        return true;
+      }
+      if (a.t == T_FLOAT) { push(f, Value::number(-a.d)); return true; }
+      break;
+    case UNARY_POS:
+      if (a.t == T_INT || a.t == T_BOOL) { push(f, Value::integer(a.i)); return true; }
+      if (a.t == T_FLOAT) { push(f, a); return true; }
+      break;
+    case UNARY_NOT: {
+      bool ok, tr = I->truthy(a, ok);
+      if (!ok) return false;
+      push(f, Value::boolean(!tr));
+      return true;
+    }
+    case UNARY_INVERT:
+      if (a.t == T_INT || a.t == T_BOOL) { push(f, Value::integer(~a.i)); return true; }
+      break;
+  }
+  if (is_kind(a, K_INST) && op != UNARY_INVERT) {  // __neg__/__pos__ through the VM's dunder dispatch
+    VM vm{I, nullptr, f};
+    bool found = false;
+    if (vm.call_dunder(a, op == UNARY_NEG ? I->s_neg : I->s_pos, {}, found) == ST_OK && found) return true;
+  }
+  I->raise_fmt(I->e_type, "bad operand type for unary %s: '%s'", op == UNARY_NEG ? "-" : op == UNARY_POS ? "+" : "~", I->tname(a));
+  return false;
+}
+bool Lowered::truthy(StateImpl* I, Value v, bool& out) {
+  bool ok;
+  out = I->truthy(v, ok);
+  return ok;
+}
+bool Lowered::get_iter(StateImpl* I, Frame* f, Value v) {
+  VM vm{I, nullptr, f};
+  return vm.get_iter(v) == ST_OK;
+}
+bool Lowered::range_iter(StateImpl* I, Frame* f, int n) {
+  std::int64_t args[3] = {0, 0, 1};
+  for (int k = n - 1; k >= 0; k--) {
+    Value v = pop(f);
+    if (!v.is_int()) {
+      I->raise_fmt(I->e_type, "'%s' object cannot be interpreted as an integer", I->tname(v));
+      return false;
+    }
+    args[k] = v.i;
+  }
+  std::int64_t start = n == 1 ? 0 : args[0], stop = n == 1 ? args[0] : args[1], step = n == 3 ? args[2] : 1;
+  if (step == 0) {
+    I->raise(I->e_value, "range() arg 3 must not be zero");
+    return false;
+  }
+  Range* r = I->alloc<Range>(K_RANGE);
+  r->start = start;
+  r->stop = stop;
+  r->step = step;
+  Iter* it = I->alloc<Iter>(K_ITER);
+  it->ik = I_RANGE;
+  it->src = vobj(r);
+  it->i = start;
+  it->aux = r->len();
+  it->snap = 0;
+  push(f, vobj(it));
+  return true;
+}
+bool Lowered::for_iter(StateImpl* I, Frame* f, Value& out) {
+  Value it = f->r[f->sp - 1];
+  if (is_kind(it, K_ITER)) {
+    Iter* itr = static_cast<Iter*>(it.o);
+    if (itr->ik == I_RANGE && is_kind(itr->src, K_RANGE)) {
+      if (itr->aux <= 0) { f->sp--; return false; }
+      out = Value::integer(itr->i);
+      itr->i += static_cast<Range*>(itr->src.o)->step;
+      itr->aux--;
+      return true;
+    }
+    if (itr->ik == I_SEQ && (is_kind(itr->src, K_LIST) || is_kind(itr->src, K_TUPLE))) {
+      auto& xs = is_kind(itr->src, K_LIST) ? static_cast<List*>(itr->src.o)->v : static_cast<Tuple*>(itr->src.o)->v;
+      if (itr->i >= static_cast<std::int64_t>(xs.size())) { f->sp--; return false; }
+      out = xs[static_cast<std::size_t>(itr->i++)];
+      return true;
+    }
+  }
+  Value nxt;
+  bool done;
+  if (!I->iter_native(it, nxt, done)) return false;
+  if (done) { f->sp--; return false; }
+  out = nxt;
+  return true;
+}
+bool Lowered::build_list(StateImpl* I, Frame* f, int n) {
+  List* l = I->new_list();
+  l->v.assign(f->r.begin() + f->sp - n, f->r.begin() + f->sp);
+  f->sp -= n;
+  push(f, vobj(l));
+  return true;
+}
+bool Lowered::build_tuple(StateImpl* I, Frame* f, int n) {
+  Tuple* t = I->new_tuple();
+  t->v.assign(f->r.begin() + f->sp - n, f->r.begin() + f->sp);
+  f->sp -= n;
+  push(f, vobj(t));
+  return true;
+}
+St Lowered::finish(StateImpl* I, Frame* f, Value v) {
+  Frame* caller = f->back;
+  RetKind rk = f->ret;
+  Value aux = f->ret_aux;
+  f->back = nullptr;
+  if (!caller) {
+    I->lowered_result = v;
+    return ST_OK;
+  }
+  VM vm{I, nullptr, caller};
+  vm.drop_frame(f);
+  return vm.deliver(rk, aux, v);
+}
+
 void StateImpl::run_finalizers() {
   if (close_queue.empty() || nest > 0) return;
   Frame* fr = VM::make_frame(this, tramp_fin, nullptr, globals);
@@ -3539,6 +3831,13 @@ Result State::eval(std::string_view src, std::string_view filename) {
   Code* c = I->compile(src, filename, M_EVAL, err, line);
   if (!c) return syntax_error(err, line, filename);
   return I->run_code(c);
+}
+
+std::vector<std::uint64_t> State::instruction_counts(Value fn) {
+  if (!is_kind(fn, K_FUNC)) return {};
+  Code* c = static_cast<Func*>(fn.o)->code;
+  if (c->counts.size() < c->code.size()) c->counts.assign(c->code.size(), 0);
+  return c->counts;
 }
 
 Result State::call(Value fn, const std::vector<Value>& args) {

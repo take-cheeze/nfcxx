@@ -19,7 +19,7 @@ const std::uint8_t kVersion = 1;
 const std::size_t kHeader = 20;
 const int kMaxNest = 200;  // code objects and tuples inside one another
 
-enum ConstTag : std::uint8_t { CT_NONE, CT_FALSE, CT_TRUE, CT_INT, CT_FLOAT, CT_STR, CT_CODE, CT_TUPLE };
+enum ConstTag : std::uint8_t { CT_NONE, CT_FALSE, CT_TRUE, CT_INT, CT_FLOAT, CT_STR, CT_CODE, CT_TUPLE, CT_BIG };
 
 std::uint64_t fnv1a64(const std::uint8_t* p, std::size_t n) {
   std::uint64_t h = 0xcbf29ce484222325ull;
@@ -69,6 +69,12 @@ struct Writer {
     if (v.o->kind == K_STR) {
       u8(CT_STR);
       str(as_str(v));
+    } else if (v.o->kind == K_BIG) {
+      Big* bg = static_cast<Big*>(v.o);
+      u8(CT_BIG);
+      u8(bg->neg ? 1 : 0);
+      u32(static_cast<std::uint32_t>(bg->limbs.size()));
+      for (std::uint32_t limb : bg->limbs) u32(limb);
     } else if (v.o->kind == K_CODE) {
       u8(CT_CODE);
       code(static_cast<Code*>(v.o));
@@ -201,6 +207,17 @@ struct Reader {
         Code* c;
         if (!code(c, nest + 1)) return false;
         v = vobj(c);
+        return true;
+      }
+      case CT_BIG: {
+        std::uint8_t neg;
+        if (!u8(neg)) return false;
+        std::uint32_t n;
+        if (!count(n, 4)) return false;
+        std::vector<std::uint32_t> limbs(n);
+        for (std::uint32_t& limb : limbs)
+          if (!u32(limb)) return false;
+        v = make_big(I, neg != 0, std::move(limbs));
         return true;
       }
       case CT_TUPLE: {

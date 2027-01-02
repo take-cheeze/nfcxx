@@ -330,6 +330,20 @@ static void test_roots() {
   S.collect();
   CHECK(repr_global(S, "closed") == "[1]", "unpinned generator closed by the collection: %s", repr_global(S, "closed").c_str());
   CHECK(S.stats.finalized_gens >= 1 && S.stats.collections >= 2, "stats counted");
+  // generational collection: churning short-lived objects triggers minor collections before any major,
+  // and a dropped generator still finalizes once a major collection runs
+  {
+    State G;
+    Result r = G.exec("def churn():\n    s = 0\n    for i in range(200):\n        x = [i, str(i)]\n        s += len(x)\n    return s\nprint(churn())\n", "<gen-gc>");
+    CHECK(r.ok() && G.stats.minor_collections >= 1, "minor collections ran: %llu",
+          static_cast<unsigned long long>(G.stats.minor_collections));
+    State F;
+    r = F.exec("log = []\nclass T:\n    def __enter__(self):\n        return self\n    def __exit__(self, *a):\n        log.append('closed')\ndef gen():\n    with T() as t:\n        yield 1\ng = gen()\nnext(g)\ndel g\n", "<gen-finalize>");
+    CHECK(r.ok(), "generator dropped");
+    F.collect();
+    CHECK(F.stats.finalized_gens >= 1, "dropped generator finalized at major: %llu",
+          static_cast<unsigned long long>(F.stats.finalized_gens));
+  }
   // many allocations across collections, with values kept by the script only
   S.set_global("count", Value::integer(S.gc_stress ? 300 : 20000));
   Result r = S.exec("acc = []\nfor i in range(count):\n    acc.append(str(i) * 2)\nlast = acc[-1] == str(count - 1) * 2\n", "<churn>");
@@ -337,20 +351,35 @@ static void test_roots() {
   CHECK(S.stats.collections > 2, "allocation triggered collections");
   // quickening: an integer loop specializes its additions and comparisons
   std::uint64_t q0 = S.stats.quickened;
-  r = S.exec("s = 0\nfor i in range(1000):\n    s = s + i\nwhile s > 0:\n    s = s - 1000\n", "<quick>");
+  r = S.exec("def run():\n    s = 0\n    for i in range(1000):\n        s = s + i\n    while s > 0:\n        s = s - 1000\nrun()\nrun()\n", "<quick>");
   CHECK(r.ok() && S.stats.quickened > q0, "quickened instructions: %llu", static_cast<unsigned long long>(S.stats.quickened - q0));
   // call feedback: one call site profiles a function, specializes, then re-profiles when the callee changes;
   // a site that only ever calls a native gives up to the generic form
   {
     State C;
-    r = C.exec("def f(x):\n    return x + 1\ndef g(x):\n    return x * 2\nfn = f\ns = 0\nfor i in range(20):\n    if i == 10:\n        fn = g\n    s = fn(i)\n", "<call-feedback>");
+    r = C.exec("def f(x):\n    return x + 1\ndef g(x):\n    return x * 2\ndef run():\n    fn = f\n    s = 0\n    for i in range(20):\n        if i == 10:\n            fn = g\n        s = fn(i)\n    return s\nrun()\nrun()\n", "<call-feedback>");
     CHECK(r.ok() && C.stats.feedback_records >= 3 && C.stats.reprofiles >= 1,
           "call feedback: records=%llu reprofiles=%llu", static_cast<unsigned long long>(C.stats.feedback_records),
           static_cast<unsigned long long>(C.stats.reprofiles));
     State N;
-    r = N.exec("s = 0\nfor i in range(10):\n    s += len(str(i))\n", "<native-feedback>");
+    r = N.exec("def run():\n    s = 0\n    for i in range(10):\n        s += len(str(i))\n    return s\nrun()\nrun()\n", "<native-feedback>");
     CHECK(r.ok() && N.stats.feedback_generic >= 1, "native call site gives up: feedback_generic=%llu",
           static_cast<unsigned long long>(N.stats.feedback_generic));
+  }
+  // Tier -1 profiling: per-instruction counts, sized to the code, hot loop body above the entry
+  {
+    State A;
+    A.profile_counts = true;
+    r = A.exec("def run():\n    s = 0\n    for i in range(10):\n        s += i\n    return s\nprint(run())\n", "<profile>");
+    CHECK(r.ok(), "profile program: %s", err_of(r).c_str());
+    auto counts = A.instruction_counts(A.get_global("run"));
+    std::uint64_t mx = 0;
+    for (std::uint64_t v : counts) mx = std::max(mx, v);
+    CHECK(!counts.empty() && counts[0] == 1 && mx >= 10, "profile counts sized and hot: max=%llu",
+          static_cast<unsigned long long>(mx));
+    State B;
+    r = B.exec("print(1)\n", "<profile-off>");
+    CHECK(r.ok() && B.instruction_counts(Value()).empty(), "non-Func gives empty counts");
   }
   // attribute feedback: a cacheable str method profiles before quickening; a property-only site gives up
   {
@@ -363,10 +392,24 @@ static void test_roots() {
     CHECK(r.ok() && P.stats.feedback_generic >= 1, "property site gives up: feedback_generic=%llu",
           static_cast<unsigned long long>(P.stats.feedback_generic));
   }
+  // Tier 0/1: a code object records feedback only until its tier_warm-th entry, then promotes.
+  {
+    State A;
+    r = A.exec("def f():\n    s = 0\n    for i in range(10):\n        s += i\n    return s\nf()\n", "<tier-once>");
+    CHECK(r.ok() && A.stats.tier_promotions == 0 && A.stats.speculations_installed == 0 && A.stats.feedback_records > 0,
+          "tier 0: promotions=%llu installed=%llu records=%llu", static_cast<unsigned long long>(A.stats.tier_promotions),
+          static_cast<unsigned long long>(A.stats.speculations_installed), static_cast<unsigned long long>(A.stats.feedback_records));
+    State B;
+    r = B.exec("def f():\n    s = 0\n    for i in range(10):\n        s += i\n    return s\nf()\nf()\n", "<tier-twice>");
+    CHECK(r.ok() && B.stats.tier_promotions >= 1 && B.stats.speculations_installed >= 1,
+          "tier 1: promotions=%llu installed=%llu", static_cast<unsigned long long>(B.stats.tier_promotions),
+          static_cast<unsigned long long>(B.stats.speculations_installed));
+  }
   // feedback before speculation: one call site profiles ints, specializes, then re-profiles on floats
   {
     State F;
-    r = F.exec("def add(x, y):\n    return x + y\ns = 0\nfor i in range(10):\n    s = add(i, 1)\ns = 0.0\nfor i in range(10):\n    s = add(i * 0.5, 1.0)\n", "<feedback>");
+    // via an alias: a direct `add(...)` call would be inlined, and the re-profile would happen at two sites
+    r = F.exec("def add(x, y):\n    return x + y\ng = add\ns = 0\nfor i in range(10):\n    s = g(i, 1)\ns = 0.0\nfor i in range(10):\n    s = g(i * 0.5, 1.0)\n", "<feedback>");
     CHECK(r.ok() && F.stats.feedback_records >= 3 && F.stats.speculations_installed >= 2 && F.stats.reprofiles >= 1,
           "feedback: records=%llu installed=%llu reprofiles=%llu", static_cast<unsigned long long>(F.stats.feedback_records),
           static_cast<unsigned long long>(F.stats.speculations_installed), static_cast<unsigned long long>(F.stats.reprofiles));
@@ -382,11 +425,13 @@ static void test_sinks_and_limits() {
   S.err = [&](std::string_view t) { warned += t; };
   Result r = S.exec("print('a', 1, sep='-')\nprint([1.5, None], end='!')\n", "<print>");
   CHECK(r.ok() && printed == "a-1\n[1.5, None]!", "printed: %s", printed.c_str());
-  // 64-bit ints: overflow is an error, not a wrong number (no bigints yet)
+  // 64-bit ints widen to bigints on overflow (never a wrong number)
   r = S.eval("2 ** 63");
-  CHECK(r.status == Result::Error && r.exc_type == "OverflowError", "2**63: %s", err_of(r).c_str());
+  CHECK(r.ok() && S.repr(r.value) == "9223372036854775808", "2**63: %s", S.repr(r.value).c_str());
   r = S.eval("9223372036854775807 + 1");
-  CHECK(r.status == Result::Error && r.exc_type == "OverflowError", "max+1: %s", err_of(r).c_str());
+  CHECK(r.ok() && S.repr(r.value) == "9223372036854775808", "max+1: %s", S.repr(r.value).c_str());
+  r = S.eval("-9223372036854775807 - 1 - 1");
+  CHECK(r.ok() && S.repr(r.value) == "-9223372036854775809", "min-1: %s", S.repr(r.value).c_str());
   r = S.eval("-9223372036854775807 - 1");
   CHECK(r.ok() && S.repr(r.value) == "-9223372036854775808", "min int: %s", S.repr(r.value).c_str());
   // an exception in a finalizer is reported, not raised
