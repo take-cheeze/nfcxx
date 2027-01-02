@@ -1,0 +1,12 @@
+; REFUSE: recursive call
+(ir-module "r.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "g"
+  (ret int)
+  (params (param %0 "a" int))
+  (let %1 int (call int &"g" %0))
+  (return %1))
+(function "main"
+  (ret int)
+  (params)
+  (let %0 int (call int &"g" (const int 1)))
+  (return %0))

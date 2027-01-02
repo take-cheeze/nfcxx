@@ -2273,6 +2273,131 @@ void place(Fn &f) {
   }
 }
 
+// Instruction scheduling: reorder one block's instructions so independent work fills the
+// latency of the work it waits on. Only pure scalar instructions (cls <= D, no side effects)
+// move, and only within a run between calls; loads, stores and the other effects keep their
+// relative order through a chain, and every use keeps its definition ahead of it. The choice
+// is by critical-path height, then the original order, with a per-architecture issue width
+// and rough latencies. SSA needs no anti- or output dependences: each temporary is made once.
+static void schedule(Fn &f, const Options &opt) {
+  if (!opt.schedule) return;
+  const int width = opt.arch == X64 || opt.arch == A64 ? 4 : 2;
+  auto latency = [](const Ins &i) -> int {
+    switch (i.op) {
+      case Div: case Rem: case Udiv: case Urem: return 20;
+      case Fsqrt: return 15;
+      case Load: return 4;
+      case Mul: case Mulh: case Bsf: return 3;
+      case Add: case Sub: case Fmin: case Fmax: case Fround: case Fma:
+      case Exts: case Truncd: case Ftosi: case Ftoui: case Sitof: case Uitof: case Cast: return 4;
+      default: return 1;
+    }
+  };
+  auto movable = [](const Ins &i) {
+    if (i.cls > D) return false;   // vectors and block copies keep their order
+    switch (i.op) {
+      case Nop: case Load: case Vload: case Store: case Call: case Vastart: case Ehptr: case Ehsel:
+      case Callhi: case Rethi: case Blit: case Xadd: case Cmpxchg0: case Cmpxchg1:
+      case Maskload: case Maskstore: case Alloc: case Tlv: case Vec: return false;
+      default: return true;
+    }
+  };
+  auto operand = [](const Ins &i, int k) -> Ref {
+    if (k == 0) return i.a;
+    if (k == 1) return i.b;
+    return i.op == Select || i.op == Fma ? (Ref)i.aux : 0;   // the condition, or Fma's addend (Tlv and Vec are not movable)
+  };
+  for (int32_t bi : f.order) {
+    Blk &b = f.blk[bi];
+    if (b.eh >= 0 || b.pad >= 0 || b.ins.size() < 3) continue;
+    // Schedule each run between calls; the calls stay where they are.
+    std::vector<Ins> out;
+    size_t run = 0;
+    auto flush = [&](size_t upto) {
+      if (upto - run < 2) {   // too few to bother: keep as written, dropping Nops
+        for (size_t k = run; k < upto; k++) if (b.ins[k].op != Nop) out.push_back(b.ins[k]);
+        return;
+      }
+      const size_t n = upto - run;
+      std::vector<Ins> ins;
+      for (size_t k = run; k < upto; k++) if (b.ins[k].op != Nop) ins.push_back(b.ins[k]);
+      const size_t m = ins.size();
+      if (m < 2) { for (auto &i : ins) out.push_back(i); return; }
+      std::unordered_map<Ref, size_t> def;
+      for (size_t k = 0; k < m; k++) if (ins[k].to > 0) def[ins[k].to] = k;
+      std::vector<std::vector<size_t>> pred(m), succ(m);
+      auto edge = [&](size_t p, size_t q) {
+        if (p != q && std::find(succ[p].begin(), succ[p].end(), q) == succ[p].end()) {
+          succ[p].push_back(q); pred[q].push_back(p);
+        }
+      };
+      for (size_t k = 0; k < m; k++)
+        for (int o = 0; o < 3; o++)
+          if (Ref r = operand(ins[k], o); r > 0) {
+            auto it = def.find(r);
+            if (it != def.end()) edge(it->second, k);
+          }
+      // Memory effects keep their relative order; pure work floats around them.
+      for (size_t k = 0; k < m; k++)
+        if (!movable(ins[k])) {
+          for (size_t j = k + 1; j < m; j++)
+            if (!movable(ins[j])) { edge(k, j); break; }
+        }
+      std::vector<int> height(m, 0);
+      for (size_t k = m; k-- > 0;) {
+        int h = 0;
+        for (size_t s : succ[k]) h = std::max(h, latency(ins[s]) + height[s]);
+        height[k] = h;
+      }
+      std::vector<int> cycle(m, -1);
+      std::vector<Ins> sched;
+      int cur = 0;
+      for (size_t left = m; left > 0;) {
+        std::vector<size_t> ready;
+        // An instruction may float at most 3 original positions ahead of the earliest unscheduled
+        // one: unbounded floating stretches a result's live range and spills (matmul's unrolled
+        // loop paid three extra reloads per (i, j) pair for it).
+        size_t first = m;
+        for (size_t k = 0; k < m; k++) if (cycle[k] < 0) { first = k; break; }
+        for (size_t k = 0; k < m; k++) {
+          if (cycle[k] >= 0 || k > first + 3) continue;
+          bool ok = true;
+          for (size_t p : pred[k])
+            if (cycle[p] < 0 || cur < cycle[p] + latency(ins[p])) { ok = false; break; }
+          if (ok) ready.push_back(k);
+        }
+        std::sort(ready.begin(), ready.end(), [&](size_t x, size_t y) {
+          return height[x] != height[y] ? height[x] > height[y] : x < y;
+        });
+        const size_t issued = std::min(ready.size(), (size_t)width);
+        for (size_t t = 0; t < issued; t++) { cycle[ready[t]] = cur; sched.push_back(ins[ready[t]]); }
+        left -= issued;
+        if (issued == 0) {   // waiting on a latency: jump to the next cycle where some node frees
+          int next = -1;
+          for (size_t k = 0; k < m; k++) {
+            if (cycle[k] >= 0) continue;
+            int earliest = 0; bool blocked = false;
+            for (size_t p : pred[k])
+              if (cycle[p] < 0) blocked = true;
+              else earliest = std::max(earliest, cycle[p] + latency(ins[p]));
+            if (!blocked && earliest > cur && (next < 0 || earliest < next)) next = earliest;
+          }
+          cur = next < 0 ? cur + 1 : next;
+        } else cur++;
+      }
+      for (auto &i : sched) out.push_back(i);
+    };
+    for (size_t k = 0; k <= b.ins.size(); k++)
+      if (k == b.ins.size() || b.ins[k].op == Call) {
+        flush(k);
+        if (k < b.ins.size()) out.push_back(b.ins[k]);
+        run = k + 1;
+      }
+    b.ins = std::move(out);
+  }
+  place(f);
+}
+
 // What a loop computes anew each time from values that are made before it goes to the block before the loop: `i * 48` in the loop over j.
 // Only operations that cannot fail and have no effect, as they are then done even when the loop does not come to them; and only where one
 // block leads to the loop's first one and nowhere else. A loop in a loop: the inner one first, so that a value leaves both.
@@ -5501,6 +5626,7 @@ void optimize(Module &m, Fn &f) {
     repair(f);
     place(f);
   }
+  schedule(f, opt);   // last: every transform above has run, and it only reorders within a block
   if (!f.leaf && !f.variadic && !f.ehtab) {
     bool hascall = false;
     for (int32_t bi : f.order)

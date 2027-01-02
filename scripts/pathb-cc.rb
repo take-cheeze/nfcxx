@@ -551,6 +551,7 @@ nounwind = 0
 nosib = 0
 optsize = 0
 unroll = nil   # -funroll=N / -fno-unroll-loops: pathb-cg --unroll=N / --no-unroll; nil is the default 4x
+schedule = 1   # -fschedule-insns / -fno-schedule-insns: pathb-cg's instruction scheduler
 unroll_given = 0
 guard = nil   # --stack-protector=strong|all: qbe -G (x86-64 and arm64 Linux)
 vectorize = nil
@@ -660,6 +661,8 @@ while !args.empty?
     end
     vectorize = 0 if %w[-O0 -Og].include?(optlvl) && vectorize_given != 1
     unroll = 0 if %w[-O0 -O1 -Og -Os -Oz].include?(optlvl) && unroll_given != 1  # unrolling is an -O2+ thing; an explicit -funroll= wins
+  when "-fschedule-insns" then schedule = 1   # pathb-cg's instruction scheduler is on by default
+  when "-fno-schedule-insns" then schedule = 0
   when "-funroll-loops" then unroll = 4; unroll_given = 1
   when "-fno-unroll-loops" then unroll = 0; unroll_given = 1
   when /\A-funroll=(\d+)\z/ then
@@ -1189,6 +1192,7 @@ ldopt << "--optsize" if optsize != 0 && emitter == "ssa"
 if !unroll.nil? && emitter == "ssa"
   ldopt << (unroll == 0 ? "--no-unroll" : "--unroll=#{unroll}")
 end
+ldopt << "--no-schedule" if schedule == 0 && emitter == "ssa"
 # The loop vectorizer is on by default where its QBE pass exists: the SSA emitter on amd64 Linux (amd64_sysv only).
 # --no-vectorize (driver: -fno-tree-vectorize) turns it off.
 if vectorize.nil?

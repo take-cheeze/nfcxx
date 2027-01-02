@@ -1,0 +1,9 @@
+; EXPECT: 0
+(ir-module "wrap8.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "main"
+  (ret int)
+  (params)
+  (let %0 unsigned_char (const unsigned_char 255))
+  (let %1 unsigned_char (wadd unsigned_char %0 (const unsigned_char 1)))
+  (let %2 int (iconv int %1))
+  (return %2))

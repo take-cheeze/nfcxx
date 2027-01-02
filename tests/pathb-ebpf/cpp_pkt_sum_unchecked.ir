@@ -1,0 +1,45 @@
+; ENTRY: pkt_sum
+; PROG-TYPE: sched_cls
+; VERIFIER-REJECT: invalid access to packet
+; Front end: tests/pathb-ebpf/cpp_pkt_sum_unchecked.cpp (no bounds check in the loop).
+(ir-module "cpp_pkt_sum_unchecked.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "pkt_sum"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "SkBuff")))))
+  (slot "ctx" (ptr (const (struct "SkBuff"))) 8 8)
+  (slot "d" (ptr (const unsigned_char)) 8 8)
+  (slot "s" unsigned_int 4 4)
+  (slot "i" int 4 4)
+  (store (ptr (const (struct "SkBuff"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %1)
+  (let %2 (ptr unsigned_int) (offset %1 76))
+  (let %3 unsigned_int (load unsigned_int %2))
+  (let %4 unsigned_long (iconv unsigned_long %3))
+  (let %5 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %4))
+  (store (ptr (const unsigned_char)) $"d" %5)
+  (store unsigned_int $"s" (const unsigned_int 0))
+  (block
+    (store int $"i" (const int 0))
+    (loop
+      (body
+        (let %6 int (load int $"i"))
+        (let %7 bool (lt.s int %6 (const int 16)))
+        (if %7 (then) (else (break)))
+        (block
+          (let %8 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+          (let %9 int (load int $"i"))
+          (let %10 (ptr unsigned_char) (index %8 %9 1))
+          (let %11 unsigned_char (load unsigned_char %10))
+          (let %12 unsigned_int (iconv unsigned_int %11))
+          (let %13 unsigned_int (load unsigned_int $"s"))
+          (let %14 unsigned_int (wadd unsigned_int %13 %12))
+          (store unsigned_int $"s" %14)))
+      (step
+        (let %15 int (load int $"i"))
+        (let %16 int (wadd int %15 (const int 1)))
+        (store int $"i" %16))))
+  (let %17 unsigned_int (load unsigned_int $"s"))
+  (let %18 int (iconv int %17))
+  (return %18))

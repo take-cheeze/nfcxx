@@ -1,0 +1,8 @@
+; EXPECT: -1
+(ir-module "wide.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "main"
+  (ret int)
+  (params)
+  (let %0 unsigned_long (const unsigned_long 18446744073709551615))
+  (let %1 int (iconv int %0))
+  (return %1))

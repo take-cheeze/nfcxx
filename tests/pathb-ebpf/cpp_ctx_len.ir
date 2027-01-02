@@ -1,0 +1,18 @@
+; EXPECT: 101
+; ENTRY: ctx_prog
+; Front end: tests/pathb-ebpf/cpp_ctx_len.cpp. The test run's 64 bytes give a context len of 50 (64 less the 14-byte
+; Ethernet header the kernel strips, checked at 64, 100 and 1500 bytes: len = size - 14); 50*2+1 = 101.
+(ir-module "cpp_ctx_len.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "ctx_prog"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "SkBuff")))))
+  (slot "ctx" (ptr (const (struct "SkBuff"))) 8 8)
+  (store (ptr (const (struct "SkBuff"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %1)
+  (let %2 unsigned_int (load unsigned_int %1))
+  (let %3 unsigned_int (wmul unsigned_int %2 (const unsigned_int 2)))
+  (let %4 unsigned_int (wadd unsigned_int %3 (const unsigned_int 1)))
+  (let %5 int (iconv int %4))
+  (return %5))

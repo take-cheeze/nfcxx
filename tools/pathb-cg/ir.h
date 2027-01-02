@@ -272,6 +272,7 @@ struct Options {
   bool math = false;             // -M: fmin, fmax and sqrt are the C library's functions
   bool noerrno = false;          // -Me: and nothing reads the errno that sqrt sets
   int unroll = 4;                // --unroll=N: the factor of the scalar pointer-end unroll (opt.cpp), 0 off
+  bool schedule = true;          // --no-schedule: no instruction scheduling (opt.cpp's schedule)
   bool optsize = false;          // -z: optimize for code size
   bool fnsec = false;            // -f: each function in a section of its own (ELF), for the linker's --gc-sections and --icf
   bool nocet = false;            // -B: no endbr64 at the start of a function
