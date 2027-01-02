@@ -21,6 +21,7 @@ or unprivileged_bpf_disabled=0). Exits 77 (skip) when a tool or the syscall is m
 import ctypes
 import glob
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -62,6 +63,60 @@ def load_prog(insns, log, prog_type=BPF_PROG_TYPE_SOCKET_FILTER):
     fd, err, _ = bpf(BPF_PROG_LOAD, attr)
     log.append(logbuf.value.decode('utf-8', 'replace'))
     return fd, err
+
+
+BPF_MAP_CREATE = 0
+BPF_PSEUDO_MAP_FD = 1
+
+
+def readelf(flag, path):
+    return subprocess.run(['llvm-readelf', flag, '-W', path], capture_output=True, text=True, check=True).stdout
+
+
+def create_map(mtype, key_size, value_size, max_entries):
+    attr = bytearray(128)
+    struct.pack_into('<IIII', attr, 0, mtype, key_size, value_size, max_entries)
+    fd, err, _ = bpf(BPF_MAP_CREATE, attr)
+    if fd < 0:
+        raise RuntimeError(f'BPF_MAP_CREATE failed (errno {err})')
+    return fd
+
+
+def load_maps(obj, insns, tmp):
+    """Create the object's maps (its section "maps" holds each struct nfcx_map_def) and patch every ld_imm64 that the
+    object relocates against one of them to the map's fd, as libbpf does. Returns (insns, fds to close)."""
+    idx = {}
+    for line in readelf('-S', obj).splitlines():
+        m = re.match(r'\s*\[\s*(\d+)\]\s+(\S+)', line)
+        if m:
+            idx[m.group(2)] = int(m.group(1))
+    if 'maps' not in idx:
+        return insns, []
+    binp = os.path.join(tmp, 'maps.bin')
+    subprocess.run(['llvm-objcopy', '-O', 'binary', '--only-section=maps', obj, binp], check=True)
+    with open(binp, 'rb') as f:
+        mapdata = f.read()
+    fds = {}
+    for line in readelf('-s', obj).splitlines():
+        m = re.match(r'\s*\d+:\s+([0-9a-f]+)\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\S+)', line)
+        if m and int(m.group(3)) == idx['maps']:
+            mtype, key, vsize, entries = struct.unpack_from('<IIII', mapdata, int(m.group(1), 16))
+            fds[m.group(4)] = create_map(mtype, key, vsize, entries)
+    if not fds:
+        return insns, []
+    insns = bytearray(insns)
+    in_prog = False
+    for line in readelf('-r', obj).splitlines():
+        if 'Relocation section' in line:
+            in_prog = "'.relprog'" in line or "'.rel.prog'" in line
+            continue
+        m = re.match(r'\s*([0-9a-f]+)\s+[0-9a-f]+\s+(\S+)\s+[0-9a-f]+\s+(\S+)', line)
+        if in_prog and m and m.group(3) in fds:
+            off = int(m.group(1), 16)
+            assert insns[off] == 0x18, 'a map relocation is not on an ld_imm64'
+            insns[off + 1] = (BPF_PSEUDO_MAP_FD << 4) | (insns[off + 1] & 0x0F)
+            struct.pack_into('<i', insns, off + 4, fds[m.group(3)])
+    return bytes(insns), list(fds.values())
 
 
 def test_run(fd, payload):
@@ -129,6 +184,7 @@ def run_case(path, tmp):
     with open(bin_, 'rb') as f:
         insns = f.read()
 
+    insns, map_fds = load_maps(obj, insns, tmp)
     log = []
     fd, err = load_prog(insns, log, PROG_TYPES[prog_type])
     if reject is not None:
@@ -142,6 +198,8 @@ def run_case(path, tmp):
         return 'FAIL', f'verifier rejected (errno {err}):\n{log[0].strip()}'
     got, err = test_run(fd, payload)
     os.close(fd)
+    for mfd in map_fds:
+        os.close(mfd)
     if got is None:
         return 'FAIL', f'test run failed (errno {err})'
     if got != expect:

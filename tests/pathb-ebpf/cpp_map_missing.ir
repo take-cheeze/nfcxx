@@ -1,0 +1,29 @@
+; EXPECT: -1
+; ENTRY: map_prog
+; Front end: tests/pathb-ebpf/cpp_map_missing.cpp. Key 9 is out of range for 4 entries, so the lookup is NULL.
+(ir-module "cpp_map_missing.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "m" (array 4 unsigned_int) 16 4 (section "maps") (used) (init (zero 0 16)))
+
+(function "map_prog"
+  (ret int)
+  (params)
+  (slot "k" unsigned_int 4 4)
+  (slot "p" (ptr unsigned_int) 8 8)
+  (store unsigned_int $"k" (const unsigned_int 9))
+  (let %0 (ptr (const void)) (bitcast (ptr (const void)) $"k"))
+  (let %1 (ptr void) (call (ptr void) &"bpf_map_lookup_elem" @"m" %0))
+  (let %2 (ptr unsigned_int) (bitcast (ptr unsigned_int) %1))
+  (store (ptr unsigned_int) $"p" %2)
+  (let %3 (ptr unsigned_int) (load (ptr unsigned_int) $"p"))
+  (let %4 bool (ne (ptr unsigned_int) %3 (null (ptr unsigned_int))))
+  (let %5 int (const int 0))
+  (if %4
+    (then
+      (let %6 (ptr unsigned_int) (load (ptr unsigned_int) $"p"))
+      (nonnull %6)
+      (let %7 unsigned_int (load unsigned_int %6))
+      (let %8 int (iconv int %7))
+      (set %5 %8))
+    (else
+      (set %5 (const int -1))))
+  (return %5))

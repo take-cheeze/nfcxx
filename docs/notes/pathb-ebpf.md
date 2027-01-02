@@ -47,6 +47,12 @@ accepts and ignores or maps: `abi-type` headers (ignored: no aggregates), `(weak
   refused. A variable packet index is emitted as base + index * size with no check of its own: the program must make the
   check (e.g. `d + i + 1 > e` before `d[i]`), and the verifier proves the access or rejects it (`cpp_pkt_sum`, `cpp_pkt_sum_unchecked`).
 - Helpers: a call to a name in `Emitter::HELPERS` becomes a call to the kernel helper by id. Any other undefined callee is refused.
+- Maps: a global in section `maps` that is an array of N scalars (`(global N (array N T) ... (section "maps"))`) is a
+  BPF array map: u32 keys, values of T, N entries. The emitter writes its definition (`struct nfcx_map_def`) into the
+  `maps` section; the program refers to it by a relocation. The runner creates the map with `BPF_MAP_CREATE` and patches
+  the `ld_imm64` relocations with the map's fd (`BPF_PSEUDO_MAP_FD`). Other globals are refused.
+  `bpf_map_lookup_elem` (id 1) and `bpf_map_update_elem` (id 2) take a map, a pointer (a stack slot or a pointer register)
+  and, for update, an integer flags value.
 - Refused with a reason: checked arithmetic (`cadd` ...), division and shifts, `trap` and `unreachable` (eBPF has
   no trap instruction), indirect or variadic calls, globals, and any other form. A refusal exits 3, and nothing is
   written.
@@ -89,7 +95,7 @@ program was rejected.
 - `%` (`crem`) and shifts are refused, so the C++ cases avoid them.
 - The context is read-only and only loaded. Packet reads are the forms above, and only on tc. Helper calls are limited to
   the zero-argument helpers in `Emitter::HELPERS` (`bpf_ktime_get_ns` id 5, `bpf_get_smp_processor_id` id 8): each is
-  called through its id, as libbpf does. Helpers with arguments need maps or pointers and are refused. A variable index into a packet is emitted without a check of its own; the
+  called through its id, as libbpf does. Helpers with arguments are limited to the table above. A variable index into a packet is emitted without a check of its own; the
   program's check must precede the access, and the verifier enforces it.
 - Socket filters do not allow `data` and `data_end` on this kernel (both 4- and 8-byte reads are `invalid bpf_context
   access`), so packet reads need `sched_cls`. The kernel's test run of a tc program passes all 64 bytes (no header is
