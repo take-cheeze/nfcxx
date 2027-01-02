@@ -181,6 +181,8 @@ module Bc2cppBackend
     lower_args << '--check-core-results' if ENV['BC2CPP_MRBBC_CHECK_CORE_RESULTS'] == '1'
     # BC2CPP_MRBBC_NO_STRUCT_FLOW=1: the lowerer's --no-struct-flow (the members of Struct classes have no kinds)
     lower_args << '--no-struct-flow' if ENV['BC2CPP_MRBBC_NO_STRUCT_FLOW'] == '1'
+    # BC2CPP_MRBBC_NO_ROW_DISPATCH=1: the lowerer's --no-row-dispatch (a splat send of a table's row is not guarded direct calls)
+    lower_args << '--no-row-dispatch' if ENV['BC2CPP_MRBBC_NO_ROW_DISPATCH'] == '1'
     # BC2CPP_MRBBC_NO_UNPACK_KINDS=1: the lowerer's --no-unpack-kinds (no kinds for what a multiple assignment reads)
     lower_args << '--no-unpack-kinds' if ENV['BC2CPP_MRBBC_NO_UNPACK_KINDS'] == '1'
     # BC2CPP_MRBBC_NO_UNPACK1_KINDS=1: the lowerer's --no-unpack1-kinds (no kind for unpack1 of a literal number format)

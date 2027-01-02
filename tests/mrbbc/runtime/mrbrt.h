@@ -1338,6 +1338,8 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub);
 /* The name of a splat send (ary[0], into *name) and its first argument (ary[1], into *arg1, when there is one); the count of
  * the arguments after the name. An empty splat is mruby's ArgumentError (given 0, expected 1+). */
 long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary);
+/* ROW_DISPATCH: the elements of a plain Array of n, else zeros (the lowered code compares each with a predicted row's) */
+const MV *mrbbc_row_items(const MV *row, long n);
 /* SPLAT_COUNTS (a builtin called with a splat): the Array's elements into regs[0..], when there are no more than max;
  * the count. */
 long mrbbc_splat_spread(MV *regs, long max);

@@ -392,6 +392,27 @@ struct SpecState {
   std::size_t insns = 0;                                  // the instructions of the entries made so far
 };
 
+// ROW_DISPATCH (mrb_lower_rows.hpp): a predicted row of a constant table (a method's name and its literal arguments), the
+// tables by constant path, and the program they are predicted from (evaluated at the first site that asks).
+struct RowElem {
+  bool sym = false;
+  long long i = 0;
+  std::string s;
+  bool operator<(const RowElem &o) const { return std::tie(sym, i, s) < std::tie(o.sym, o.i, o.s); }
+};
+struct RowTable {
+  std::vector<int> arm_of;                 // an index's row in arms, -1 for an index with none
+  std::vector<std::vector<RowElem>> arms;  // the distinct rows
+};
+struct RowState {
+  const mrb::Irep *root = nullptr;
+  bool made = false;
+  std::map<std::string, RowTable> tables;
+};
+constexpr std::size_t kRowIndexMax = 1024;  // the elements of a table
+constexpr std::size_t kRowArmMax = 256;     // its distinct rows
+constexpr std::size_t kRowLenMax = 8;       // a row's elements
+
 // Every FROM in the text as TO, in one pass: a replace in place moves the rest of the text, the whole program's functions, each time.
 void replace_all(std::string &text, const std::string &from, const std::string &to) {
   std::size_t at = text.find(from);
@@ -533,6 +554,7 @@ struct Shared {
   std::map<const mrb::Irep *, VargsBody> vargs;  // vargs_body's answers
   PblkState pb;                                  // blocks given to program methods (pblk_prepare)
   SpecState spec;                                // methods specialized by argument types (spec_call)
+  RowState rows;                                 // the predicted rows of constant tables (ROW_DISPATCH)
   std::set<const mrb::Irep *> instance_defs;     // instance methods declared directly in a class body
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
   // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
@@ -1409,6 +1431,7 @@ bool g_shared_dispatch = false;
 // the program names ruby2_keywords (or Hash.ruby2_keywords_hash): a method's rest parameter may end in a flagged Hash, which
 // a splat call passes as its keywords (r2k_program)
 bool g_r2k = false;
+bool g_row_dispatch = true;  // ROW_DISPATCH (--no-row-dispatch)
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
 // the program loads code it does not compile in (a call of require, require_relative, load or autoload): a name it defines
@@ -6925,6 +6948,7 @@ std::string kw_direct_table(const Shared &sh);
 bool kw_direct_body(const mrb::Irep &body, std::vector<std::string> *names = nullptr, std::size_t *nreq = nullptr);
 #include "mrb_lower_passes.hpp"
 bool core_module_method(const Shared &sh, const std::string &name);  // (mrb_lower_plans.hpp)
+#include "mrb_lower_rows.hpp"
 #include "mrb_lower_send.hpp"
 #include "mrb_lower_struct_flow.hpp"
 #include "mrb_lower_plans.hpp"
@@ -7676,6 +7700,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_struct_flow = options.struct_flow;
+  g_row_dispatch = options.row_dispatch;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -7889,6 +7914,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_flow_core_results = !options.no_flow_core_results;
   g_check_core_results = options.check_core_results;
   g_struct_flow = options.struct_flow;
+  g_row_dispatch = options.row_dispatch;
   g_unpack_kinds = !options.no_unpack_kinds;
   g_unpack1_kinds = !options.no_unpack1_kinds;
   g_int_iter_drop = !options.no_int_iter_drop;
@@ -9092,6 +9118,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_type_flow = options.type_flow;
   g_array_elems = options.array_elems;
   g_struct_flow = options.struct_flow;
+  g_row_dispatch = options.row_dispatch;
   g_fast_entry = options.fast_entry;
   g_fe_calls = !options.world_enter;
   g_fe_fns.clear();
@@ -9215,6 +9242,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   esc_prepare(sh);
   stk_prepare(sh, root);
   pblk_prepare(sh, root);
+  sh.rows.root = &root;
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);

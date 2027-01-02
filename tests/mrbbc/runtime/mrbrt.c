@@ -28817,6 +28817,12 @@ static int send_splat_rest(MV *ret, const MV *recv, const MV *ary, MV *blk, int 
   return 1;
 }
 
+const MV *mrbbc_row_items(const MV *row, long n) {
+  static const MV none[8]; /* (zeros, which no Symbol's word is: a predicted row's first element is one) */
+  const MAry *a = plain_ary(row);
+  return a != NULL && a->len == n ? a->items : none;
+}
+
 long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary) {
   const MAry *a;
   if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");

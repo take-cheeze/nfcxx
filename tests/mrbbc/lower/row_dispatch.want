@@ -1,0 +1,41 @@
+[0, 2]
+[1, 4]
+[3, 6]
+[4, 9]
+[5, 12]
+[7, 15]
+[12, 16]
+[13, 17]
+[14, 18]
+[15, 19]
+[[:imm, true, false], :lda, [:imm, true, false], :lda, [:imm, true, false], :lda, [:zpg, false, true], :sta, :store_zpg, [:zpg, false, true], :sta, :store_zpg, [:zpg, false, true], :sta, :store_zpg, :tax, 3, :hidden, :hidden]
+[0, 2]
+[4, 5]
+[12, 6]
+[14, 7]
+[[:sub_imm, true, false], :sub_lda, [:zpg, false, true], :sta, :store_zpg, :tax, :hidden]
+"ArgumentError: no method name given"
+"ArgumentError: no method name given"
+"ArgumentError: no method name given"
+20
+"ArgumentError: no method name given"
+22
+"TypeError: no implicit conversion of Symbol into Integer"
+"TypeError: no implicit conversion from nil to integer"
+[0, 24]
+[1, "ArgumentError: wrong number of arguments (given 3, expected 2)"]
+[3, "ArgumentError: wrong number of arguments (given 1, expected 2)"]
+[4, 25]
+[5, 26]
+[7, 27]
+[12, "ArgumentError: no method name given"]
+[13, "NoMethodError"]
+[14, "ArgumentError: no method name given"]
+[15, 28]
+[[:imm, true, false], :lda, [:imm, true, false], :lda, [:imm, true, false], :lda, [:zpg, false, true], :sta, :store_zpg, [:zpg, false, true], :sta, :store_zpg, [:zpg, false, true], :sta, :store_zpg, :tax, 3, :hidden, :hidden, :hidden, [:imm, true, false], :lda, [:imm, true, false], :sta, :tax, :tax, 42, "ab"]
+29
+:singleton_tax
+8
+:reopened_tax
+"bad lda"
+0
