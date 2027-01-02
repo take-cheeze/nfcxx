@@ -2352,6 +2352,61 @@ if [ "$VALUE" = 8 ] && [ "$TARGET" = host ] && { [ -z "${MRBBC_LOWER_ONLY:-}" ] 
   fi
 fi
 
+# INT_OPS, NIL_ARITH, ITER_PARAMS and MAP_SITES: the kind of what `go` reads, with each rule, without its switch, and in
+# a program that breaks what the rule assumes. (label ~ the kind ~ the kind with the switch ~ the switch ~ defs ~ body)
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_counts == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='~' read -r label want off switch defs body; do
+    printf '%b\nclass H\n  def initialize\n%b\n  end\n  def go = @x.tag\nend\nH.new.go\n' "$defs" "$body" > "$work/type_flow_counts.rb"
+    mrbc -o "$work/type_flow_counts.rite" "$work/type_flow_counts.rb" > /dev/null 2>&1
+    redef=
+    case $label in *_own) redef=--allow-core-redef ;; esac
+    for flags in "" "$switch"; do
+      # (MRBBC_FLOW_BODY: the facts at the send, with the maybe: kinds --report-facts leaves out)
+      got=$(MRBBC_FLOW_STATS=1 MRBBC_FLOW_BODY=go "$work/lower" --value="$VALUE" $redef $flags "$work/type_flow_counts.rite" 2>&1 > /dev/null |
+        sed -n 's/.* tag |.* r2=\([^ ]*\).*/\1/p')
+      got=${got:-none}
+      expect=$want
+      [ -n "$flags" ] && expect=$off
+      if [ "$got" != "$expect" ]; then
+        echo "FAIL type_flow_counts $label $flags: the receiver is '$got' ('$expect' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+and~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a & 3
+shr_literal~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a >> 1
+shr_variable~int~none~--no-flow-int-ops~_ = 1~    a = 5\n    b = -70\n    @x = a >> b
+shl~int~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a << 70
+mod~small~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a % 3
+and_float~none~none~--no-flow-int-ops~_ = 1~    a = 5\n    @x = a & 2.0
+and_nil_recv~none~none~--no-flow-int-ops~_ = 1~    a = [5]\n    @x = a[0] & 3
+and_own~none~none~--no-flow-int-ops~class Integer; def &(o) = "s"; end~    a = 5\n    @x = a & 3
+shl_nil~int~none~--no-flow-int-ops~_ = 1~    a = [5]\n    @x = a[0] << 1
+shl_nil_own~none~none~--no-flow-int-ops~class NilClass; def <<(o) = "s"; end~    a = [5]\n    @x = a[1] << 1
+add_nil~int~none~--no-flow-nil-arith~_ = 1~    a = [5]\n    @x = a[0] + 1
+add_nil_right~int~none~--no-flow-nil-arith~_ = 1~    a = [5]\n    b = 1\n    @x = b + a[0]
+add_nil_own~none~none~--no-flow-nil-arith~class NilClass; def +(o) = "s"; end~    a = [5]\n    @x = a[1] + 1
+add_nil_missing~none~none~--no-flow-nil-arith~class NilClass; def method_missing(*) = "s"; end~    a = [5]\n    @x = a[1] + 1
+times~maybe:small~none~--no-flow-iter-params~_ = 1~    4.times { |i| @x = i }
+upto~maybe:small~none~--no-flow-iter-params~_ = 1~    1.upto(4) { |i| @x = i }
+step~maybe:small~none~--no-flow-iter-params~_ = 1~    0.step(8, 2) { |i| @x = i }
+step_float~none~none~--no-flow-iter-params~_ = 1~    0.step(1, 0.5) { |i| @x = i }
+range_each~maybe:small~none~--no-flow-iter-params~_ = 1~    (0...4).each { |i| @x = i }
+range_float~none~none~--no-flow-iter-params~_ = 1~    (0..1.5).each { |i| @x = i }
+range_var~none~none~--no-flow-iter-params~_ = 1~    r = f()\n    r.each { |i| @x = i }\n  end\n  def f = rand < 2 ? (0..1) : ("a".."b")
+range_each_own~none~none~--no-flow-iter-params~class Range; def each; yield "s"; end; end~    (0...4).map { |i| @x = i }
+map_range~int~none~--no-flow-map-sites~_ = 1~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+map_array~int~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
+map_next~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { |v| next "s" if v == 2; 7 }\n    @x = a[0] + 1
+map_break~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { break ["s"] }\n    @x = a[0] + 1
+map_pushed~none~none~--no-flow-map-sites~_ = 1~    a = [1, 2].map { 7 }\n    a << "s"\n    @x = a[0] + 1
+map_enum_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = [1].map { 7 }\n    @x = a[0] + 1
+map_enum_range_own~none~none~--no-flow-map-sites~module Enumerable; def map = ["s"]; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+map_own~none~none~--no-flow-map-sites~class Array; def map = ["s"]; end~    a = [1, 2].map { 7 }\n    @x = a[0] + 1
+map_module_own~none~none~--no-flow-map-sites~module M; def map = ["s"]; end\nclass Range; prepend M; end~    a = (0..3).map { 7 }\n    @x = a[0] + 1
+TABLE
+fi
+
 # UNPACK_KINDS: what a multiple assignment reads from an Array literal or a frozen constant Array has the element's kind;
 # not when the Array may be changed, is not one literal, or an index is past its end, and not with --no-unpack-kinds
 if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_unpack == $MRBBC_LOWER_ONLY ]]; then
@@ -2383,6 +2438,51 @@ alias|none|_ = 1|    arr = [1, 2]\n    o = arr\n    o[1] = "s"\n    a, @x = arr
 pushed|none|_ = 1|    arr = [1]\n    arr << "s"\n    a, @x = arr
 block|none|_ = 1|    arr = [1, 2]\n    b = -> { arr[1] = "s" }\n    b.call\n    a, @x = arr
 branch|none|_ = 1|    a, @x = f ? [1, 2] : [3, "s"]
+TABLE
+fi
+
+# UNPACK1_KINDS, INT_ITER_DROP, ARRAY_NEW, INIT_FREE_BLOCKS and a Struct method that reads a constant: what each gives a
+# kind (the program's Arrays with known elements, then the instance variables of H with a kind and how many of those may be
+# nil), what a program that breaks its assumption gets, and what the rule's switch leaves.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ type_flow_doom_rules == $MRBBC_LOWER_ONLY ]]; then
+  while IFS='|' read -r label want off switch defs body; do
+    printf "%b\nclass H\n  def initialize(v, s)\n%b\n  end\n  def go = @x.tag\nend\nH.new(2, \"ab\").go\nH.new(H, 1).go\n" \
+      "$defs" "$body" > "$work/type_flow_doom_rules.rb"
+    mrbc -o "$work/type_flow_doom_rules.rite" "$work/type_flow_doom_rules.rb" > /dev/null 2>&1
+    for flags in "" "$switch"; do
+      got=$(MRBBC_FLOW_STATS=1 "$work/lower" --value="$VALUE" $flags "$work/type_flow_doom_rules.rite" 2>&1 > /dev/null |
+        sed -n 's/^type_flow: H: [0-9]* instance variables, \([0-9]*\) with a kind (\([0-9]*\) .*/\1,\2/p; s/^type_flow: .* with elements known \([0-9]*\)$/\1/p' | tr '\n' ' ')
+      expect=$want
+      [ -n "$flags" ] && expect=$off
+      # (STRUCT_FLOW needs closed constants, which the 16-byte layout has none of)
+      [ "$label" = struct_const ] && [ "$VALUE" = 16 ] && continue
+      if [ "$got" != "$expect " ]; then
+        echo "FAIL type_flow_doom_rules $label $flags: '$got' ('$expect ' expected)"
+        fail=1
+      fi
+    done
+  done <<'TABLE'
+u1_small|0 1,1|0 0,0|--no-unpack1-kinds||@x = s.unpack1("v")
+u1_v|0 1,1|0 0,0|--no-unpack1-kinds||@x = s.unpack1("V")
+u1_str|0 0,0|0 0,0|--no-unpack1-kinds||@x = s.unpack1("a2")
+u1_fmt|0 0,0|0 0,0|--no-unpack1-kinds||f = v == 2 ? "v" : "a2"\n@x = s.unpack1(f)
+u1_two|0 0,0|0 0,0|--no-unpack1-kinds||@x = s.unpack1("vv")
+u1_own|0 0,0|0 0,0|--no-unpack1-kinds|class B; def unpack1(f) = f; end|@x = s.unpack1("v")
+u1_mm|0 0,0|0 0,0|--no-unpack1-kinds|class B; def method_missing(n, *a) = a[0]; end|@x = s.unpack1("v")
+iter|1 1,0|0 1,0|--no-int-iter-drop||@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+iter_own|0 1,0|0 1,0|--no-int-iter-drop|class B; def times = yield(0); end|@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+iter_mm|0 1,0|0 1,0|--no-int-iter-drop|class B; def method_missing(n, *a) = 1; end|@y = [1]\nv.times { |i| @y }\n@x = @y[0]
+new|0 1,0|0 0,0|--no-array-new||@x = Array.new(2, 1)
+new_elem|1 1,1|0 0,0|--no-array-new||y = Array.new(2, 1)\n@x = y[0]
+new_own|0 0,0|0 0,0|--no-array-new|class Array; def self.new(*a) = 1; end|@x = Array.new(2, 1)
+new_const|0 0,0|0 0,0|--no-array-new|module M; class Array; end; end|@x = Array.new(2, 1)
+new_break|0 0,0|0 0,0|--no-array-new||@x = Array.new(2) { break 1 }
+free_block|0 1,0|0 1,1|--no-init-free-blocks||s.take { |k| k }\n@x = 1
+reads_block|0 1,1|0 1,1|--no-init-free-blocks||s.take { |k| @x }\n@x = 1
+warn|0 1,0|0 1,1|--no-init-free-blocks||warn "w" if v == 3\n@x = 1
+warn_own|0 1,1|0 1,1|--no-init-free-blocks|class B; def warn(*a) = 1; end|warn "w" if v == 3\n@x = 1
+struct_const|0 1,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = a + K[0]\nend|@x = S.new(3).a
+struct_self|0 0,0|0 0,0|--no-struct-flow|S = Struct.new(:a) do\n  K = [1].freeze\n  def k = [K[0], self]\nend|@x = S.new(3).a
 TABLE
 fi
 

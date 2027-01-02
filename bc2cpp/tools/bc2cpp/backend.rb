@@ -168,10 +168,26 @@ module Bc2cppBackend
     lower_args << '--no-flt-round' if ENV['BC2CPP_MRBBC_NO_FLT_ROUND'] == '1'
     # BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS=1: the lowerer's --no-flow-core-results (no kinds for comparisons and core-only sends)
     lower_args << '--no-flow-core-results' if ENV['BC2CPP_MRBBC_NO_FLOW_CORE_RESULTS'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_MAP_SITES=1: the lowerer's --no-flow-map-sites (no element kinds for a literal's map)
+    lower_args << '--no-flow-map-sites' if ENV['BC2CPP_MRBBC_NO_FLOW_MAP_SITES'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_ITER_PARAMS=1: the lowerer's --no-flow-iter-params (no kind for a counting block's parameter)
+    lower_args << '--no-flow-iter-params' if ENV['BC2CPP_MRBBC_NO_FLOW_ITER_PARAMS'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_INT_OPS=1: the lowerer's --no-flow-int-ops (no kinds for an Integer's bit operators and %)
+    lower_args << '--no-flow-int-ops' if ENV['BC2CPP_MRBBC_NO_FLOW_INT_OPS'] == '1'
+    # BC2CPP_MRBBC_NO_FLOW_NIL_ARITH=1: the lowerer's --no-flow-nil-arith (no kind for arithmetic on a maybe:Integer)
+    lower_args << '--no-flow-nil-arith' if ENV['BC2CPP_MRBBC_NO_FLOW_NIL_ARITH'] == '1'
     # BC2CPP_MRBBC_NO_STRUCT_FLOW=1: the lowerer's --no-struct-flow (the members of Struct classes have no kinds)
     lower_args << '--no-struct-flow' if ENV['BC2CPP_MRBBC_NO_STRUCT_FLOW'] == '1'
     # BC2CPP_MRBBC_NO_UNPACK_KINDS=1: the lowerer's --no-unpack-kinds (no kinds for what a multiple assignment reads)
     lower_args << '--no-unpack-kinds' if ENV['BC2CPP_MRBBC_NO_UNPACK_KINDS'] == '1'
+    # BC2CPP_MRBBC_NO_UNPACK1_KINDS=1: the lowerer's --no-unpack1-kinds (no kind for unpack1 of a literal number format)
+    lower_args << '--no-unpack1-kinds' if ENV['BC2CPP_MRBBC_NO_UNPACK1_KINDS'] == '1'
+    # BC2CPP_MRBBC_NO_INT_ITER_DROP=1: the lowerer's --no-int-iter-drop (a times block's value is lost on an unknown receiver)
+    lower_args << '--no-int-iter-drop' if ENV['BC2CPP_MRBBC_NO_INT_ITER_DROP'] == '1'
+    # BC2CPP_MRBBC_NO_ARRAY_NEW=1: the lowerer's --no-array-new (no kind for what Array.new gives)
+    lower_args << '--no-array-new' if ENV['BC2CPP_MRBBC_NO_ARRAY_NEW'] == '1'
+    # BC2CPP_MRBBC_NO_INIT_FREE_BLOCKS=1: the lowerer's --no-init-free-blocks (a block or warn in initialize hands self on)
+    lower_args << '--no-init-free-blocks' if ENV['BC2CPP_MRBBC_NO_INIT_FREE_BLOCKS'] == '1'
     # BC2CPP_MRBBC_NO_FE_LAST_WRITE=1: the lowerer's --no-fe-last-write (fast code logs an undo entry for every write)
     lower_args << '--no-fe-last-write' if ENV['BC2CPP_MRBBC_NO_FE_LAST_WRITE'] == '1'
     lower_args.concat(type_flow_args(ENV['BC2CPP_MRBBC_TYPE_FLOW_IN'].to_s, table, natives))
