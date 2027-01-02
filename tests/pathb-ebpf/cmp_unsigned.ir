@@ -1,0 +1,13 @@
+; EXPECT: 1
+(ir-module "cmp.cpp" (layout (int 4) (long 8) (pointer 8)))
+(function "lt"
+  (ret bool)
+  (params (param %0 "a" unsigned_int) (param %1 "b" unsigned_int))
+  (let %2 bool (lt.u unsigned_int %0 %1))
+  (return %2))
+(function "main"
+  (ret int)
+  (params)
+  (let %0 bool (call bool &"lt" (const unsigned_int 1) (const unsigned_int 4294967295)))
+  (let %1 int (iconv int %0))
+  (return %1))

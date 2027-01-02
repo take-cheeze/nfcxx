@@ -1,0 +1,9 @@
+; REFUSE: can become a pointer
+; An integer that is not read from memory (a constant) becomes a pointer: refused, the verifier has no packet to type.
+(ir-module "refuse_i2p_integer.ir" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "main"
+  (ret int)
+  (let %0 unsigned_long (const unsigned_long 4096))
+  (let %1 (ptr unsigned_char) (i2p (ptr unsigned_char) %0))
+  (return (const int 0)))

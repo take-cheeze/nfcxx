@@ -1,0 +1,10 @@
+; REFUSE: call to undefined function bpf_not_a_helper
+; ENTRY: helper_prog
+; Front end: tests/pathb-ebpf/cpp_helper_unknown.cpp.
+(ir-module "cpp_helper_unknown.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "helper_prog"
+  (ret int)
+  (params)
+  (let %0 int (call int &"bpf_not_a_helper"))
+  (return %0))

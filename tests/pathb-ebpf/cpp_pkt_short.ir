@@ -1,0 +1,40 @@
+; EXPECT: -1
+; ENTRY: pkt_prog
+; PROG-TYPE: sched_cls
+; Front end: cpp_pkt_short.cpp. The 64-byte packet fails the 65-byte check, so it returns -1.
+(ir-module "cpp_pkt_short.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "pkt_prog"
+  (ret int)
+  (params (param %0 "ctx" (ptr (const (struct "SkBuff")))))
+  (slot "ctx" (ptr (const (struct "SkBuff"))) 8 8)
+  (slot "d" (ptr (const unsigned_char)) 8 8)
+  (slot "e" (ptr (const unsigned_char)) 8 8)
+  (store (ptr (const (struct "SkBuff"))) $"ctx" %0)
+  (let %1 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %1)
+  (let %2 (ptr unsigned_int) (offset %1 76))
+  (let %3 unsigned_int (load unsigned_int %2))
+  (let %4 unsigned_long (iconv unsigned_long %3))
+  (let %5 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %4))
+  (store (ptr (const unsigned_char)) $"d" %5)
+  (let %6 (ptr (const (struct "SkBuff"))) (load (ptr (const (struct "SkBuff"))) $"ctx"))
+  (nonnull %6)
+  (let %7 (ptr unsigned_int) (offset %6 80))
+  (let %8 unsigned_int (load unsigned_int %7))
+  (let %9 unsigned_long (iconv unsigned_long %8))
+  (let %10 (ptr (const unsigned_char)) (i2p (ptr (const unsigned_char)) %9))
+  (store (ptr (const unsigned_char)) $"e" %10)
+  (let %11 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+  (let %12 (ptr (const unsigned_char)) (index %11 (const int 65) 1))
+  (let %13 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"e"))
+  (let %14 bool (lt.u (ptr (const unsigned_char)) %13 %12))
+  (if %14
+    (then
+      (block
+        (return (const int -1)))))
+  (let %15 (ptr (const unsigned_char)) (load (ptr (const unsigned_char)) $"d"))
+  (let %16 (ptr unsigned_char) (index %15 (const int 64) 1))
+  (let %17 unsigned_char (load unsigned_char %16))
+  (let %18 int (iconv int %17))
+  (return %18))
